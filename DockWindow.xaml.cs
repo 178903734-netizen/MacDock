@@ -61,6 +61,9 @@ public partial class DockWindow : Window
     private double _dtMax;
     private IntPtr _hwnd;
     private IntPtr _winEventHook;
+    private IntPtr _alertHook;
+    private Native.WinEventProc? _alertProc;
+    private readonly Dictionary<IntPtr, double> _lastAlertAt = new();
     private Native.WinEventProc? _winEventProc;
     private bool _busyRestoring;
     private IntPtr _llMouseHook;
@@ -83,6 +86,7 @@ public partial class DockWindow : Window
         public ImageSource? Icon;
         public List<AppWindow> Windows = new();
         public bool Dynamic;
+        public int MissingTicks;          // 连续多少次刷新没看到它的窗口（去抖用，避免轮询抖动就删图标）
         public bool Running => Windows.Count > 0;
     }
 
@@ -178,6 +182,7 @@ public partial class DockWindow : Window
         _renderingHooked = false;
         try { _tipWindow?.Close(); } catch { }
         if (_winEventHook != IntPtr.Zero) Native.UnhookWinEvent(_winEventHook);
+        if (_alertHook != IntPtr.Zero) Native.UnhookWinEvent(_alertHook);
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
         Taskbar.EnsureVisible();
     }
@@ -291,16 +296,26 @@ public partial class DockWindow : Window
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
+                // 去抖：窗口枚举本身有抖动（标题暂时为空、窗口正在改尺寸、虚拟桌面切换 cloaked、
+                // 应用切到托盘），漏一次就删条目会让图标"闪一下消失、再出现在别的位置"。
+                // 连续 3 个周期（≈4.5s）都看不到才认为应用真的退出了。
+                if (e.Running) e.MissingTicks = 0;
+                else e.MissingTicks++;
             }
 
             var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath))
                 .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            var removed = _entries.Where(x => x.Dynamic && !x.Running).ToList();
+            var removed = _entries.Where(x => x.Dynamic && !x.Running && x.MissingTicks >= 3).ToList();
 
             if (newGroups.Count > 0 || removed.Count > 0)
             {
-                foreach (var r in removed) _entries.Remove(r);
+                foreach (var r in removed)
+                {
+                    RunLog.AppendFly($"dock: entry -{r.Name} (未见窗口 {r.MissingTicks} 个周期)");
+                    _entries.Remove(r);
+                }
+                var added = new List<DockEntry>();
                 foreach (var g in newGroups)
                 {
                     if (!MakeRoom()) break;
@@ -315,9 +330,12 @@ public partial class DockWindow : Window
                     };
                     entry.Windows.AddRange(g);
                     _entries.Add(entry);
+                    added.Add(entry);
                 }
                 RebuildVisuals();
                 LayoutVisuals();
+                // 应用第一次出现在 Dock：像 macOS 那样跳两下（ga 新启动）
+                foreach (var e in added) BounceEntry(e, 2);
                 return;
             }
 
@@ -1482,6 +1500,60 @@ public partial class DockWindow : Window
         catch { /* 转储不可用不影响动画 */ }
     }
 
+    /// <summary>
+    /// macOS 那种"图标跳一下"：
+    ///   · 应用第一次出现在 Dock（新启动）→ 跳 2 下；
+    ///   · 应用请求用户注意（EVENT_SYSTEM_ALERT，很多程序的"来消息/闪窗"就是它）→ 跳 3 下。
+    /// 竖直用 Move.Y（水平 X 被波浪放大占用，两者互不干扰）；幅度 22 DIP 落在 Dock 上方
+    /// 那圈透明留白里，不会被窗口边缘裁掉。
+    /// </summary>
+    private void BounceIcon(IconVisual v, int bounces)
+    {
+        if (bounces <= 0) return;
+        const double lift = 22;
+        var frames = new DoubleAnimationUsingKeyFrames
+        {
+            Duration = TimeSpan.FromMilliseconds(260 * bounces),
+            FillBehavior = FillBehavior.Stop
+        };
+        for (var i = 0; i < bounces; i++)
+        {
+            var t0 = 260.0 * i;
+            frames.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0))));
+            frames.KeyFrames.Add(new EasingDoubleKeyFrame(-lift, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0 + 115)),
+                new QuadraticEase { EasingMode = EasingMode.EaseOut }));
+            frames.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0 + 250)),
+                new QuadraticEase { EasingMode = EasingMode.EaseIn }));
+        }
+        v.Move.BeginAnimation(TranslateTransform.YProperty, frames);
+    }
+
+    private void BounceEntry(DockEntry entry, int bounces)
+    {
+        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
+        if (v != null) BounceIcon(v, bounces);
+    }
+
+    /// <summary>应用请求注意（闪窗/来消息）→ 对应 Dock 图标跳几下，2 秒内同一窗口只跳一次。</summary>
+    private void OnAlertEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+    {
+        if (idObject != 0 || hwnd == IntPtr.Zero) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+                if (entry == null) return;
+                var now = _clock.Elapsed.TotalMilliseconds;
+                if (_lastAlertAt.TryGetValue(hwnd, out var last) && now - last < 2000) return;
+                _lastAlertAt[hwnd] = now;
+                RunLog.AppendFly($"bounce: alert hwnd={hwnd} entry={entry.Name}");
+                BounceEntry(entry, 3);
+            }
+            catch { /* 弹跳失败不影响其它逻辑 */ }
+        });
+    }
+
     /// <summary>自检用：某个窗口对应的 Dock 图标屏幕矩形（物理像素）。</summary>
     internal Rect? IconRectForWindow(IntPtr hwnd)
     {
@@ -1544,6 +1616,12 @@ public partial class DockWindow : Window
         _winEventHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND,
             IntPtr.Zero, _winEventProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
         RunLog.AppendFly($"hook installed={_winEventHook}");
+
+        // 第二个钩子：只管"应用请求用户注意"，用来让图标跳一下（macOS 的 attention bounce）
+        _alertProc = OnAlertEvent;
+        _alertHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_ALERT, Native.EVENT_SYSTEM_ALERT,
+            IntPtr.Zero, _alertProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+        RunLog.AppendFly($"alert hook installed={_alertHook}");
     }
 
     private void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)

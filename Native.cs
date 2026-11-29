@@ -41,6 +41,7 @@ internal static class Native
 
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
+    public const uint EVENT_SYSTEM_ALERT = 0x0002;      // 应用请求用户注意（闪窗/来消息常用它）
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
     // ---- 最大化按钮点击拦截 ----

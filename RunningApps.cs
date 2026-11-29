@@ -23,7 +23,11 @@ internal static class RunningApps
 
     public static List<AppWindow> Enumerate(params IntPtr[] exclude)
     {
-        var list = new List<AppWindow>();
+        // 只做"绝对不该显示"的排除，其余先收进候选，最后按进程挑主窗口。
+        // 以前这里对每个窗口硬过滤（TOOLWINDOW / 标题为空 / 尺寸<160x120），
+        // 结果把 Mini-Code Pro 的主窗(1295x729 但带 WS_EX_TOOLWINDOW)、便签日历(56x56、标题空)
+        // 这类整窗丢掉；再叠加"漏一次就从 Dock 删条目"，表现就是图标有时显示有时不显示。
+        var candidates = new List<(AppWindow Win, long Score)>();
         var self = Environment.ProcessPath;
 
         Native.EnumWindows((h, _) =>
@@ -32,11 +36,8 @@ internal static class RunningApps
             {
                 if (exclude.Contains(h)) return true;
                 if (!Native.IsWindowVisible(h)) return true;
-                if (Native.GetWindowTextLength(h) == 0) return true;
 
                 var ex = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
-                if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
-
                 var cls = new StringBuilder(256);
                 Native.GetClassName(h, cls, 256);
                 if (SkipClasses.Contains(cls.ToString())) return true;
@@ -54,18 +55,29 @@ internal static class RunningApps
                 var title = new StringBuilder(512);
                 Native.GetWindowText(h, title, 512);
 
-                // 过滤掉尺寸很小的工具/气泡窗口（最小化窗口的 GetWindowRect 是 -32000，不能用它判断）
-                if (!Native.IsIconic(h))
+                // 最小化窗口的 GetWindowRect 是 -32000，不能用它判断；给最高优先级，保证它一定留在列表里
+                // （否则 entry.Windows 会漏掉最小化窗口，Running 判断也就错了）
+                var iconic = Native.IsIconic(h);
+                long score;
+                if (iconic)
+                {
+                    score = 900_000;
+                }
+                else
                 {
                     var rect = WindowRectPx(h);
-                    if (rect == null || rect.Value.Width < 160 || rect.Value.Height < 120) return true;
-                    // 顺便记下"它可见时真正的可见矩形"：还原时如果快照丢了/被判非法，
-                    // 这是唯一能拿到正确落点的来源（rcNormalPosition 含 DWM 不可见边框）。
+                    if (rect == null) return true;
+                    // 记下"可见时真正的可见矩形"：还原时快照丢失/被判非法，这是唯一正确的落点来源
                     var vis = VisibleRectPx(h);
                     if (vis != null) RememberVisibleRect(h, vis.Value);
+                    var area = (long)(rect.Value.Width * rect.Value.Height);
+                    // 只排除真正的小挂件/气泡/工具条（56x56 图标块、280x40 状态条、114x114 输入法框）
+                    if (area < 40_000 && rect.Value.Width < 200) return true;
+                    var tool = (ex & Native.WS_EX_TOOLWINDOW) != 0;
+                    score = area + (tool ? 0 : 300_000) + (title.Length > 0 ? 150_000 : 0);
                 }
 
-                list.Add(new AppWindow(h, path!, title.ToString(), Native.IsIconic(h)));
+                candidates.Add((new AppWindow(h, path!, title.ToString(), iconic), score));
             }
             catch
             {
@@ -74,7 +86,16 @@ internal static class RunningApps
             return true;
         }, IntPtr.Zero);
 
-        return list;
+        // 同一进程往往还有一堆辅助窗（点击穿透层、悬浮球、输入法候选、阴影窗）。
+        // 只保留该进程得分最高的那批（主窗口 + 同规格的第二窗口），避免"一个应用冒出四五个图标"。
+        var result = new List<AppWindow>();
+        foreach (var g in candidates.GroupBy(c => c.Win.ExePath, StringComparer.OrdinalIgnoreCase))
+        {
+            var max = g.Max(x => x.Score);
+            foreach (var c in g)
+                if (c.Score >= max * 0.6) result.Add(c.Win);
+        }
+        return result;
     }
 
     /// <summary>还原并置前；SetForegroundWindow 受前台锁限制时用 AttachThreadInput 绕过。</summary>
