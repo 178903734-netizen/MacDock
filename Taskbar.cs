@@ -1,0 +1,75 @@
+using System.Diagnostics;
+
+namespace MacDockPrototype;
+
+/// <summary>Windows 任务栏的隐藏/恢复。退出、异常、以及守护进程都会恢复，避免任务栏永久消失。</summary>
+internal static class Taskbar
+{
+    public static IntPtr FindBar()
+    {
+        var h = Native.FindWindowW("Shell_TrayWnd", null);
+        return h != IntPtr.Zero ? h : Native.FindWindowW("Shell_SecondaryTrayWnd", null);
+    }
+
+    public static bool IsVisible()
+    {
+        var h = FindBar();
+        return h != IntPtr.Zero && Native.IsWindowVisible(h);
+    }
+
+    public static void SetVisible(bool visible)
+    {
+        var h = FindBar();
+        if (h == IntPtr.Zero) return;
+        Native.ShowWindow(h, visible ? Native.SW_SHOW : Native.SW_HIDE);
+    }
+
+    /// <summary>只在"确实处于隐藏状态"时恢复，避免用户手动设置被覆盖。</summary>
+    public static void EnsureVisible()
+    {
+        var h = FindBar();
+        if (h == IntPtr.Zero) return;
+        if (!Native.IsWindowVisible(h)) Native.ShowWindow(h, Native.SW_SHOW);
+    }
+
+    /// <summary>启动一个同 exe 的看守进程：本进程一旦退出（含崩溃/被强杀），它负责把任务栏放回来。</summary>
+    public static void StartGuard()
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe)) return;
+            Process.Start(new ProcessStartInfo(exe, "--guard " + Environment.ProcessId)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+        }
+        catch
+        {
+            // 守护进程起不来不影响 Dock 本身
+        }
+    }
+
+    /// <summary>--guard 模式：等 Dock 退出后恢复任务栏，然后自身退出（无窗口、无残留）。</summary>
+    public static void RunGuard(int dockPid)
+    {
+        try
+        {
+            var p = Process.GetProcessById(dockPid);
+            p.WaitForExit();
+        }
+        catch
+        {
+            // Dock 已经不在了，直接恢复
+        }
+
+        for (var i = 0; i < 20; i++)
+        {
+            if (IsVisible()) return;
+            SetVisible(true);
+            System.Threading.Thread.Sleep(100);
+            if (IsVisible()) return;
+        }
+    }
+}
