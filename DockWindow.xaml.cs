@@ -803,14 +803,39 @@ public partial class DockWindow : Window
             }
         }
 
-        // 启动台图标预热：等 Dock 启动动画走完再慢慢抓，用户点启动台时就不用等图标了
+        // 启动台图标预热：等 Dock 启动动画走完再慢慢抓，用户点启动台时就不用等图标了。
+        // 顺手把应用列表也扫好（那次扫描 150ms，放这里比放在点击路径上好得多）。
         var warm = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         warm.Tick += (_, _) =>
         {
             warm.Stop();
-            try { LaunchpadWindow.Prewarm(CollectLaunchpadApps()); } catch { /* 预热失败不影响使用 */ }
+            try
+            {
+                var apps = LaunchpadAppsCached(force: true);
+                LaunchpadWindow.Prewarm(apps);
+                // 启动台窗口也提前建好（不显示）：首次打开那 ~250ms 的"建 hwnd + 算显示器 + 建网格"
+                // 成本在这里先付掉，用户第一次点启动台时也能秒开。
+                _launchpad ??= new LaunchpadWindow(apps, LaunchFromLaunchpad);
+                _launchpad.PrewarmHandle();
+            }
+            catch
+            {
+                // 预热失败不影响使用
+            }
         };
         warm.Start();
+
+        // 启动台模糊背景：抓一次 4K 桌面要 120ms（实测 stretch 76ms + blur 40ms），绝不能放在点击路径上。
+        // 启动台没开、也没在拖拽时每 45 秒在后台抓一张，打开时直接命中缓存。
+        var backdropWarm = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+        backdropWarm.Tick += (_, _) =>
+        {
+            if (_launchpad is { IsVisible: true }) return;                      // 启动台盖着屏，抓到的是它自己
+            if (_dragging || _dragArmed || _busyRestoring || _busyMinAnim) return;  // 动画中画面不是"桌面"
+            var (x, y, w, h) = PrimaryMonitorRectPx();
+            LaunchpadWindow.PrewarmBackdrop(x, y, w, h);
+        };
+        backdropWarm.Start();
     }
 
     /// <summary>
@@ -1668,6 +1693,8 @@ public partial class DockWindow : Window
         catch (Exception ex)
         {
             RunLog.AppendFly($"click ERROR {ex.GetType().Name}: {ex.Message}");
+            RunLog.AppendFly("click ERROR stack: " +
+                             (ex.StackTrace ?? "").Replace("\r", "").Replace("\n", " | "));
         }
     }
 
@@ -2166,22 +2193,82 @@ public partial class DockWindow : Window
 
     private LaunchpadWindow? _launchpad;
 
+    /// <summary>
+    /// 启动台应用列表缓存：扫桌面/开始菜单快捷方式要 150ms（实测），放在点击路径上就是"点一下先卡一下"。
+    /// Dock 启动 4 秒后的图标预热会顺手把它扫好，之后每次打开直接用；超过 5 分钟下次打开时重扫。
+    /// </summary>
+    private List<(string Name, string Path, string? Exe)>? _launchpadApps;
+    private long _launchpadAppsAt;
+
+    private List<(string Name, string Path, string? Exe)> LaunchpadAppsCached(bool force = false)
+    {
+        var fresh = !force && _launchpadApps != null &&
+                    Environment.TickCount64 - _launchpadAppsAt < 5 * 60_000;
+        if (fresh) return _launchpadApps!;
+        _launchpadApps = CollectLaunchpadApps();
+        _launchpadAppsAt = Environment.TickCount64;
+        return _launchpadApps;
+    }
+
+    /// <summary>主显示器的物理像素矩形（抓屏和全屏窗口都按物理像素对齐，不能用 DIP）。</summary>
+    private static (int X, int Y, int W, int H) PrimaryMonitorRectPx()
+    {
+        var mon = Native.MonitorFromWindow(IntPtr.Zero, Native.MONITOR_DEFAULTTOPRIMARY);
+        var mi = new Native.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Native.MONITORINFO>() };
+        if (Native.GetMonitorInfoW(mon, ref mi))
+        {
+            var r = mi.rcMonitor;
+            return (r.Left, r.Top, r.Width, r.Height);
+        }
+        return (0, 0, Native.GetSystemMetrics(Native.SM_CXSCREEN), Native.GetSystemMetrics(Native.SM_CYSCREEN));
+    }
+
     private void ToggleLaunchpad()
     {
-        if (_launchpad != null)
+        // 窗口换成复用的：关闭只是 Hide，所以"开着"用 IsVisible 判断，不能看实例是否为 null。
+        if (_launchpad is { IsVisible: true })
         {
             _launchpad.CloseAnimated();
             return;
         }
-        var apps = CollectLaunchpadApps();
-        RunLog.AppendFly($"launchpad: open apps={apps.Count}");
-        _launchpad = new LaunchpadWindow(apps, LaunchFromLaunchpad);
-        _launchpad.Closed += (_, _) =>
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var apps = LaunchpadAppsCached();
+        var collectMs = sw.ElapsedMilliseconds;
+        sw.Restart();
+        if (_launchpad == null)
         {
-            _launchpad = null;
-            RunLog.AppendFly("launchpad: closed");
-        };
+            _launchpad = new LaunchpadWindow(apps, LaunchFromLaunchpad);
+        }
+        else
+        {
+            _launchpad.UpdateApps(apps);   // 复用实例：列表可能变了（新装/卸载）
+        }
+        // Dock 主动让位：不然要等 250ms 的全屏轮询才发现启动台铺满屏幕，
+        // 那时启动台的淡入已经走了一半，两个动画撞在一起更容易掉帧。
+        HideDockForOverlay();
+        RunLog.AppendFly($"launchpad: open apps={apps.Count} collect={collectMs}ms " +
+                         $"ctor={sw.ElapsedMilliseconds}ms reuse={collectMs == 0}");
         _launchpad.ShowAnimated();
+    }
+
+    /// <summary>被我们自己的全屏覆盖层（启动台）挡住时，立刻把 Dock 滑下屏幕。</summary>
+    private void HideDockForOverlay()
+    {
+        if (_hiddenForFullscreen || _sliding || _exiting || _autoSlideBusy) return;
+        // A/B 对照用：MACDOCK_LP_NOSLIDE=1 时直接跳下去，不播滑动动画
+        if (Environment.GetEnvironmentVariable("MACDOCK_LP_NOSLIDE") == "1")
+        {
+            _hiddenForFullscreen = true;
+            _dockRevealedInFullscreen = false;
+            RunLog.AppendFly("dock: launchpad -> hide (no slide)");
+            try { Top = Math.Round(ScreenHeightDip); } catch { }
+            return;
+        }
+        _hiddenForFullscreen = true;          // 复用全屏让位状态：覆盖层消失后 CheckFullScreenApp 会自己滑回来
+        _dockRevealedInFullscreen = false;
+        RunLog.AppendFly("dock: launchpad -> hide");
+        SlideAuto(Top, Math.Round(ScreenHeightDip));
     }
 
     /// <summary>
@@ -2260,7 +2347,10 @@ public partial class DockWindow : Window
         return list.OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
     }
 
-    /// <summary>启动台图标：macOS 风格——浅银渐变圆角底 + 深灰 3×3 点阵。</summary>
+    /// <summary>
+    /// 启动台图标：液态玻璃（liquid glass）——半透明磨砂圆角块，里面 3×3 个彩色小图标。
+    /// 全部程序化绘制（DrawingVisual → RenderTargetBitmap）；位图按 96 DPI 输出，绘制坐标即像素。
+    /// </summary>
     private ImageSource BuildLaunchpadIcon()
     {
         var dpi = ScreenDpi;
@@ -2268,35 +2358,79 @@ public partial class DockWindow : Window
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
-            // 注意：位图按 96 DPI 输出，绘制坐标就能直接用像素；之前写成 96*dpi 会把内容裁掉右下角
-            // （图标只露出左上 4 个点，就是那个 bug）。
+            var pad = size * 0.05;
+            var rect = new Rect(pad, pad, size - pad * 2, size - pad * 2);
             var rr = size * 0.225;
-            var bg = new LinearGradientBrush(
-                Color.FromRgb(0xFB, 0xFB, 0xFD), Color.FromRgb(0xC6, 0xC6, 0xD0), 90);
-            var rect = new Rect(size * 0.02, size * 0.02, size * 0.96, size * 0.96);
-            dc.DrawRoundedRectangle(bg, null, rect, rr, rr);
 
-            // 顶部高光 + 外描边，靠近 macOS 图标的金属质感
+            // 1) 玻璃主体：顶部亮白 → 中部淡蓝 → 底部淡紫；带 alpha，让 Dock 条的模糊背景透上来才有玻璃感
+            var glass = new LinearGradientBrush { StartPoint = new Point(0.15, 0), EndPoint = new Point(0.85, 1) };
+            glass.GradientStops.Add(new GradientStop(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), 0));
+            glass.GradientStops.Add(new GradientStop(Color.FromArgb(0xA6, 0xDE, 0xEA, 0xFF), 0.48));
+            glass.GradientStops.Add(new GradientStop(Color.FromArgb(0x84, 0xC2, 0xD2, 0xF5), 1));
+            dc.DrawRoundedRectangle(glass, null, rect, rr, rr);
+
+            // 2) 里面 3×3 个彩色小图标（相邻不同色，看起来像一格格 App）
+            Color[] keys =
+            {
+                Color.FromRgb(0x3B, 0x82, 0xF6), Color.FromRgb(0x34, 0xC7, 0x7B), Color.FromRgb(0xF2, 0xC1, 0x3D),
+                Color.FromRgb(0xEB, 0x57, 0x57), Color.FromRgb(0x9B, 0x5D, 0xE5), Color.FromRgb(0x22, 0xB8, 0xCF),
+                Color.FromRgb(0xF2, 0x8C, 0x3B), Color.FromRgb(0xE8, 0x6C, 0xA8), Color.FromRgb(0x5B, 0x8D, 0xEF)
+            };
+            var cell = size * 0.185;
+            var gap = size * 0.052;
+            var cr = cell * 0.3;
+            var step = cell + gap;
+            var origin = size * 0.5 - (step * 3 - gap) * 0.5;
+            var i = 0;
+            for (var row = 0; row < 3; row++)
+            {
+                for (var col = 0; col < 3; col++)
+                {
+                    var c = keys[i++];
+                    var br = new Rect(origin + col * step, origin + row * step, cell, cell);
+                    var fill = new LinearGradientBrush(Blend(c, 0.34), c, 90);
+                    dc.DrawRoundedRectangle(fill, null, br, cr, cr);
+
+                    // 每个小图标顶部一道反光，跟真图标一样有玻璃面
+                    dc.PushClip(new RectangleGeometry(br, cr, cr));
+                    var shine = new LinearGradientBrush(
+                        Color.FromArgb(0x8A, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 90);
+                    dc.DrawRectangle(shine, null, new Rect(br.X, br.Y, br.Width, br.Height * 0.55));
+                    dc.Pop();
+                }
+            }
+
+            // 3) 整块玻璃的顶部反光 + 底部内侧暗影（有这一层才有"厚度"，不然就是一张色片）
+            dc.PushClip(new RectangleGeometry(rect, rr, rr));
             var gloss = new LinearGradientBrush(
-                Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 90);
-            dc.DrawRoundedRectangle(gloss, null,
-                new Rect(size * 0.02, size * 0.02, size * 0.96, size * 0.42), rr, rr);
-            dc.DrawRoundedRectangle(null,
-                new Pen(new SolidColorBrush(Color.FromArgb(0x33, 0x00, 0x00, 0x00)), Math.Max(1, size * 0.01)),
-                rect, rr, rr);
+                Color.FromArgb(0x92, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 90);
+            dc.DrawRectangle(gloss, null, new Rect(rect.X, rect.Y, rect.Width, rect.Height * 0.44));
+            var inner = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0.55),
+                EndPoint = new Point(0, 1)
+            };
+            inner.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0x1B, 0x27, 0x4A), 0));
+            inner.GradientStops.Add(new GradientStop(Color.FromArgb(0x2A, 0x1B, 0x27, 0x4A), 1));
+            dc.DrawRectangle(inner, null, new Rect(rect.X, rect.Y, rect.Width, rect.Height));
+            dc.Pop();
 
-            var dot = new SolidColorBrush(Color.FromRgb(0x4A, 0x4A, 0x54));
-            var gap = size * 0.155;
-            var r = size * 0.044;
-            for (var y = -1; y <= 1; y++)
-                for (var x = -1; x <= 1; x++)
-                    dc.DrawEllipse(dot, null, new Point(size * 0.5 + x * gap, size * 0.5 + y * gap), r, r);
+            // 4) 边缘：上亮下暗的细描边，像玻璃边缘的光
+            var edge = new LinearGradientBrush(
+                Color.FromArgb(0x94, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x46, 0x2B, 0x3A, 0x6B), 90);
+            dc.DrawRoundedRectangle(null, new Pen(edge, Math.Max(1, size * 0.012)), rect, rr, rr);
         }
         var rtb = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(dv);
         rtb.Freeze();
         return rtb;
     }
+
+    /// <summary>把颜色往白里推（amount=1 变纯白），用于小图标的顶部渐变色。</summary>
+    private static Color Blend(Color c, double amount) => Color.FromRgb(
+        (byte)Math.Min(255, c.R + (255 - c.R) * amount),
+        (byte)Math.Min(255, c.G + (255 - c.G) * amount),
+        (byte)Math.Min(255, c.B + (255 - c.B) * amount));
 
     private void RetryQueuedActivate(int attempt)
     {

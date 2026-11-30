@@ -32,8 +32,15 @@ internal sealed class LaunchpadWindow : Window
 
     private static readonly string[] CategoryNames = { "全部", "影音", "办公", "开发", "工具", "游戏", "其他" };
 
-    /// <summary>图标按钮模板：完全透明，只放内容，避免默认 Button 的灰底/hover 样式。</summary>
-    private static readonly ControlTemplate IconButtonTemplate = BuildIconButtonTemplate();
+    /// <summary>
+    /// 图标按钮模板：完全透明，只放内容，避免默认 Button 的灰底/hover 样式。
+    /// 注意：FrameworkTemplate 有线程亲和性，不能放进静态字段初始化器——Dock 启动 4 秒后会在
+    /// 后台线程调 Prewarm()，静态构造会被那个线程抢先，模板就归后台线程所有；UI 线程一
+    /// SetValue(Template) 触发 Seal() 就抛 InvalidOperationException（整个网格建不出来）。
+    /// 所以延迟到 UI 线程真的要用时（RebuildPages）再建。
+    /// </summary>
+    private static ControlTemplate? _iconButtonTemplate;
+    private static ControlTemplate IconButtonTemplate => _iconButtonTemplate ??= BuildIconButtonTemplate();
 
     private static ControlTemplate BuildIconButtonTemplate()
     {
@@ -72,11 +79,18 @@ internal sealed class LaunchpadWindow : Window
     private readonly StackPanel _topPanel;
     private readonly List<Border> _dotList = new();
     private readonly List<(Image Img, AppItem App)> _slots = new();
+    private readonly Dictionary<Canvas, bool> _pageBuilt = new();
+    private int _useCols = Cols;
+    private int _perPage = Cols * Rows;
+    private double _gridStartX;
+    private double _gridStartY;
     private readonly Action<string, string?, string> _launch;
     private static readonly Dictionary<string, ImageSource?> IconCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object CacheLock = new();
 
     private double _dpi = 1;
+    /// <summary>上一次抓屏各阶段耗时（stretch / wrap / blur），只用于日志。</summary>
+    private static string LastCaptureStages = "-";
     private double _pageW = 1920;
     private double _pageH = 1080;
     private double _viewportH = 900;
@@ -89,6 +103,8 @@ internal sealed class LaunchpadWindow : Window
     private int _loadVersion;
     private long _lastWheelTick;
     private long _openedTick;
+    /// <summary>应用列表变过（Dock 侧新装/卸载）→ 下次打开必须重建网格。</summary>
+    private bool _appsDirty;
 
     /// <summary>刚打开的 400ms 内不响应"点空白关闭"：打开它的那次点击，抬起(Up)会落在新窗口上。</summary>
     private bool JustOpened => Environment.TickCount64 - _openedTick < 400;
@@ -125,7 +141,9 @@ internal sealed class LaunchpadWindow : Window
         // 背景：桌面截屏重模糊（SourceInitialized 里填）
         _backdrop.Stretch = Stretch.Fill;
         _backdrop.IsHitTestVisible = false;
-        RenderOptions.SetBitmapScalingMode(_backdrop, BitmapScalingMode.HighQuality);
+        // 背景是把 1/6 的小图放大铺满：必须用 Linear（双线性）。HighQuality(Fant)
+        // 在大倍率放大下每帧每像素要采几十个点，4K 全屏会把打开动画拖到 45fps 左右。
+        RenderOptions.SetBitmapScalingMode(_backdrop, BitmapScalingMode.Linear);
         _root.Children.Add(_backdrop);
 
         var scrim = new Border
@@ -326,10 +344,13 @@ internal sealed class LaunchpadWindow : Window
 
     private double _pxW, _pxH;
     private double _pxX, _pxY;
+    private bool _hwndReady;
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
+        if (_hwndReady) return;      // 窗口复用：尺寸/DPI/背景只在第一次建 hwnd 时算一次
+        _hwndReady = true;
         var hwnd = new WindowInteropHelper(this).Handle;
 
         var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
@@ -370,23 +391,112 @@ internal sealed class LaunchpadWindow : Window
         _pageH = Height;
         _viewportH = Math.Max(200, _pageH - TopArea - BottomArea);
 
-        // 背景：此刻窗口还没显示，抓到的就是干净桌面
-        var bg = CaptureDesktopBlurred(rc.Left, rc.Top, rc.Width, rc.Height);
+        // 背景：优先用 Dock 空闲时后台抓好的模糊图（命中就 0ms）；
+        // 没有缓存才同步抓一次（4K 上要 120ms，这正是"点下去先愣一下"的来源之一）。
+        var swBg = Stopwatch.StartNew();
+        var bg = TakeBackdrop(rc.Left, rc.Top, rc.Width, rc.Height);
+        var bgFromCache = bg != null;
+        if (bg == null)
+        {
+            bg = CaptureDesktopBlurred(rc.Left, rc.Top, rc.Width, rc.Height);
+            StoreBackdrop(rc.Left, rc.Top, rc.Width, rc.Height, bg);   // 顺手留给下次
+        }
+        swBg.Stop();
         if (bg != null) _backdrop.Source = bg;
 
         RunLog.AppendFly($"launchpad: rect px={rc.Left},{rc.Top} {rc.Width}x{rc.Height} " +
-                         $"dpi={RunLog.F(dpi)} dip={RunLog.F(Width)}x{RunLog.F(Height)} bg={(bg != null ? "ok" : "none")}");
+                         $"dpi={RunLog.F(dpi)} dip={RunLog.F(Width)}x{RunLog.F(Height)} " +
+                         $"bg={(bg != null ? (bgFromCache ? "cache" : "live") : "none")} " +
+                         $"capture={swBg.ElapsedMilliseconds}ms [{LastCaptureStages}]");
 
+        var swBuild = Stopwatch.StartNew();
         ApplyFilter();
+        RunLog.AppendFly($"launchpad: build {swBuild.ElapsedMilliseconds}ms");
     }
 
-    /// <summary>抓当前桌面 → 缩到 1/6 → 三次 box blur → 放大铺满。Mac 的启动台背景就是壁纸重模糊。</summary>
+    // ---------------- 背景缓存 ----------------
+    //
+    // 从屏幕 DC 读回 4K 再缩到 1/6，实测 StretchBlt 要 76–82ms、三次 box blur 38–46ms，
+    // 合计 120ms。放在"点开启动台"这条路径上，就是点下去先愣一下再开始淡入。
+    // 所以在 Dock 空闲、屏幕上是干净桌面时先在后台抓好一张，打开时直接命中。
+
+    private static readonly Dictionary<string, (ImageSource? Img, long At)> BackdropCache = new();
+    private static readonly object BackdropLock = new();
+    private static bool _backdropBusy;
+
+    private static string BackdropKey(int x, int y, int w, int h) => $"{x},{y},{w}x{h}";
+
+    /// <summary>在后台抓一块屏幕的模糊背景存起来（只该在屏幕上是桌面时调用）。</summary>
+    public static void PrewarmBackdrop(int x, int y, int w, int h)
+    {
+        var key = BackdropKey(x, y, w, h);
+        lock (BackdropLock)
+        {
+            if (_backdropBusy) return;
+            _backdropBusy = true;
+        }
+
+        Task.Run(() =>
+        {
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                var img = CaptureDesktopBlurred(x, y, w, h);
+                lock (BackdropLock) BackdropCache[key] = (img, Environment.TickCount64);
+                RunLog.AppendFly($"launchpad: backdrop {(img != null ? "ok" : "fail")} {key} " +
+                                 $"{sw.ElapsedMilliseconds}ms [{LastCaptureStages}]");
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly($"launchpad: backdrop fail {ex.GetType().Name}");
+            }
+            finally
+            {
+                lock (BackdropLock) _backdropBusy = false;
+            }
+        });
+    }
+
+    private static ImageSource? TakeBackdrop(int x, int y, int w, int h)
+    {
+        lock (BackdropLock)
+            return BackdropCache.TryGetValue(BackdropKey(x, y, w, h), out var hit) ? hit.Img : null;
+    }
+
+    private static void StoreBackdrop(int x, int y, int w, int h, ImageSource? img)
+    {
+        if (img == null) return;
+        lock (BackdropLock) BackdropCache[BackdropKey(x, y, w, h)] = (img, Environment.TickCount64);
+    }
+
+    /// <summary>启动台关掉之后屏幕回到桌面，等它重绘完再抓一张新的给下次用。</summary>
+    private void PrewarmBackdropAfterClose()
+    {
+        if (_pxW <= 0 || _pxH <= 0) return;
+        var (x, y, w, h) = ((int)_pxX, (int)_pxY, (int)_pxW, (int)_pxH);
+        var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        t.Tick += (_, _) =>
+        {
+            t.Stop();
+            PrewarmBackdrop(x, y, w, h);
+        };
+        t.Start();
+    }
+
+    /// <summary>
+    /// 抓当前桌面 → 模糊。关键：用 StretchBlt 一次缩到 1/6 再抓回来，
+    /// 传输量从 4K 的 33MB 降到 ~0.9MB（原来"全屏 BitBlt + 托管里降采样"要在 UI 线程冻 190ms）。
+    /// </summary>
     private static ImageSource? CaptureDesktopBlurred(int x, int y, int w, int h)
     {
+        const int factor = 6;
+        var dw = Math.Max(16, w / factor);
+        var dh = Math.Max(16, h / factor);
+
         var screen = Native.GetDC(IntPtr.Zero);
         if (screen == IntPtr.Zero) return null;
         var mem = Native.CreateCompatibleDC(screen);
-        var bmp = Native.CreateCompatibleBitmap(screen, w, h);
+        var bmp = Native.CreateCompatibleBitmap(screen, dw, dh);
         if (bmp == IntPtr.Zero)
         {
             Native.DeleteDC(mem);
@@ -397,11 +507,20 @@ internal sealed class LaunchpadWindow : Window
         var old = Native.SelectObject(mem, bmp);
         try
         {
-            if (!Native.BitBlt(mem, 0, 0, w, h, screen, x, y, Native.SRCCOPY | 0x40000000)) return null;
+            var stages = Stopwatch.StartNew();
+            Native.SetStretchBltMode(mem, Native.COLORONCOLOR);
+            if (!Native.StretchBlt(mem, 0, 0, dw, dh, screen, x, y, w, h, Native.SRCCOPY | 0x40000000))
+                return null;
+            var tStretch = stages.ElapsedMilliseconds;
+            stages.Restart();
             var src = Imaging.CreateBitmapSourceFromHBitmap(bmp, IntPtr.Zero, Int32Rect.Empty,
                 BitmapSizeOptions.FromEmptyOptions());
             src.Freeze();
-            return BlurDownscale(src, 6);
+            var tWrap = stages.ElapsedMilliseconds;
+            stages.Restart();
+            var result = Blur(src);
+            LastCaptureStages = $"stretch={tStretch}ms wrap={tWrap}ms blur={stages.ElapsedMilliseconds}ms";
+            return result;
         }
         catch
         {
@@ -416,13 +535,11 @@ internal sealed class LaunchpadWindow : Window
         }
     }
 
-    private static ImageSource? BlurDownscale(BitmapSource src, int factor)
+    private static ImageSource? Blur(BitmapSource src)
     {
-        var w = Math.Max(16, src.PixelWidth / factor);
-        var h = Math.Max(16, src.PixelHeight / factor);
-        var scaled = new TransformedBitmap(src,
-            new ScaleTransform((double)w / src.PixelWidth, (double)h / src.PixelHeight));
-        var conv = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+        var w = src.PixelWidth;
+        var h = src.PixelHeight;
+        var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
         conv.Freeze();
 
         var stride = w * 4;
@@ -479,41 +596,122 @@ internal sealed class LaunchpadWindow : Window
 
     // ---------------- 显示 / 关闭 ----------------
 
+    /// <summary>
+    /// 打开动画是否对整块内容做 1.035→1 的缩放。
+    /// 4K 全屏下对整棵内容树做非整数缩放，每帧都要重新光栅化 3840×2160（实测把动画压到 ~50fps、
+    /// 三分之一帧超 20ms）；关掉只留淡入，帧间隔才稳定到一帧一帧。改这里等于换开启动画形态。
+    /// </summary>
+    private const bool AnimateZoom = false;
+
+    /// <summary>内容淡入开关（A/B 用：MACDOCK_LP_NOFADE=1 关掉淡入，看掉帧是不是全屏 opacity 造成的）。</summary>
+    private static readonly bool ContentFade =
+        Environment.GetEnvironmentVariable("MACDOCK_LP_NOFADE") != "1";
+
     public void ShowAnimated()
     {
+        _closing = false;
         _openedTick = Environment.TickCount64;
+
+        // 复用窗口时（第二次以后打开）先把背景换成当前桌面缓存的那张，再回到干净状态。
+        // 关键：搜索为空、分类是"全部"、应用列表没变时不动网格——元素没重建，
+        // WPF 的渲染缓存还能直接用，首帧不用把一屏图标重新光栅化一遍。
+        if (_hwndReady)
+        {
+            RefreshBackdrop();
+            if (_search.Text.Length > 0)
+            {
+                _search.Text = "";                       // TextChanged → ApplyFilter
+            }
+            else if (_appsDirty || _category != "全部" || _page != 0)
+            {
+                if (_category != "全部")
+                {
+                    _category = "全部";
+                    UpdateChipStyle();
+                }
+                ApplyFilter();
+            }
+            else
+            {
+                _slide.BeginAnimation(TranslateTransform.XProperty, null);
+                _slide.X = 0;
+                UpdateDots();
+            }
+        }
+
+        var swShow = Stopwatch.StartNew();
         Show();
+        swShow.Stop();
+        RunLog.AppendFly($"launchpad: show() {swShow.ElapsedMilliseconds}ms reuse={_hwndReady}");
+        StartFrameProbe(AnimateZoom ? "open+zoom" : "open");
         Topmost = true;
         Activate();
         try { Native.SetForegroundWindow(new WindowInteropHelper(this).Handle); } catch { }
 
-        // 分层淡入：背景（模糊桌面）先快速显影，内容稍后跟上，跟 Mac 一样有"层次"而不是整窗啪一下
-        _backdrop.Opacity = 0;
-        _contentHost.Opacity = 0;
+        // 背景直接到位（模糊桌面本来就该"瞬间出现"），只让内容淡入。
+        // 两层全屏 opacity 动画意味着每帧两次全屏合成，4K 下白白多掉几帧。
+        _backdrop.Opacity = 1;
+        _contentHost.Opacity = ContentFade ? 0 : 1;
 
-        var bgFade = new DoubleAnimation(1, TimeSpan.FromMilliseconds(260))
+        if (ContentFade)
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        _backdrop.BeginAnimation(OpacityProperty, bgFade);
+            // 只做一段短淡入（140ms）+ 从 0.3 起淡：全屏 opacity 动画每帧要合成整块 4K，
+            // 时间越长掉帧越多（实测 240ms 淡入把帧间隔从 16.8ms 拉到 18.4ms）。
+            _contentHost.Opacity = 0.3;
+            var contentFade = new DoubleAnimation(1, TimeSpan.FromMilliseconds(140))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            _contentHost.BeginAnimation(OpacityProperty, contentFade);
+        }
 
-        var contentFade = new DoubleAnimation(1, TimeSpan.FromMilliseconds(240))
+        if (AnimateZoom)
         {
-            BeginTime = TimeSpan.FromMilliseconds(70),
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        _contentHost.BeginAnimation(OpacityProperty, contentFade);
-
-        _enter.ScaleX = 1.035;
-        _enter.ScaleY = 1.035;
-        var zoom = new DoubleAnimation(1, TimeSpan.FromMilliseconds(340))
+            _enter.ScaleX = 1.035;
+            _enter.ScaleY = 1.035;
+            var zoom = new DoubleAnimation(1, TimeSpan.FromMilliseconds(340))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
+            _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+        }
+        else
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        };
-        _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
-        _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+            _enter.ScaleX = 1;
+            _enter.ScaleY = 1;
+        }
 
         FocusSearch();
+    }
+
+    /// <summary>
+    /// 打开动画期间的帧间隔采样：诊断"打开有点卡"用。
+    /// 每帧贴一次时间戳，跑满 durationMs 后把最大/95 分位帧间隔写进 fly.log。
+    /// </summary>
+    private void StartFrameProbe(string tag, int durationMs = 1100)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var last = start;
+        var gaps = new List<double>(128);
+        EventHandler? onFrame = null;
+        onFrame = (_, _) =>
+        {
+            var now = Stopwatch.GetTimestamp();
+            gaps.Add((now - last) * 1000.0 / Stopwatch.Frequency);
+            last = now;
+            var elapsed = (now - start) * 1000.0 / Stopwatch.Frequency;
+            if (elapsed < durationMs) return;
+            CompositionTarget.Rendering -= onFrame;
+            if (gaps.Count < 3) return;
+            var sorted = gaps.OrderBy(g => g).ToList();
+            var p95 = sorted[Math.Min(sorted.Count - 1, (int)(sorted.Count * 0.95))];
+            var slow = gaps.Count(g => g > 20);
+            RunLog.AppendFly($"launchpad: frames[{tag}] n={sorted.Count} max={RunLog.F(sorted[^1])}ms " +
+                             $"p95={RunLog.F(p95)}ms avg={RunLog.F(gaps.Average())}ms over20={slow} " +
+                             $"span={RunLog.F(elapsed)}ms tier={RenderCapability.Tier >> 16} fade={ContentFade}");
+        };
+        CompositionTarget.Rendering += onFrame;
     }
 
     /// <summary>打开后直接能打字（Mac 就是打开即输入）；Win32 前台切换有延迟，补两次焦点。</summary>
@@ -542,6 +740,50 @@ internal sealed class LaunchpadWindow : Window
         t.Start();
     }
 
+    /// <summary>复用窗口时重新取当前显示器的模糊背景（Dock 空闲时已抓好，命中 0ms）。</summary>
+    private void RefreshBackdrop()
+    {
+        if (_pxW <= 0 || _pxH <= 0) return;
+        var bg = TakeBackdrop((int)_pxX, (int)_pxY, (int)_pxW, (int)_pxH);
+        if (bg != null) _backdrop.Source = bg;
+    }
+
+    /// <summary>窗口复用：Dock 侧的应用列表变了（新装/卸载、缓存过期）时换掉条目。</summary>
+    public void UpdateApps(IEnumerable<(string Name, string Path, string? Exe)> apps)
+    {
+        _all.Clear();
+        foreach (var a in apps)
+        {
+            _all.Add(new AppItem
+            {
+                Name = a.Name,
+                Path = a.Path,
+                Exe = a.Exe,
+                Category = Classify(a.Name, a.Exe)
+            });
+        }
+        _appsDirty = true;      // 下次打开重建网格
+    }
+
+    /// <summary>
+    /// 预热：只建 hwnd 和整棵视觉树，不显示窗口（EnsureHandle 不 Show，用户看不到任何东西）。
+    /// 首次打开那 250ms 的固定成本（建 hwnd、算显示器/DPI、建网格）就在这里提前付掉。
+    /// </summary>
+    public void PrewarmHandle()
+    {
+        if (_hwndReady) return;
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            new WindowInteropHelper(this).EnsureHandle();
+            RunLog.AppendFly($"launchpad: prewarm handle {sw.ElapsedMilliseconds}ms built={_hwndReady}");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"launchpad: prewarm handle fail {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
     public void CloseAnimated()
     {
         if (_closing) return;
@@ -553,18 +795,25 @@ internal sealed class LaunchpadWindow : Window
         };
         fade.Completed += (_, _) =>
         {
-            try { Close(); } catch { /* 已关 */ }
+            // 隐藏而不是销毁：4K 全屏窗口的渲染表面、整棵图标网格都留着，
+            // 下次打开只剩一次 Show + 淡入（实测重建窗口这条路首帧要 130ms 以上）。
+            try { Hide(); } catch { /* 已隐藏 */ }
+            RunLog.AppendFly("launchpad: hidden");
+            // 窗口没了、桌面重新露出来：趁这会儿抓好下一次要用的模糊背景
+            PrewarmBackdropAfterClose();
         };
         _contentHost.BeginAnimation(OpacityProperty, fade);
-        _backdrop.BeginAnimation(OpacityProperty, fade);
 
         // 退场时往回收一点，和打开时的 1.035 → 1 形成对称（Mac 的启动台进/出都是"呼吸"的）
-        var zoom = new DoubleAnimation(0.985, TimeSpan.FromMilliseconds(190))
+        if (AnimateZoom)
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-        };
-        _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
-        _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+            var zoom = new DoubleAnimation(0.985, TimeSpan.FromMilliseconds(190))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+            };
+            _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
+            _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+        }
     }
 
     // ---------------- 搜索 / 分类 ----------------
@@ -706,6 +955,7 @@ internal sealed class LaunchpadWindow : Window
         _page = 0;
         _slide.BeginAnimation(TranslateTransform.XProperty, null);
         _slide.X = 0;
+        _appsDirty = false;
         RebuildPages();
         LoadIconsAsync();
     }
@@ -768,6 +1018,7 @@ internal sealed class LaunchpadWindow : Window
     private void RebuildPages()
     {
         _pages.Children.Clear();
+        _pageBuilt.Clear();
         _dotList.Clear();
         _dots.Children.Clear();
         _slots.Clear();
@@ -777,14 +1028,14 @@ internal sealed class LaunchpadWindow : Window
 
         // 搜索时结果少，按结果数收窄列数并整体居中（不然一个结果孤零零挂在左上角）
         var searching = (_search.Text ?? "").Trim().Length > 0;
-        var useCols = searching ? Math.Clamp(_filtered.Count, 1, Cols) : Cols;
+        _useCols = searching ? Math.Clamp(_filtered.Count, 1, Cols) : Cols;
 
-        var perPage = useCols * Rows;
-        var pageCount = Math.Max(1, (_filtered.Count + perPage - 1) / perPage);
-        var gridW = useCols * CellW;
+        _perPage = _useCols * Rows;
+        var pageCount = Math.Max(1, (_filtered.Count + _perPage - 1) / _perPage);
+        var gridW = _useCols * CellW;
         var gridH = Rows * CellH;
-        var startX = Math.Max(30, (_pageW - gridW) / 2);
-        var startY = Math.Max(6, (_viewportH - gridH) * 0.42);
+        _gridStartX = Math.Max(30, (_pageW - gridW) / 2);
+        _gridStartY = Math.Max(6, (_viewportH - gridH) * 0.42);
 
         for (var p = 0; p < pageCount; p++)
         {
@@ -796,14 +1047,56 @@ internal sealed class LaunchpadWindow : Window
             };
             Canvas.SetLeft(pageCanvas, p * _pageW);
             _pages.Children.Add(pageCanvas);
+            _pageBuilt[pageCanvas] = false;
 
-            for (var slot = 0; slot < perPage; slot++)
+            var dot = new Border
             {
-                var idx = p * perPage + slot;
-                if (idx >= _filtered.Count) break;
-                var app = _filtered[idx];
-                var col = slot % useCols;
-                var row = slot / useCols;
+                Width = 7,
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
+                Margin = new Thickness(4.5, 0, 4.5, 0),
+                Background = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
+            };
+            _dots.Children.Add(dot);
+            _dotList.Add(dot);
+        }
+        UpdateDots();
+
+        // 只先建当前页：4K 下每个 cell 是 Button + Image + 2 个 TextBlock，
+        // 一次把两页 64 个全建出来，首帧光栅化要多花几十毫秒（实测首帧尖峰 63–137ms）。
+        BuildPageCells(_page);
+
+        var slots = _slots.Count;
+        var pages = pageCount;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            RunLog.AppendFly($"launchpad: grid slots={slots} pages={pages} viewH={RunLog.F(_viewportH)} " +
+                             $"actual={RunLog.F(_viewport.ActualHeight)}x{RunLog.F(_viewport.ActualWidth)} " +
+                             $"start={RunLog.F(_gridStartX)},{RunLog.F(_gridStartY)} pageW={RunLog.F(_pageW)} " +
+                             $"win={RunLog.F(Width)}x{RunLog.F(Height)} dpi={RunLog.F(_dpi)}");
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    /// <summary>某页的图标格子按需构建（首次打开只建当前页，翻到哪页建哪页）。</summary>
+    private void BuildPageCells(int page)
+    {
+        if (page < 0 || page >= _pages.Children.Count) return;
+        var pageCanvas = (Canvas)_pages.Children[page];
+        if (_pageBuilt.TryGetValue(pageCanvas, out var built) && built) return;
+        _pageBuilt[pageCanvas] = true;
+
+        var useCols = _useCols;
+        var perPage = _perPage;
+        var startX = _gridStartX;
+        var startY = _gridStartY;
+
+        for (var slot = 0; slot < perPage; slot++)
+        {
+            var idx = page * perPage + slot;
+            if (idx >= _filtered.Count) break;
+            var app = _filtered[idx];
+            var col = slot % useCols;
+            var row = slot / useCols;
 
                 var image = new Image
                 {
@@ -816,7 +1109,9 @@ internal sealed class LaunchpadWindow : Window
                 };
                 var iconScale = new ScaleTransform(1, 1);
                 image.RenderTransform = iconScale;
-                RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+                // 图标源是 256px 的 shell 图标，这里要缩到 112 DIP（1.75 倍屏 = 196px）；
+                // Linear 缩小看不出差别，HighQuality 在整窗缩放动画里每帧都要重新过滤一遍。
+                RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.Linear);
 
                 if (app.Icon != null) image.Source = app.Icon;
 
@@ -899,30 +1194,9 @@ internal sealed class LaunchpadWindow : Window
                 Canvas.SetTop(cell, startY + row * CellH);
                 pageCanvas.Children.Add(cell);
                 _slots.Add((image, app));
-            }
-
-            var dot = new Border
-            {
-                Width = 7,
-                Height = 7,
-                CornerRadius = new CornerRadius(3.5),
-                Margin = new Thickness(4.5, 0, 4.5, 0),
-                Background = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
-            };
-            _dots.Children.Add(dot);
-            _dotList.Add(dot);
         }
-        UpdateDots();
 
-        var slots = _slots.Count;
-        var pages = pageCount;
-        Dispatcher.BeginInvoke(new Action(() =>
-        {
-            RunLog.AppendFly($"launchpad: grid slots={slots} pages={pages} viewH={RunLog.F(_viewportH)} " +
-                             $"actual={RunLog.F(_viewport.ActualHeight)}x{RunLog.F(_viewport.ActualWidth)} " +
-                             $"start={RunLog.F(startX)},{RunLog.F(startY)} pageW={RunLog.F(_pageW)} " +
-                             $"win={RunLog.F(Width)}x{RunLog.F(Height)} dpi={RunLog.F(_dpi)}");
-        }), System.Windows.Threading.DispatcherPriority.Loaded);
+        LoadIconsAsync();
     }
 
     private static void AnimateScale(ScaleTransform scale, double to, int ms)
@@ -950,6 +1224,7 @@ internal sealed class LaunchpadWindow : Window
     {
         if (_dotList.Count == 0) return;
         _page = Math.Clamp(page, 0, _dotList.Count - 1);
+        BuildPageCells(_page);      // 目标页可能是懒建的，翻过去之前先建好，不然会翻出一片空白
         var anim = new DoubleAnimation(-_page * _pageW, TimeSpan.FromMilliseconds(300))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
@@ -966,13 +1241,40 @@ internal sealed class LaunchpadWindow : Window
         var slots = _slots.Where(s => s.Img.Source == null).ToList();
         if (slots.Count == 0) return;
 
+        // 先同步把缓存里已有的图标贴上（Dock 启动 4 秒后预热过，正常情况这里就贴完了）。
+        // 之前一律丢后台再 BeginInvoke 回来，即使全命中也要晚一帧才贴：打开动画开头会看到一排空位。
+        var pending = new List<(Image Img, AppItem App)>();
+        var cachedHits = 0;
+        foreach (var slot in slots)
+        {
+            var key = slot.App.Exe ?? slot.App.Path;
+            ImageSource? cached;
+            bool hit;
+            lock (CacheLock) hit = IconCache.TryGetValue(key, out cached);
+            if (!hit)
+            {
+                pending.Add(slot);
+                continue;
+            }
+            var src = cached ?? LetterIcon(slot.App.Name, 256);
+            slot.App.Icon = src;
+            slot.Img.Source = src;
+            cachedHits++;
+        }
+
+        if (pending.Count == 0)
+        {
+            RunLog.AppendFly($"launchpad: icons cached={cachedHits}");
+            return;
+        }
+
         Task.Run(() =>
         {
-            var results = new (Image Img, AppItem App, ImageSource? Icon)[slots.Count];
+            var results = new (Image Img, AppItem App, ImageSource? Icon)[pending.Count];
             // 4 路并行：串行取 60 多个 shell 图标要 1 秒多，打开时会明显"空一下"
-            Parallel.For(0, slots.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
+            Parallel.For(0, pending.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
             {
-                var (img, app) = slots[i];
+                var (img, app) = pending[i];
                 var key = app.Exe ?? app.Path;
                 ImageSource? icon = null;
                 try

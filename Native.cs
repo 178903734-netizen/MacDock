@@ -339,6 +339,17 @@ internal static class Native
     public static extern bool BitBlt(IntPtr hdc, int x, int y, int width, int height,
         IntPtr src, int srcX, int srcY, uint rop);
 
+    /// <summary>抓屏时直接缩放：一次 StretchBlt 缩到目标尺寸，比"全屏 BitBlt + 在托管里缩"快一个数量级。</summary>
+    [DllImport("gdi32.dll")]
+    public static extern bool StretchBlt(IntPtr hdc, int x, int y, int width, int height,
+        IntPtr src, int srcX, int srcY, int srcWidth, int srcHeight, uint rop);
+
+    [DllImport("gdi32.dll")]
+    public static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+    /// <summary>下采样模式：直接丢像素（最快）。之后还要做三次 box blur，锯齿看不出来。</summary>
+    public const int COLORONCOLOR = 3;
+
     public const uint SRCCOPY = 0x00CC0020;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -402,6 +413,7 @@ internal static class Native
     public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO info);
 
     public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const uint MONITOR_DEFAULTTOPRIMARY = 1;
 
     // ---- DPI 感知 ----
     // manifest 里声明了 PerMonitorV2，但发布/提权等场景偶尔不生效（表现为窗口只铺满屏幕的 57%）。
