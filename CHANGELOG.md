@@ -63,3 +63,16 @@
 - 把 index0（微信）拖到 index1 位置：顺序变为 Chrome | 微信 | QQ，重启后保持。
 - 把 index1（微信）拖到条上方 y=1780：run.log 中消失，`dock.json` pinned 11→10，重启后仍不在。
 - 恢复配置后 pinned=11，顺序 Chrome | 微信 | QQ | VSCode。
+
+## 2026-11-30（启动弹跳：macOS launch bounce）
+
+### 新增
+- **点击启动的图标持续弹跳**：点击一个还没运行的应用，Dock 图标循环弹跳（每跳 560ms、上浮 22 DIP，
+  RepeatBehavior.Forever），直到应用窗口出现（`RefreshRunning` 检测到 Running）或 4 秒超时后停止。
+  在此之前只有"新应用出现跳 2 下"和"应用请求注意跳 3 下"，点击启动没有任何反馈。
+- 拖拽开始时会停掉启动弹跳（Move.Y 与拖拽上浮/归位冲突）。
+
+### 验证
+- 用 SendInput 点击一个未运行的图标（Google Chrome）：
+  `13:38:56.135 bounce: launch start Google Chrome` → `13:38:57.768 bounce: launch stop Google Chrome`
+  （1.6 秒，窗口出现即停）。

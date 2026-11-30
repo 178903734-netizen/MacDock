@@ -831,6 +831,17 @@ public partial class DockWindow : Window
                 else e.MissingTicks++;
             }
 
+            // 启动弹跳：应用窗口出现就停；4 秒还没出来也停（避免无限跳）
+            if (_launchBounceAt.Count > 0)
+            {
+                var nowMs = _clock.Elapsed.TotalMilliseconds;
+                foreach (var kv in _launchBounceAt.ToList())
+                {
+                    if (kv.Key.Running || nowMs - kv.Value > 4000)
+                        StopLaunchBounce(kv.Key);
+                }
+            }
+
             var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath) && !_hiddenExe.Contains(w.ExePath))
                 .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -1478,6 +1489,8 @@ public partial class DockWindow : Window
                 // 捕获鼠标：拖出区在窗口上方外面，不捕获的话鼠标一离开 Dock 窗口就收不到
                 // MouseMove/ButtonUp，松手既不会移除也不会重排（拖出失效的根因）。
                 CaptureMouse();
+                // 拖拽时停掉启动弹跳（Move.Y 会和拖拽的上浮/归位冲突）
+                if (_dragEntry != null) StopLaunchBounce(_dragEntry);
                 // 拖拽期间冻结波浪和气泡：否则拖着的图标会被放大算法推来推去
                 _hover = 0;
                 _hoverVel = 0;
@@ -2048,12 +2061,54 @@ public partial class DockWindow : Window
             try
             {
                 Process.Start(new ProcessStartInfo(entry.LaunchTarget) { UseShellExecute = true });
+                // macOS 的"打开应用图标跳一跳"：点击启动后一直弹跳，直到应用窗口出现
+                //（RefreshRunning 检测到 Running 或 4 秒超时后停止）。
+                StartLaunchBounce(entry);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("启动失败: " + ex.Message);
             }
         }
+    }
+
+    // ---------------- 启动弹跳（macOS launch bounce）----------------
+    //
+    // 点击 Dock 图标启动一个还没运行的应用时，图标循环弹跳直到窗口出现；
+    // 一次性的 BounceIcon 只适合"新应用出现/来消息"这种固定次数的反馈。
+
+    private readonly Dictionary<DockEntry, double> _launchBounceAt = new();
+
+    private void StartLaunchBounce(DockEntry entry)
+    {
+        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
+        if (v == null) return;
+        var bounce = new DoubleAnimationUsingKeyFrames
+        {
+            Duration = TimeSpan.FromMilliseconds(560),
+            RepeatBehavior = RepeatBehavior.Forever,
+            FillBehavior = FillBehavior.Stop
+        };
+        bounce.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(-22, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(240)),
+            new QuadraticEase { EasingMode = EasingMode.EaseOut }));
+        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(540)),
+            new QuadraticEase { EasingMode = EasingMode.EaseIn }));
+        v.Move.BeginAnimation(TranslateTransform.YProperty, bounce);
+        _launchBounceAt[entry] = _clock.Elapsed.TotalMilliseconds;
+        RunLog.AppendFly($"bounce: launch start {entry.Name}");
+    }
+
+    private void StopLaunchBounce(DockEntry entry)
+    {
+        if (!_launchBounceAt.Remove(entry)) return;
+        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
+        if (v != null)
+        {
+            v.Move.BeginAnimation(TranslateTransform.YProperty, null);
+            v.Move.Y = 0;
+        }
+        RunLog.AppendFly($"bounce: launch stop {entry.Name}");
     }
 
     private DockEntry? _pendingActivate;
