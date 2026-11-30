@@ -111,6 +111,7 @@ public partial class DockWindow : Window
         public List<AppWindow> Windows = new();
         public bool Dynamic;
         public bool Pinned;               // 用户固定（拖拽/右键/配置文件），应用退出后仍保留
+        public bool IsLaunchpad;          // 启动台入口（固定在最左边，不参与拖拽/持久化）
         public int MissingTicks;          // 连续多少次刷新没看到它的窗口（去抖用，避免轮询抖动就删图标）
         public bool Running => Windows.Count > 0;
     }
@@ -739,6 +740,13 @@ public partial class DockWindow : Window
     private void BuildFromScratch()
     {
         _entries.Clear();
+        // 启动台固定在最左边（不参与拖拽排序，也不写进 dock.json）
+        _entries.Add(new DockEntry
+        {
+            Name = "启动台",
+            IsLaunchpad = true,
+            Icon = BuildLaunchpadIcon()
+        });
         var pinned = Shortcuts.LoadPinned(MaxPinned);
         var windows = RunningApps.Enumerate(_hwnd);
         var used = new HashSet<IntPtr>();
@@ -1249,9 +1257,9 @@ public partial class DockWindow : Window
         var n = _visuals.Count;
         if (n == 0 || _dragVisual == null || _dragFromIndex < 0) return false;
 
-        // 目标插入位置：鼠标 X 越过了多少个图标中心（跳过被拖项本身）
+        // 目标插入位置：鼠标 X 越过了多少个图标中心（跳过被拖项本身和启动台）
         var target = 0;
-        for (var i = 0; i < n; i++)
+        for (var i = 1; i < n; i++)   // 0 = 启动台，固定不参与排序
         {
             if (i == _dragFromIndex) continue;
             if (_dragX > _visuals[i].BaseCenter) target++;
@@ -1261,10 +1269,12 @@ public partial class DockWindow : Window
         for (var i = 0; i < n; i++)
         {
             var v = _visuals[i];
+            if (i == 0) continue;                  // 启动台不动
             if (i == _dragFromIndex) continue;
             // 该图标在"拿掉被拖项"后的索引，再按插入位置决定最终索引
             var j = i > _dragFromIndex ? i - 1 : i;
             var finalIndex = j >= target ? j + 1 : j;
+            if (finalIndex < 1) finalIndex = 1;    // 永远给启动台留 0
             var targetCenter = _barBaseLeft + BarPad + finalIndex * _slot + _iconSize / 2;
             StepSpring(ref v.DragShift, ref v.DragShiftVel, targetCenter - v.BaseCenter, 34, dt);
             v.Move.X = v.DragShift;
@@ -1466,6 +1476,7 @@ public partial class DockWindow : Window
         var p = e.GetPosition(Bar);
         var idx = HitIndex(p.X);
         if (idx < 0) return;
+        if (_visuals[idx].Entry.IsLaunchpad) return;   // 启动台是入口，不参与拖拽
         // 先只"武装"：移动超过阈值才算拖拽，短按仍是点击
         _dragEntry = _visuals[idx].Entry;
         _dragVisual = _visuals[idx];
@@ -1672,7 +1683,8 @@ public partial class DockWindow : Window
         if (from >= 0 && from < _entries.Count)
         {
             _entries.RemoveAt(from);
-            var insert = Math.Clamp(to, 0, _entries.Count);
+            // 启动台固定占 0 号位，插入点最小是 1
+            var insert = Math.Max(1, Math.Clamp(to, 0, _entries.Count));
             _entries.Insert(insert, entry);
             RunLog.AppendFly($"drag: reorder {entry.Name} {from}->{insert}");
         }
@@ -1832,6 +1844,15 @@ public partial class DockWindow : Window
         var menu = CreateMenu();
         menu.PlacementTarget = Bar;
         menu.Placement = PlacementMode.MousePoint;
+
+        if (entry.IsLaunchpad)
+        {
+            var openLp = new MenuItem { Header = "打开启动台" };
+            openLp.Click += (_, _) => ToggleLaunchpad();
+            menu.Items.Add(openLp);
+            menu.IsOpen = true;
+            return;
+        }
 
         menu.Items.Add(new MenuItem { Header = entry.Name, IsEnabled = false });
 
@@ -2024,6 +2045,11 @@ public partial class DockWindow : Window
 
     private void ActivateEntry(DockEntry entry)
     {
+        if (entry.IsLaunchpad)
+        {
+            ToggleLaunchpad();
+            return;
+        }
         // 替身层正被上一段动画占用时不能直接 return（用户只会感觉"点了没反应"）：
         // 排队 200ms 后重试，最多 3 次（≈600ms，覆盖一段 380+170ms 的还原动画）。
         if (_busyRestoring || _busyMinAnim || _animLayerBusy || _restoreQueueBusy)
@@ -2113,6 +2139,94 @@ public partial class DockWindow : Window
 
     private DockEntry? _pendingActivate;
     private bool _restoreQueueBusy;
+
+    // ---------------- 启动台（Launchpad）----------------
+
+    private LaunchpadWindow? _launchpad;
+
+    private void ToggleLaunchpad()
+    {
+        if (_launchpad != null)
+        {
+            _launchpad.CloseAnimated();
+            return;
+        }
+        var apps = CollectLaunchpadApps();
+        RunLog.AppendFly($"launchpad: open apps={apps.Count}");
+        _launchpad = new LaunchpadWindow(apps);
+        _launchpad.Closed += (_, _) =>
+        {
+            _launchpad = null;
+            RunLog.AppendFly("launchpad: closed");
+        };
+        _launchpad.ShowAnimated();
+    }
+
+    /// <summary>启动台列表：桌面/开始菜单全部快捷方式 + 运行中应用 + Dock 固定项，按 exe 去重。</summary>
+    private List<(string Name, string Path, string? Exe)> CollectLaunchpadApps()
+    {
+        var list = new List<(string, string, string?)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var lnk in Shortcuts.ScanAllShortcuts())
+            {
+                var name = Path.GetFileNameWithoutExtension(lnk);
+                var exe = Shortcuts.ResolveTarget(lnk);
+                if (!seen.Add(exe ?? lnk)) continue;
+                list.Add((name, lnk, exe));
+            }
+        }
+        catch
+        {
+            // 扫描失败不影响已有结果
+        }
+        try
+        {
+            foreach (var w in RunningApps.Enumerate(_hwnd))
+            {
+                if (!seen.Add(w.ExePath)) continue;
+                list.Add((Path.GetFileNameWithoutExtension(w.ExePath), w.ExePath, w.ExePath));
+            }
+        }
+        catch
+        {
+            // 窗口枚举失败不影响
+        }
+        foreach (var e in _entries.Where(x => !x.IsLaunchpad && !string.IsNullOrEmpty(x.ExePath)))
+        {
+            if (!seen.Add(e.ExePath!)) continue;
+            list.Add((e.Name, e.LaunchTarget ?? e.ExePath!, e.ExePath));
+        }
+        return list.OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
+    }
+
+    /// <summary>启动台图标：圆角深色底 + 3×3 白点（macOS Launchpad 的九宫格）。</summary>
+    private ImageSource BuildLaunchpadIcon()
+    {
+        var dpi = ScreenDpi;
+        var size = (int)Math.Ceiling(MaxIconSize * PeakScale * dpi);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var rr = size * 0.22;
+            var bg = new LinearGradientBrush(
+                Color.FromRgb(0x3E, 0x3E, 0x48), Color.FromRgb(0x1C, 0x1C, 0x22), 90);
+            dc.DrawRoundedRectangle(bg,
+                new Pen(new SolidColorBrush(Color.FromArgb(0x35, 0xFF, 0xFF, 0xFF)), Math.Max(1, size * 0.012)),
+                new Rect(size * 0.03, size * 0.03, size * 0.94, size * 0.94), rr, rr);
+            var dot = new SolidColorBrush(Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF));
+            var gap = size * 0.19;
+            var r = size * 0.048;
+            for (var y = -1; y <= 1; y++)
+                for (var x = -1; x <= 1; x++)
+                    dc.DrawEllipse(dot, null, new Point(size * 0.5 + x * gap, size * 0.5 + y * gap), r, r);
+        }
+        var rtb = new RenderTargetBitmap(size, size, 96 * dpi, 96 * dpi, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
 
     private void RetryQueuedActivate(int attempt)
     {

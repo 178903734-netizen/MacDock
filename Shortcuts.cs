@@ -115,6 +115,9 @@ internal static class Shortcuts
         return result;
     }
 
+    /// <summary>启动台用：全量扫描桌面/开始菜单的快捷方式（不做 Preferred 排序、"MacDock"等排除仍然生效）。</summary>
+    public static List<string> ScanAllShortcuts() => Scan();
+
     private static List<string> Scan()
     {
         var dirs = new[]
