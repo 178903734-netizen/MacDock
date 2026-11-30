@@ -1677,6 +1677,15 @@ public partial class DockWindow : Window
     private readonly HashSet<IntPtr> _selfMinimizing = new();
     private (IntPtr Hwnd, int DownX, int DownY, Task<(BitmapSource Shot, Rect RectPx)?>? Prep)? _pendingMinClick;
 
+    // 认领式最小化：点标题栏右侧但没被认成"最小化按钮"时，先抓图 + 临时关掉该窗口的系统过渡；
+    // 若随后 ClaimWindowMs 内这个窗口真的最小化了（EVENT_SYSTEM_MINIMIZESTART），就说明这一下
+    // 点的就是最小化——用点击瞬间抓的图播 genie。不再依赖"右起第 3 格"的几何猜测，
+    // Electron/Qt/自绘 WPF 这类拿不到 HTMINBUTTON 的窗口也能覆盖。
+    // 没最小化就立刻 DropPendingClaim 把过渡还回去，窗口完全不受影响。
+    private (IntPtr Hwnd, Task<(BitmapSource Shot, Rect RectPx)?>? Prep, double At)? _pendingClaim;
+    private object? _claimToken;
+    private const double ClaimWindowMs = 500;
+
     private void InstallMinimizeHook()
     {
         _winEventProc = OnWinEvent;
@@ -1766,6 +1775,18 @@ public partial class DockWindow : Window
     {
         if (_selfMinimizing.Contains(hwnd)) return;   // 自己拦下的，替身正在播
 
+        // 认领：刚才点过这个窗口的标题栏、已经抓图并关了系统过渡。
+        // 0x16 就是"这次点击确实触发了最小化"的证明——不用管按钮长什么样。
+        var claim = _pendingClaim;
+        if (claim != null && claim.Value.Hwnd == hwnd &&
+            _clock.Elapsed.TotalMilliseconds - claim.Value.At <= ClaimWindowMs + 200)
+        {
+            _pendingClaim = null;
+            _claimToken = null;
+            PlayClaimedMinimize(hwnd, claim.Value.Prep);
+            return;
+        }
+
         // 系统路径（Win+D/程序自己最小化/拦不到的自绘按钮）：替身不播（系统动画在播，不能盖两层）。
         //
         // 以前这里会在事件之后 Task.Run 抢拍一张"画面+矩形"存快照——但 WinEvent 是事后通知，
@@ -1797,6 +1818,123 @@ public partial class DockWindow : Window
                 // 抢拍失败不影响系统动画
             }
         });
+    }
+
+    /// <summary>
+    /// 认领一个"可能是最小化"的点击：抓图 + 临时关掉该窗口的系统过渡。
+    /// 之后 0x16 真的来了，说明点中的就是最小化——用这张图播 genie；
+    /// 超时没来就 DropPendingClaim 把过渡还回去，窗口完全不受影响。
+    /// 判据只有"点击在标题条右侧按钮区 + 随后窗口真的最小化了"，不猜按钮长什么样。
+    /// </summary>
+    private void TryClaimMinimize(IntPtr root, int x, int y)
+    {
+        var rect = RunningApps.VisibleRectPx(root) ?? RunningApps.WindowRectPx(root);
+        if (rect == null) return;
+        var r = rect.Value;
+
+        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        var capH = Math.Min(40 * dpi, Math.Max(24 * dpi, r.Height * 0.06));
+        if (y < r.Top || y > r.Top + capH) return;           // 只在标题条高度内
+        if (x < r.Right - 420 * dpi) return;                 // 只在右侧按钮区
+
+        // 只认 Dock 认识的窗口，避免影响普通软件自己的标题栏行为
+        var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == root));
+        if (entry == null) return;
+
+        DropPendingClaim();                                  // 上一个还没兑现的认领先收尾
+        if (_animLayerBusy || _busyMinAnim || _busyRestoring) return;
+
+        var screenShot = Native.GetForegroundWindow() == root;
+        var prep = Task.Run(() => RunningApps.CaptureWindow(root, screenShot));
+        var token = _claimToken = new object();
+        _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
+        DisableTransitions(root);   // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去
+        RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
+
+        WarmClaimTexture(prep);
+
+        _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!ReferenceEquals(_claimToken, token)) return;   // 已被新的认领覆盖
+                DropPendingClaim();
+            });
+        });
+    }
+
+    /// <summary>认领没兑现（这次点击不是最小化）：把系统过渡还回去。</summary>
+    private void DropPendingClaim()
+    {
+        var c = _pendingClaim;
+        if (c == null) return;
+        _pendingClaim = null;
+        EnableTransitions(c.Value.Hwnd);
+        RunLog.AppendFly($"minhook: claim expired hwnd={c.Value.Hwnd} (no 0x16)");
+    }
+
+    /// <summary>抓图完成后先把纹理传进替身层（GPU 上传是最贵的一步），0x16 来了就能立刻开播。</summary>
+    private void WarmClaimTexture(Task<(BitmapSource Shot, Rect RectPx)?> prep)
+    {
+        _ = prep.ContinueWith(t =>
+        {
+            if (t.Status != TaskStatus.RanToCompletion || t.Result == null) return;
+            var layer = _dcompFly;
+            if (layer == null) return;
+            try
+            {
+                // SetTexture 内部有锁，后台线程上传不卡 UI；0x16 时 PrepareFly 遇到同一张图会跳过上传
+                layer.SetTexture(t.Result.Value.Shot);
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly("minhook: claim warm failed " + ex.Message);
+            }
+        }, TaskScheduler.Default);
+    }
+
+    /// <summary>认领成立：窗口已被系统最小化（过渡已关，瞬时完成），用点击时的抓图补一段 genie。</summary>
+    private async void PlayClaimedMinimize(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?>? prep)
+    {
+        if (!BeginMinAnim(hwnd))
+        {
+            EnableTransitions(hwnd);
+            return;
+        }
+
+        try
+        {
+            (BitmapSource Shot, Rect RectPx)? state = null;
+            if (prep != null)
+            {
+                var done = await Task.WhenAny(prep, Task.Delay(220));
+                if (ReferenceEquals(done, prep) && prep.Status == TaskStatus.RanToCompletion) state = prep.Result;
+            }
+
+            var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+            var iconPx = entry != null ? IconScreenRectPx(entry) : null;
+            if (entry == null || iconPx == null || state == null)
+            {
+                RunLog.AppendFly($"minhook: claimed no anim hwnd={hwnd} entry={entry != null} icon={iconPx != null} shot={state != null}");
+                EndMinAnim(hwnd);
+                return;
+            }
+
+            var (shot, rectPx) = state.Value;
+            RunningApps.StoreSnapshot(hwnd, shot, rectPx);
+            _selfMinimizing.Add(hwnd);
+            RunLog.AppendFly($"minhook: claimed play hwnd={hwnd} from={rectPx.Left:0},{rectPx.Top:0} " +
+                             $"{rectPx.Width:0}x{rectPx.Height:0} to={iconPx.Value.Left:0},{iconPx.Value.Top:0} " +
+                             $"{iconPx.Value.Width:0}x{iconPx.Value.Height:0}");
+            // 真窗口此刻已经被系统最小化了（点击已放行），这里只补替身，不再动窗口
+            PlayMinimizeFly(hwnd, shot, rectPx, iconPx.Value, null);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("minhook: claimed anim failed " + ex.Message);
+            EnableTransitions(hwnd);
+            EndMinAnim(hwnd);
+        }
     }
 
     /// <summary>
@@ -1965,7 +2103,13 @@ public partial class DockWindow : Window
             return false;
         }
 
-        if (!isMinButton) return false;
+        if (!isMinButton)
+        {
+            // 标准按钮和几何都没认出来，但点击确实落在标题条右侧按钮区。
+            // 不再猜"是不是最小化"：抓图 + 关过渡，等 0x16 事件来认领（见 TryClaimMinimize）。
+            if (ht != Native.HTMAXBUTTON) TryClaimMinimize(root, x, y);
+            return false;
+        }
 
         // 只管 Dock 认识的窗口；不认识的不拦（避免影响没装 Dock 语义的普通使用）。
         // 注意：这里不要再用"图标矩形能否算出来"当前置条件——算不出来时会让点击整体放行，

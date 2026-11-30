@@ -1,0 +1,23 @@
+<tool_output>
+2026年11月29日 20:41:26
+
+
+
+
+Id        : 15892
+StartTime : 2026/11/29 20:39:39
+Path      : D:\MacDock\release\win-x64\MacDockPrototype.exe
+
+
+
+
+
+LastWriteTime : 2026/11/29 20:37:53
+Length        : 66158958
+
+
+
+
+
+LastWriteTime : 2026/11/29 20:40:46
+</tool_output>

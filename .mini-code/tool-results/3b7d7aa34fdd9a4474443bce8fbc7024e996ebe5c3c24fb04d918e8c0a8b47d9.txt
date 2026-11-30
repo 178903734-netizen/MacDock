@@ -1,0 +1,4 @@
+<tool_output>
+C:\Users\23764\Desktop\MacDock.lnk -> C:\Users\23764\AppData\Local\Programs\MacDock\MacDock.exe | args= | workdir=C:\Users\23764\AppData\Local\Programs\MacDock
+C:\Users\23764\Desktop\MacDock ԭ��.lnk -> D:\MacDock\prototype\publish\MacDockPrototype.exe | args= | workdir=D:\MacDock\prototype\publish
+</tool_output>

@@ -1,0 +1,22 @@
+<tool_output>
+18:10:54.700 test-minimize: starting
+18:10:55.241 dcomp: swapchain 3840x2160 msaa=4x
+18:10:55.479 dock: dcomp fly ready 3840x2160
+18:10:56.062 hook installed=27134687
+18:10:56.063 minhook installed=True err=0
+18:10:57.137 test-minimize: notepad pid=19628
+18:10:59.140 test-minimize: window before=1002,175 1023x707 minButton=1866,200
+18:11:00.175 test-minimize: clicked minimize (intercept path)
+18:11:02.253 test-minimize: after minimize iconic=False lumaMin=83.0 samples=21 blackFrame=no
+18:11:02.254 test-minimize: NOT minimized, abort
+=== procs ===
+
+   Id ProcessName      StartTime          
+   -- -----------      ---------          
+12316 MacDockPrototype 2026/11/29 18:02:58
+27992 MacDockPrototype 2026/11/29 18:03:02
+19628 notepad          2026/11/29 18:10:57
+
+
+taskbarVisible=False
+</tool_output>

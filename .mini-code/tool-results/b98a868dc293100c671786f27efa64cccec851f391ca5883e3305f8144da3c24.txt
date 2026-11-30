@@ -1,0 +1,204 @@
+<tool_output>
+=== fly.log head 80 ===
+22:39:28.777 test-minimize: starting
+22:39:29.364 dcomp: swapchain 3840x2160 msaa=4x
+22:39:29.610 dock: dcomp fly ready 3840x2160
+22:39:30.196 hook installed=134811563
+22:39:30.197 minhook installed=True err=0
+22:39:31.276 test-minimize: notepad pid=35376
+22:39:33.272 test-minimize: window before=1002,175 1023x707 minButton=1866,200
+22:39:33.287 minhook: down on HTMINBUTTON hwnd=3017052 at=1866,200 foreground=True
+22:39:33.288 minhook: intercept minimize hwnd=3017052
+22:39:33.289 test-minimize: clicked minimize (intercept path)
+22:39:33.316 minhook: play from=1002,175 1023x707 shot=1023x707 to=2466,2065 63x63 visual=2466,2066 63x63 delta=(0,1,0)
+22:39:33.321 dcomp: swapchain resized 1551x1977 scale=1
+22:39:33.382 winEvent evt=0x16 hwnd=3017052 idObject=0
+22:39:34.001 dcomp: anim frames=30 dur=420ms
+22:39:35.298 test-minimize: after minimize iconic=True lumaMin=214.5 samples=21 blackFrame=no
+22:39:36.798 test-minimize: ICON GEOMETRY computed=2466,2065 63x63 visual=2466,2066 63x63 delta=(0,1,0) verdict=OK
+22:39:36.799 test-minimize: TestRestore hwnd=3017052
+22:39:36.802 restore: entry=notepad from=2466,2065 to=1002,175 1023x707 shot=1023x707 toMax=False cached=True
+22:39:36.818 test-minimize: clicked dock icon (restore)
+22:39:37.217 dcomp: anim frames=27 dur=380ms
+22:39:37.259 winEvent evt=0x17 hwnd=3017052 idObject=0
+22:39:37.450 dcomp: anim frames=14 dur=170ms
+22:39:37.497 restore: afterHide luma=251.2 rect=1023x707
+22:39:38.812 test-minimize: after restore iconic=False rect=1002,175 1023x707 delta=(0,0,0,0) lumaMin=214.6 samples=25 blackFrame=no
+22:39:38.812 test-minimize: VERDICT restorePos=OK
+22:39:40.323 test-minimize: minimize via system (event path)
+22:39:40.324 winEvent evt=0x16 hwnd=3017052 idObject=0
+22:39:40.325 fly: skip event-path minimize hwnd=3017052 (system animation only)
+22:39:42.326 test-minimize: after event-path minimize iconic=True lumaMin=214.5 samples=25 blackFrame=no
+22:39:43.836 test-minimize: ICON GEOMETRY computed=2466,2065 63x63 visual=2466,2066 63x63 delta=(0,1,0) verdict=OK
+22:39:43.836 test-minimize: TestRestore hwnd=3017052
+22:39:43.837 restore: entry=notepad from=2466,2065 to=1002,175 1023x707 shot=1023x707 toMax=False cached=True
+22:39:43.853 test-minimize: clicked dock icon (restore #2)
+22:39:44.250 dcomp: anim frames=27 dur=380ms
+22:39:44.310 winEvent evt=0x17 hwnd=3017052 idObject=0
+22:39:44.500 dcomp: anim frames=15 dur=170ms
+22:39:44.547 restore: afterHide luma=251.2 rect=1023x707
+22:39:45.847 test-minimize: final iconic=False rect=1002,175 1023x707 delta=(0,0)
+22:39:45.847 test-minimize: finished at phase=9
+22:39:52.035 dcomp: swapchain 3840x2160 msaa=4x
+22:39:52.275 dock: dcomp fly ready 3840x2160
+22:39:52.864 hook installed=811143507
+22:39:52.864 minhook installed=True err=0
+22:41:11.282 restore: no snapshot for VoiceDock -> system animation
+22:41:11.315 winEvent evt=0x17 hwnd=67372 idObject=0
+22:41:12.699 winEvent evt=0x16 hwnd=67372 idObject=0
+22:41:12.702 fly: skip event-path minimize hwnd=67372 (system animation only)
+22:41:15.458 restore: no snapshot for pythonw -> system animation
+22:41:15.478 winEvent evt=0x17 hwnd=461534 idObject=0
+22:41:17.193 minhook: down on HTMINBUTTON hwnd=461534 at=2498,253 foreground=True
+22:41:17.273 minhook: intercept minimize hwnd=461534
+22:41:17.293 minhook: play from=907,223 1767x1225 shot=1767x1225 to=2389,2065 63x63 visual=2388,2066 63x63 delta=(1,1,0)
+22:41:17.298 dcomp: swapchain resized 1791x1929 scale=1
+22:41:17.358 winEvent evt=0x16 hwnd=461534 idObject=0
+22:41:18.000 dcomp: anim frames=30 dur=420ms
+22:41:19.390 restore: entry=pythonw from=2362,2035 to=907,223 1767x1225 shot=1767x1225 toMax=False cached=True
+22:41:19.800 dcomp: anim frames=27 dur=380ms
+22:41:19.869 winEvent evt=0x17 hwnd=461534 idObject=0
+22:41:20.066 dcomp: anim frames=14 dur=170ms
+22:41:21.102 winEvent evt=0x16 hwnd=461534 idObject=0
+22:41:21.104 fly: skip event-path minimize hwnd=461534 (system animation only)
+22:41:33.279 minhook: down on HTMINBUTTON hwnd=66834 at=2120,736 foreground=True
+22:41:33.368 minhook: intercept minimize hwnd=66834
+22:41:33.380 minhook: play from=1248,717 1056x812 shot=1056x812 to=2679,2067 60x60 visual=2679,2068 60x60 delta=(0,1,1)
+22:41:33.382 dcomp: swapchain resized 1515x1434 scale=1
+22:41:33.433 winEvent evt=0x16 hwnd=66834 idObject=0
+22:41:33.866 dcomp: anim frames=30 dur=420ms
+22:41:35.950 restore: entry=Doubao from=2646,2034 to=1248,717 1056x812 shot=1056x812 toMax=False cached=True
+22:41:36.367 dcomp: anim frames=27 dur=380ms
+22:41:36.423 winEvent evt=0x17 hwnd=66834 idObject=0
+22:41:36.616 dcomp: anim frames=15 dur=170ms
+22:41:38.311 minhook: down on HTMINBUTTON hwnd=66834 at=2095,739 foreground=True
+22:41:38.416 minhook: intercept minimize hwnd=66834
+22:41:38.433 minhook: play from=1248,717 1056x812 shot=1056x812 to=2679,2067 60x60 visual=2679,2068 60x60 delta=(0,1,0)
+22:41:38.475 winEvent evt=0x16 hwnd=66834 idObject=0
+22:41:38.917 dcomp: anim frames=30 dur=420ms
+22:41:40.262 restore: entry=Doubao from=2642,2030 to=1248,717 1056x812 shot=1056x812 toMax=False cached=True
+22:41:40.683 dcomp: anim frames=27 dur=380ms
+22:41:40.742 winEvent evt=0x17 hwnd=66834 idObject=0
+22:41:40.933 dcomp: anim frames=15 dur=170ms
+=== fly.log tail 120 ===
+23:20:29.947 winEvent evt=0x17 hwnd=67292 idObject=0
+23:20:30.146 dcomp: anim frames=15 dur=170ms
+23:20:36.770 restore: no snapshot for FlClash -> system animation
+23:20:36.786 winEvent evt=0x17 hwnd=460256 idObject=0
+23:20:38.344 winEvent evt=0x16 hwnd=460256 idObject=0
+23:20:38.348 fly: skip event-path minimize hwnd=460256 (system animation only)
+23:20:38.350 fly: event-path snapshot stored hwnd=460256 262x38
+23:21:57.110 restore: entry=ZCode from=2380,2019 to=-31989,-32000 254x34 shot=254x34 toMax=False cached=True
+23:21:57.111 dcomp: swapchain resized 2048x2048 scale=2
+23:21:57.546 dcomp: anim frames=28 dur=380ms
+23:21:57.815 winEvent evt=0x17 hwnd=7868424 idObject=0
+23:21:58.012 dcomp: anim frames=15 dur=170ms
+23:21:59.315 winEvent evt=0x16 hwnd=7868424 idObject=0
+23:21:59.317 fly: skip event-path minimize hwnd=7868424 (system animation only)
+23:21:59.319 fly: event-path snapshot stored hwnd=7868424 254x34
+23:22:02.306 restore: no snapshot for pythonw -> system animation
+23:22:02.344 winEvent evt=0x17 hwnd=461534 idObject=0
+23:22:03.935 winEvent evt=0x16 hwnd=461534 idObject=0
+23:22:03.936 fly: skip event-path minimize hwnd=461534 (system animation only)
+23:22:03.938 fly: event-path snapshot stored hwnd=461534 254x45
+23:22:38.099 dcomp: swapchain 3840x2160 msaa=4x
+23:22:38.365 dock: dcomp fly ready 3840x2160
+23:22:39.046 hook installed=491915831
+23:22:39.050 minhook installed=True err=0
+23:22:40.566 restore: no snapshot for msedge -> system animation
+23:22:40.603 winEvent evt=0x17 hwnd=7606502 idObject=0
+23:22:42.631 minhook: down on HTMINBUTTON hwnd=7606502 at=3332,97 foreground=True
+23:22:42.765 minhook: intercept minimize hwnd=7606502
+23:22:42.791 minhook: play from=368,49 3180x1761 shot=3180x1761 to=2431,2062 70x70 visual=2388,2023 109x110 delta=(43,39,39)
+23:22:42.797 dcomp: swapchain resized 1602x1054 scale=2
+23:22:42.991 winEvent evt=0x16 hwnd=7606502 idObject=0
+23:22:43.562 dcomp: anim frames=30 dur=420ms
+23:22:45.190 restore: no snapshot for 公众号排版器 -> system animation
+23:22:45.243 winEvent evt=0x17 hwnd=13765158 idObject=0
+23:22:46.561 minhook: down on HTMINBUTTON hwnd=13765158 at=2559,190 foreground=True
+23:22:46.657 minhook: intercept minimize hwnd=13765158
+23:22:46.682 minhook: play from=1190,142 1578x1122 shot=1578x1122 to=2179,2062 70x70 visual=2178,2063 71x70 delta=(1,2,1)
+23:22:46.687 dcomp: swapchain resized 1602x2014 scale=1
+23:22:46.740 winEvent evt=0x16 hwnd=13765158 idObject=0
+23:22:47.179 dcomp: anim frames=29 dur=420ms
+23:23:15.080 dcomp: swapchain 3840x2160 msaa=4x
+23:23:15.330 dock: dcomp fly ready 3840x2160
+23:23:15.906 hook installed=586548905
+23:23:15.908 minhook installed=True err=0
+23:23:22.472 restore: no snapshot for ZCode -> system animation
+23:23:22.494 winEvent evt=0x17 hwnd=7868424 idObject=0
+23:23:24.141 winEvent evt=0x16 hwnd=7868424 idObject=0
+23:23:24.146 fly: skip event-path minimize hwnd=7868424 (system animation only)
+23:23:24.174 fly: event-path snapshot stored hwnd=7868424 254x34
+23:23:36.445 dcomp: swapchain 3840x2160 msaa=4x
+23:23:36.693 dock: dcomp fly ready 3840x2160
+23:23:37.236 hook installed=298321149
+23:23:37.237 minhook installed=True err=0
+23:23:39.136 restore: no snapshot for pythonw -> system animation
+23:23:39.159 winEvent evt=0x17 hwnd=461534 idObject=0
+23:23:40.577 winEvent evt=0x16 hwnd=461534 idObject=0
+23:23:40.579 fly: skip event-path minimize hwnd=461534 (system animation only)
+23:23:40.584 fly: event-path snapshot stored hwnd=461534 254x45
+23:23:42.040 restore: no snapshot for msedge -> system animation
+23:23:42.074 winEvent evt=0x17 hwnd=7606502 idObject=0
+23:23:43.616 minhook: down on HTMINBUTTON hwnd=7606502 at=3340,76 foreground=True
+23:23:43.674 minhook: intercept minimize hwnd=7606502
+23:23:43.693 minhook: play from=368,49 3180x1761 shot=3180x1761 to=2515,2062 70x70 visual=2515,2063 70x70 delta=(0,2,0)
+23:23:43.698 dcomp: swapchain resized 1602x1054 scale=2
+23:23:43.837 winEvent evt=0x16 hwnd=7606502 idObject=0
+23:23:44.429 dcomp: anim frames=30 dur=420ms
+23:23:45.715 restore: no snapshot for ZCode -> system animation
+23:23:45.739 winEvent evt=0x17 hwnd=7868424 idObject=0
+23:23:47.165 winEvent evt=0x16 hwnd=7868424 idObject=0
+23:23:47.167 fly: skip event-path minimize hwnd=7868424 (system animation only)
+23:23:47.168 fly: event-path snapshot stored hwnd=7868424 254x34
+23:23:49.799 winEvent evt=0x16 hwnd=67292 idObject=0
+23:23:49.805 fly: skip event-path minimize hwnd=67292 (system animation only)
+23:23:49.806 fly: event-path snapshot stored hwnd=67292 276x45
+23:23:51.477 restore: no snapshot for 便签日历 -> system animation
+23:23:51.745 winEvent evt=0x17 hwnd=5835368 idObject=0
+23:23:53.078 winEvent evt=0x16 hwnd=5835368 idObject=0
+23:23:53.086 fly: skip event-path minimize hwnd=5835368 (system animation only)
+23:23:53.091 fly: event-path snapshot stored hwnd=5835368 276x45
+23:23:55.309 restore: no snapshot for Google Chrome -> system animation
+23:23:55.335 winEvent evt=0x17 hwnd=1708268 idObject=0
+23:23:56.883 minhook: down on HTMINBUTTON hwnd=1708268 at=3651,13 foreground=True
+23:23:56.957 minhook: intercept minimize hwnd=1708268
+23:23:57.065 minhook: play from=0,0 3840x2090 shot=3840x2090 to=1171,2062 70x70 visual=1171,2063 70x70 delta=(0,2,0)
+23:23:57.067 dcomp: swapchain resized 1932x1078 scale=2
+23:23:57.201 winEvent evt=0x16 hwnd=1708268 idObject=0
+23:23:57.612 dcomp: anim frames=22 dur=420ms
+23:23:59.111 restore: no snapshot for 微信 -> system animation
+23:23:59.135 winEvent evt=0x17 hwnd=18025384 idObject=0
+23:24:00.756 winEvent evt=0x16 hwnd=18025384 idObject=0
+23:24:00.764 fly: skip event-path minimize hwnd=18025384 (system animation only)
+23:24:00.770 fly: event-path snapshot stored hwnd=18025384 254x34
+23:24:02.591 restore: entry=WorkBuddy from=1990,2022 to=893,519 1970x1086 shot=1970x1086 toMax=False cached=True
+23:24:02.593 dcomp: swapchain resized 1994x1637 scale=1
+23:24:03.029 dcomp: anim frames=27 dur=380ms
+23:24:03.067 winEvent evt=0x17 hwnd=67292 idObject=0
+23:24:03.262 dcomp: anim frames=14 dur=170ms
+18:03:00.536 dcomp: swapchain 3840x2160 msaa=4x
+18:03:00.988 dock: dcomp fly ready 3840x2160
+18:03:01.854 hook installed=2363286
+18:03:01.856 minhook installed=True err=0
+18:03:05.435 restore: no snapshot for pythonw -> system animation
+18:03:05.461 winEvent evt=0x17 hwnd=2037306 idObject=0
+18:03:07.637 minhook: down on HTMINBUTTON hwnd=2037306 at=3101,306 foreground=True
+18:03:07.748 minhook: intercept minimize hwnd=2037306
+18:03:07.771 minhook: play from=889,277 2393x1494 shot=2393x1494 to=1892,2069 56x56 visual=1891,2069 56x56 delta=(1,1,0)
+18:03:07.776 dcomp: swapchain resized 2417x1872 scale=1
+18:03:07.861 winEvent evt=0x16 hwnd=2037306 idObject=0
+18:03:08.486 dcomp: anim frames=30 dur=420ms
+18:03:09.977 restore: no snapshot for ApplicationFrameHost -> system animation
+18:03:10.013 winEvent evt=0x17 hwnd=13372528 idObject=0
+18:03:13.006 restore: no snapshot for 微信 -> system animation
+18:03:13.020 winEvent evt=0x17 hwnd=461642 idObject=0
+18:03:16.127 restore: no snapshot for Mini-Code Pro -> system animation
+18:03:16.143 winEvent evt=0x17 hwnd=2099756 idObject=0
+18:03:19.659 restore: no snapshot for LanChat -> system animation
+18:03:19.733 winEvent evt=0x17 hwnd=68000 idObject=0
+18:03:21.785 winEvent evt=0x16 hwnd=68000 idObject=0
+18:03:21.787 fly: skip event-path minimize hwnd=68000 (system animation only)
+18:03:21.791 fly: event-path snapshot stored hwnd=68000 254x45
+</tool_output>

@@ -1,0 +1,11 @@
+<tool_output>
+Name                     Length
+----                     ------
+MacDock-src-20261129.zip  69578
+
+
+-rwxr-xr-x 1 23764 197609    1006 Nov 29 18:45 MacDock 原型.lnk
+drwxr-xr-x 1 23764 197609       0 Nov 29 18:52 MacDock-src-20261129
+-rw-r--r-- 1 23764 197609   69578 Nov 29 18:52 MacDock-src-20261129.zip
+-rwxr-xr-x 1 23764 197609    2246 Nov 29 08:22 MacDock.lnk
+</tool_output>

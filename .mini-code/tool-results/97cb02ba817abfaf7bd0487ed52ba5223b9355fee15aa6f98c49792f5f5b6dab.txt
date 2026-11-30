@@ -1,0 +1,26 @@
+<tool_output>
+1634 fly.log
+20:50:02.035 test-minimize: clicked dock icon (restore)
+20:50:02.484 dcomp: anim frames=30 dur=420ms
+20:50:02.553 winEvent evt=0x17 hwnd=2037782 idObject=0
+20:50:02.733 dcomp: anim frames=15 dur=170ms
+20:50:02.788 restore: afterHide luma=250.6 rect=1023x707
+20:50:04.036 test-minimize: after restore iconic=False rect=1002,175 1023x707 delta=(0,0,0,0) lumaMin=76.9 samples=21 blackFrame=no
+20:50:04.037 test-minimize: VERDICT restorePos=OK
+20:50:05.548 test-minimize: minimize via system (event path)
+20:50:05.549 winEvent evt=0x16 hwnd=2037782 idObject=0
+20:50:05.554 fly: skip event-path minimize hwnd=2037782 iconic=True (system animation only)
+20:50:07.565 test-minimize: after event-path minimize iconic=True lumaMin=76.9 samples=22 blackFrame=no
+20:50:07.567 test-minimize: dropped snapshot on purpose (exercise fallback)
+20:50:09.075 test-minimize: ICON GEOMETRY computed=2711,2069 56x56 visual=2711,2069 56x56 delta=(0,1,0) verdict=OK
+20:50:09.076 test-minimize: TestRestore hwnd=2037782
+20:50:09.078 restore: entry=notepad from=2711,2069 to=1002,175 1023x707 shot=240x166 toMax=False source=fallback:noSnapshot
+20:50:09.101 test-minimize: clicked dock icon (restore #2)
+20:50:09.366 dcomp: anim frames=19 dur=240ms
+20:50:09.401 winEvent evt=0x17 hwnd=2037782 idObject=0
+20:50:09.600 dcomp: anim frames=14 dur=170ms
+20:50:09.654 restore: afterHide luma=250.6 rect=1023x707
+20:50:11.100 test-minimize: final iconic=False rect=1002,175 1023x707 delta=(0,0)
+20:50:11.101 test-minimize: finished at phase=9
+-rw-r--r-- 1 23764 197609 587191 Nov 29 20:50 minframes.png
+</tool_output>

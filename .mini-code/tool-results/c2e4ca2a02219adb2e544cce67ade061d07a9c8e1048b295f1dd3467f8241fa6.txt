@@ -1,0 +1,65 @@
+<tool_output>
+pid= hwnd=
+isIconic= visible=
+GetWindowRect   = 0,0 0x0
+DwmExtFrameBnds hr= = 0,0 0x0
+placement showCmd=0 flags=0 rcNormal=0,0 0x0
+BitBlt(screen at 0,0 0x0) => True  pixel(5,5)=0xFFFFFFFF
+[stderr]
+Start-Process : 无法完全运行此命令，因为系统找不到所需的全部信息。
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:27 字符: 6
++ $p = Start-Process notepad -WindowStyle Minimized -PassThru
++      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) [Start-Process]，InvalidOperationException
+    + FullyQualifiedErrorId : InvalidOperationException,Microsoft.PowerShell.Commands.StartProcessCommand
+ 
+不能对 Null 值表达式调用方法。
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:29 字符: 1
++ $p.Refresh()
++ ~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) []，RuntimeException
+    + FullyQualifiedErrorId : InvokeMethodOnNull
+ 
+无法将“IsIconic”的参数“h”(其值为“”)转换为类型“System.IntPtr”:“无法将空值转换为类型“System.IntPtr”。”
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:32 字符: 13
++ "isIconic=$([P.U]::IsIconic($h)) visible=$([P.U]::IsWindowVisible($h) ...
++             ~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodArgumentConversionInvalidCastArgument
+ 
+无法将“IsWindowVisible”的参数“h”(其值为“”)转换为类型“System.IntPtr”:“无法将空值转换为类型“System.IntPtr”。”
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:32 字符: 44
++ ... sIconic=$([P.U]::IsIconic($h)) visible=$([P.U]::IsWindowVisible($h))"
++                                              ~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodArgumentConversionInvalidCastArgument
+ 
+无法将“GetWindowRect”的参数“h”(其值为“”)转换为类型“System.IntPtr”:“无法将空值转换为类型“System.IntPtr”。”
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:34 字符: 28
++ $wr = New-Object P.U+RECT; [void][P.U]::GetWindowRect($h, [ref]$wr)
++                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodArgumentConversionInvalidCastArgument
+ 
+无法将“DwmGetWindowAttribute”的参数“h”(其值为“”)转换为类型“System.IntPtr”:“无法将空值转换为类型“System.IntPtr”。”
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:38 字符: 1
++ $hr = [P.U]::DwmGetWindowAttribute($h, 9, [ref]$ef, 16)
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodArgumentConversionInvalidCastArgument
+ 
+无法将“GetWindowPlacement”的参数“h”(其值为“”)转换为类型“System.IntPtr”:“无法将空值转换为类型“System.IntPtr”。”
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:43 字符: 1
++ [void][P.U]::GetWindowPlacement($h, [ref]$wp)
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], MethodException
+    + FullyQualifiedErrorId : MethodArgumentConversionInvalidCastArgument
+ 
+Stop-Process : 无法将参数绑定到参数“Id”，因为该参数是空值。
+所在位置 C:\Users\23764\AppData\Local\Temp\probe.ps1:56 字符: 18
++ Stop-Process -Id $p.Id -Force
++                  ~~~~~
+    + CategoryInfo          : InvalidData: (:) [Stop-Process]��ParameterBindingValidationException
+    + FullyQualifiedErrorId : ParameterArgumentValidationErrorNullNotAllowed,Microsoft.PowerShell.Commands.StopProcess 
+   Command
+</tool_output>

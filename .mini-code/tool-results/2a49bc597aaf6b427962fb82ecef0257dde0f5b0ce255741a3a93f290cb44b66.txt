@@ -1,0 +1,57 @@
+<tool_output>
+_context.Unmap(_vb, 0);
+        }
+    }
+
+    private string ComputeStats(ID3D11Texture2D back)
+    {
+        try
+        {
+            var desc = back.Description;
+            desc.Usage = ResourceUsage.Staging;
+            desc.BindFlags = BindFlags.None;
+            desc.CPUAccessFlags = CpuAccessFlags.Read;
+            desc.MiscFlags = ResourceOptionFlags.None;
+
+            using var staging = _device.CreateTexture2D(desc);
+            _context.CopyResource(staging, back);
+            var map = _context.Map(staging, 0, MapMode.Read);
+            try
+            {
+                var stride = (int)map.RowPitch;
+                var buf = new byte[stride * _height];
+                Marshal.Copy(map.DataPointer, buf, 0, buf.Length);
+
+                long colored = 0, alphaSet = 0;
+                const int step = 4 * 53;
+                for (var i = 0; i + 3 < buf.Length; i += step)
+                {
+                    if (buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 0) colored++;
+                    if (buf[i + 3] != 0) alphaSet++;
+                }
+                var samples = buf.Length / step;
+                return $"readback {_width}x{_height} samples={samples} colored={colored} alphaSet={alphaSet}";
+            }
+            finally
+            {
+                _context.Unmap(staging, 0);
+            }
+        }
+        catch (Exception ex)
+        {
+            return "readback failed: " + ex.Message;
+        }
+    }
+
+    public string ReadBackStats() => LastStats ?? "readback: no frame captured yet";
+
+=== 测试结果 ===
+21:14:32.182 dcomp: swapchain resized 1790x1974 scale=1
+21:14:32.215 test-minimize: clicked dock icon (restore #2)
+21:14:32.480 dcomp: anim frames=19 dur=240ms
+21:14:32.515 winEvent evt=0x17 hwnd=28841350 idObject=0
+21:14:32.713 dcomp: anim frames=14 dur=170ms
+21:14:32.760 restore: afterHide luma=250.8 rect=1023x707
+21:14:34.204 test-minimize: final iconic=False rect=1002,175 1023x707 delta=(0,0)
+21:14:34.205 test-minimize: finished at phase=9
+</tool_output>

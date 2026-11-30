@@ -1,0 +1,28 @@
+<tool_output>
+21:19:14.846 restore: entry=pythonw from=2291,2034 to=890,277 2391x1493 shot=240x150 toMax=False source=fallback:noSnapshot
+21:19:14.847 dcomp: swapchain resized 2415x1872 scale=1
+21:19:15.146 dcomp: anim frames=19 dur=240ms
+21:19:15.240 winEvent evt=0x17 hwnd=2037306 idObject=0
+21:19:15.429 dcomp: anim frames=15 dur=170ms
+21:19:15.533 restore: afterHide luma=219.9 rect=2391x1493
+21:19:16.219 test-minimize: after event-path minimize iconic=True lumaMin=88.2 samples=17 blackFrame=no
+21:19:16.220 test-minimize: dropped snapshot on purpose (exercise fallback)
+21:19:16.575 minhook: down on HTMINBUTTON hwnd=2037306 ht=8 at=3104,294 foreground=True
+21:19:17.720 test-minimize: ICON GEOMETRY computed=2711,2069 56x56 visual=2711,2069 56x56 delta=(0,1,0) verdict=OK
+21:19:17.720 test-minimize: TestRestore hwnd=19665026
+21:19:17.721 restore: entry=notepad from=2711,2069 to=1002,175 1023x707 shot=240x166 toMax=False source=fallback:noSnapshot
+21:19:17.723 dcomp: swapchain resized 1790x1974 scale=1
+21:19:17.748 test-minimize: clicked dock icon (restore #2)
+21:19:17.914 winEvent evt=0x16 hwnd=2037306 idObject=0
+21:19:17.915 fly: skip event-path minimize hwnd=2037306 iconic=True (system animation only)
+21:19:18.012 dcomp: anim frames=19 dur=240ms
+21:19:18.070 winEvent evt=0x17 hwnd=19665026 idObject=0
+21:19:18.262 dcomp: anim frames=15 dur=170ms
+21:19:18.309 restore: afterHide luma=250.8 rect=1023x707
+21:19:19.529 minhook: down on custom-min-button hwnd=19665026 ht=2 at=1818,199 foreground=True
+21:19:19.619 minhook: intercept minimize hwnd=19665026
+21:19:19.639 minhook: play from=1002,175 1023x707 shot=1023x707 to=2711,2069 56x56 visual=2711,2069 56x56 delta=(0,1,0)
+21:19:19.689 winEvent evt=0x16 hwnd=19665026 idObject=0
+21:19:19.749 test-minimize: final iconic=True rect=-31989,-32000 254x45 delta=(33376,32506)
+21:19:19.749 test-minimize: finished at phase=9
+</tool_output>

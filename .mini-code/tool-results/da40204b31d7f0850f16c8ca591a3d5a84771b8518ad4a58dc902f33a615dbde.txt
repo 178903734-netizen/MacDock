@@ -1,0 +1,12 @@
+<tool_output>
+docks=2
+notepads=0
+taskbarVisible=False
+-rw-r--r-- 1 23764 197609 31182 Nov 27 22:35 /d/MacDock/prototype/App.xaml.cs
+-rw-r--r-- 1 23764 197609 32847 Nov 27 23:17 /d/MacDock/prototype/DCompFlyLayer.cs
+-rw-r--r-- 1 23764 197609 66481 Nov 27 22:59 /d/MacDock/prototype/DockWindow.xaml.cs
+--- 源码未改动(mtime 仍为 11-27) ---
+ls: cannot access '/tmp/*.ps1': No such file or directory
+ls: cannot access '/tmp/fly_before.log': No such file or directory
+-rw-r--r-- 1 23764 197609 20017 Nov 29 18:25 /d/MacDock/MacDock-打开与最小化-根因清单-20261129.md
+</tool_output>

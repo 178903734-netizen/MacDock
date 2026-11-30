@@ -1,0 +1,9 @@
+<tool_output>
+GetWindowRect=-7,-7 2208x1208
+ExtFrameBounds=0,0 3840x2090
+dpi=168
+nchittest(1866,200) => 1 ok=1
+nchittest(1900,200) => 1 ok=1
+nchittest(1950,200) => 1 ok=1
+nchittest(1990,215) => 1 ok=1
+</tool_output>

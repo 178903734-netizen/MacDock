@@ -1,0 +1,7 @@
+<tool_output>
+D:\MacDock\prototype\DCompFlyLayer.cs(450,49): warning CS8625: 无法将 null 字面量转换为非 null 的引用类型。 [D:\MacDock\prototype\MacDockPrototype.csproj]
+D:\MacDock\prototype\DCompFlyLayer.cs(799,27): error CS0103: 当前上下文中不存在名称“GenieTopAccel” [D:\MacDock\prototype\MacDockPrototype.csproj]
+D:\MacDock\prototype\DCompFlyLayer.cs(799,56): error CS0103: 当前上下文中不存在名称“GenieTopAccel” [D:\MacDock\prototype\MacDockPrototype.csproj]
+D:\MacDock\prototype\FlyLayer.cs(205,19): warning CS8602: 解引用可能出现空引用。 [D:\MacDock\prototype\MacDockPrototype.csproj]
+[退出码: 1]
+</tool_output>

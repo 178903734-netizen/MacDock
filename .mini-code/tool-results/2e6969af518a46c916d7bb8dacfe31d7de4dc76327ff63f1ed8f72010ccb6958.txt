@@ -1,0 +1,11 @@
+<tool_output>
+pid=24940 hwnd=659976  (visible before minimize=True)
+BEFORE minimize GetWindowRect = 991,175 1045x718
+BEFORE minimize ExtFrameBounds = 1002,175 1023x707
+AFTER minimize isIconic=True
+AFTER minimize GetWindowRect = -32000,-32000 276x45
+AFTER minimize ExtFrameBounds hr=0 = -31989,-32000 254x45
+AFTER minimize placement showCmd=2 flags=0 rcNormal=991,175 1045x718
+CaptureScreen(parked rect) BitBlt ok=True  corner pixel=00000000
+notepad killed
+</tool_output>

@@ -1,0 +1,4 @@
+<tool_output>
+hwnd=7476304 pid=19628 title=无标题 - 记事本
+notepad
+</tool_output>

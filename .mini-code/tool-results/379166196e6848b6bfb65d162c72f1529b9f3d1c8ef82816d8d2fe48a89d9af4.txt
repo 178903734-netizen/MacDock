@@ -1,0 +1,36 @@
+<tool_output>
+=== run.log ===
+﻿time=2026-11-29 18:03:32
+pid=12316
+dpiScale=1.75
+allowsTransparency=True
+renderTier=2
+itemCount=24
+taskbarVisible=False
+windowDip=Left=622.86,Top=1138,Width=949.14,Height=96
+windowPx=Left=1090,Top=1992,Width=1661,Height=168
+item[0] name=微信 running=True centerPxX=1135 centerPxY=2096
+item[1] name=Google Chrome running=True centerPxX=1204 centerPxY=2096
+item[2] name=QQ running=False centerPxX=1272 centerPxY=2096
+item[3] name=Visual Studio Code running=False centerPxX=1340 centerPxY=2096
+item[4] name=哔哩哔哩 running=False centerPxX=1408 centerPxY=2096
+item[5] name=爱奇艺 running=False centerPxX=1477 centerPxY=2096
+item[6] name=迅雷 running=False centerPxX=1545 centerPxY=2096
+item[7] name=WinRAR running=False centerPxX=1613 centerPxY=2096
+item[8] name=LightC running=False centerPxX=1681 centerPxY=2096
+item[9] name=便签日历 running=False centerPxX=1750 centerPxY=2096
+item[10] name=豆包 running=False centerPxX=1818 centerPxY=2096
+item[11] name=Taskmgr running=True centerPxX=1886 centerPxY=2096
+item[12] name=pythonw running=True centerPxX=1954 centerPxY=2096
+item[13] name=Doubao running=True centerPxX=2023 centerPxY=2096
+item[14] name=LanChat running=True centerPxX=2091 centerPxY=2096
+item[15] name=explorer running=True centerPxX=2159 centerPxY=2096
+item[16] name=公众号排版器 running=True centerPxX=2227 centerPxY=2096
+item[17] name=FlClash running=True centerPxX=2296 centerPxY=2096
+item[18] name=VoiceDock running=True centerPxX=2364 centerPxY=2096
+item[19] name=WorkBuddy running=True centerPxX=2432 centerPxY=2096
+item[20] name=TeleAgent running=True centerPxX=2500 centerPxY=2096
+item[21] name=msedge running=True centerPxX=2569 centerPxY=2096
+item[22] name=赚客吧 running=True centerPxX=2637 centerPxY=2096
+item[23] name=Mini-Code Pro running=True centerPxX=2705 centerPxY=2096
+</tool_output>
