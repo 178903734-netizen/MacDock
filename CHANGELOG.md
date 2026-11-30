@@ -1,5 +1,144 @@
 # Changelog
 
+## 2026-11-30（顶栏：加日期 / 修"卡在 A" / 右键内容按程序区分）
+
+### 修复
+- **顶栏时间加日期**：`周日 20:57` → `11月30日 周日 20:57`。
+- **输入法"只显示 A、切不回来"**：日志给出原因 —— 同一台机器不同窗口读到的中英状态并不一致
+  （`anchor=0x171066` 恒为 `mode=英`、`anchor=0x1080D86` 恒为 `mode=中`），部分 Electron/Chrome 窗口的
+  `IMC_GETOPENSTATUS` 恒返回 0，拿来画「A」就会让中文输入法卡在 A。现在**顶栏图标只表示"哪个输入法"**
+  （中文输入法画它自己的图标、英文键盘布局才画 A），中英状态改在 **ToolTip** 和**输入法面板列表**（`● 中` / `● 英`）显示。
+  验证：`mode=英` 时日志是 `menubar: ime visual icon:…wetype_tip.dll#0`（修复前同一情形是 `glyph:A`）。
+- **点「中 / 英 切换」后按键被吞**：以前只是"关面板后等 90ms 再注入"，前台没回落时 Shift 落在 MacDock
+  自己身上。现在先把前台还给用户原来的窗口（`RunningApps.Activate`），再等 70ms 注入；切换后回读。
+- **右键内容每个程序都一样**：菜单顶部加上**程序名 + 该窗口标题**，多窗口应用列出**该程序的每个窗口**
+  可分别切过去，再跟通用项。也把边界写进注释：截图里「打开主窗口 / 清除任务栏角标 / 重启服务 / 退出」
+  那种只能由程序自己提供 —— 那就是托盘菜单，托盘项走转发已经是它自己的菜单。
+
+### 未做（本轮明确没做）
+- **JumpList（任务栏右键里的"最近打开的文件 / 常见任务"）**：这是 Windows 给普通窗口程序唯一
+  "按程序不同"的来源，需要 `IApplicationDocumentLists` 的 CLSID 与 `SHGetPropertyStoreForWindow`
+  取 AUMID。CLSID 我没有可靠来源，不猜着接（猜错会直接抛 COM 异常）。
+- 全屏/最大化让开顶栏、来消息闪烁弹跳仍未实测到真实触发。
+
+## 2026-11-30（顶栏九项修复：输入法冻结 / 托盘 / 设备 / 亮度 / 全屏）
+
+### 修复
+- **输入法图标"前几次能变、到文本框打字后就不变了"**（根因用 probe/ImeProbe 四种线程环境实测确认）：
+  `ITfInputProcessorProfileMgr::GetActiveProfile` 返回的是**调用线程自己的** profile。菜单栏 UI 线程有窗口，
+  一旦被激活过就永远返回它自己那份旧值；带消息循环的 STA 隐藏窗口线程同样读不到。
+  改为 **ImeSampler：无窗口的后台 MTA 线程每 200ms 新建 COM 对象读一次**（实测焦点线程 WX/MSPY 四次切换，
+  后台线程全部同步），UI 线程只读不可变快照、只做绘制。
+- **按 Shift 切中/英图标不动**：以前只看"是不是中文输入法"。实测微软拼音看 `IMC_GETCONVERSIONMODE`
+  （0x401↔0x0），微信输入法看 `IMC_GETOPENSTATUS`（1↔0），**两路都问**才都覆盖；目标窗口用
+  `GetGUIThreadInfo.hwndFocus`（Chrome 顶层窗口的 IME 窗口属于别人）。
+- **屏幕亮度永远是"不支持"**：两处原因。① 失败一次就永久 `_brightnessDead`，改成 1 秒冷却重试；
+  ② 本机 `PHYSICAL_MONITOR.hPhysicalMonitor` 返回的就是 **0**，旧代码把"句柄==0"当失败直接返回，
+  而 `GetMonitorBrightness(0)` 实际能读到主显示器。改为按"取到 physical monitor"判断初始化成功。
+  实测 `brightness try1 ok=True value=85`。
+- **蓝牙设备是假的**（写死「Mac 键盘 / AirPods Pro / 鼠标」+「2 个设备」）：改读真实的已配对设备，
+  经典与 BLE 两个选择器合并。实测：`MX Master 3(已连接) / Mate 30 Pro(未连接)`。
+- **输出设备是假的**（写死「扬声器（Realtek）/ AirPods Pro」）：改枚举活动播放端点，
+  标记默认设备，点非默认项切换（IPolicyConfig，三个 role 都切）并回读确认。
+  实测 3 个真实端点，默认 LG ULTRAFINE，切到 S/PDIF `ok=True` 并成功切回。
+- **声音面板拖音量滑块不改系统音量**（只改图标）：接到 `IAudioEndpointVolume`。
+- **控制中心的「勿扰」是假开关**：改接系统 toast 总开关（`NOC_GLOBAL_SETTING_TOASTS_ENABLED`），
+  并用 `SHQueryUserNotificationState` 读当前是否被系统压制。
+- **全屏/最大化时顶栏盖住「— ▢ ✕」**：检测从 1.5s 提速到 250ms，并把"最大化且铺到屏幕顶边"也算让开
+  （原来显式排除最大化）；鼠标到屏幕顶边（≤2px）滑出，离开后收回。
+- **来消息没反应**：`EVENT_SYSTEM_ALERT` 在本机 fly.log 里 0 次触发。改接
+  `RegisterShellHookWindow` + `HSHELL_FLASH`（任务栏按钮闪烁）。已注册成功；收到后驱动
+  顶栏图标明暗、面板行泛蓝、时钟旁蓝点、Dock 图标弹跳。
+
+### 界面
+- 「后台应用」分成两组：**托盘图标**（左键转发托盘点击并优先进主窗口，右键转发给程序弹它自己的菜单）
+  与**运行中的应用 20 个**（右键补齐任务栏那类操作：显示/最小化/最大化/关闭/打开所在位置/复制路径/结束任务）。
+- 运行中应用列表从"启动时读一次 + 最多 8 个"改成 **5 秒刷新 + 全部显示（可滚动）**。
+
+### 验证
+- `--av-test`：`bt devices=2`、`render devices=3`、`brightness try1 ok=True value=85`、
+  默认设备切换 `ok=True` 且 restore 成功、`dnd=False`。
+- 托盘：`menubar: tray icons=1 :: Microsoft OneDrive`、`menubar: tray right app=Microsoft OneDrive ok=True`。
+- 输入法：`menubar: ime active=… mode=中` 与 `mode=英` 在切 Shift 前后都出现（旧版只有单一值）。
+- 壳层钩子：`tray: flash watch ok=True hwnd=0x… msg=0xC028`。
+
+### 已知限制
+- **托盘图标真的只有 OneDrive**：probe/TrayProbe 输出「用户提示通知区域」共 3 个按钮
+  （OneDrive + 2 个 explorer 系统图标），所以面板必须同时给"运行中的应用"，否则几乎是空的。
+- 没有 JumpList（任务栏右键的"最近打开的文件/任务"）——要 AppUserModelID + 跳转列表解析，未做。
+- `HSHELL_FLASH` 已注册但本次没有真实来消息事件，弹跳链路未实测到一次真实触发。
+- 托盘右键转发只对"有托盘图标"的程序有效；纯窗口程序仍是我们自造的菜单。
+- 多显示器：亮度仍只处理主屏物理监视器；托盘只读主屏 Shell_TrayWnd。
+
+## 2026-11-30（顶栏通知中心：毛玻璃重做 + 能滚动 + 点击有反应 + 实时刷新）
+
+### 修复
+- **通知一多就看不到、也没有滚动条**：`WrapScroll()` 早就写好了但**从来没被调用过**，而面板是
+  `SizeToContent.Height`，32 条通知把窗口撑到屏幕外面，底部直接被裁掉。现在所有面板内容都套一层
+  ScrollViewer（`MaxHeight = 屏幕高 - 148`），窗口再用 `MaxHeight` 封顶 —— 通知面板可滚到底，滚动条换成
+  macOS 风格的 4px 胶囊（悬停/拖动变粗变亮），滚动位置在面板重建后自动接回。
+- **点通知没反应**：以前卡片点击只走 `ActivateApp(aumid)`，而 Win32 应用（微信 / Chrome / TeleAgent 这类）的
+  AUMID 用 `IApplicationActivationManager` 激活必然失败，失败后只写日志、面板却已经关掉了，看起来就是"点了没反应"。
+  现在 AUMID 失败会按应用名找它的可见窗口再激活；两条都不行就**留在面板上显示一行提示**，不再假装成功。
+- **收不到实时通知**：`UserNotificationListener.NotificationChanged` 在部分环境根本不触发，兜底轮询原来固定 8 秒。
+  改成面板打开时 1.5 秒、关闭时 4 秒；数据指纹（应用 + 条数 + 通知 id）变化才重建 UI，保留分组展开态和滚动位置。
+- **清除单条 / 清除全部没同步系统通知**：现在先 `RemoveNotification` 再更新指纹，否则下一次轮询会把删掉的通知读回来。
+
+### 界面（毛玻璃）
+- 面板换成毛玻璃：弹出前抓「面板将要覆盖的那块屏幕」→ StretchBlt 缩到 1/6 → 三次 box blur
+  （新增 `GlassCapture.cs`），铺在背板最底层，上面叠半透明深色染色 + 顶部高光 + 1px 白描边 + 大阴影。
+  窗口四周加 18px `ShadowPad` 给阴影留位置（分层窗口原来会把阴影裁掉）。
+- 通知中心重排：宽度 320 → 340；头部删掉写死的「24° 晴 · 空气优」假天气，换成真实通知条数；
+  分组图标 20px 圆角、应用名提亮到 W90；折叠态的「还有 N 条」改成可点胶囊；卡片正文最多两行。
+- 顶栏时钟旁加 6px 蓝点：面板没开时来了新通知就亮，打开面板即熄灭。
+
+### 验证
+- DPI-aware 截图：面板毛玻璃完整、底部圆角在屏内（`GetWindowRect` bottom ≤ 2160），32 条通知可滚到底。
+- 滚轮滚动后内容位移、右侧细滚动条出现。
+- 日志：`menubar: notif activate ok(uwp) app=手机连接 aumid=Microsoft.YourPhone_…`、
+  `menubar: notif activate ok(window) app=WorkBuddy`。
+- 实时：手动发一条 toast 后日志出现 `notifications platform=34 groups=6 items=33`（原来固定 33/32）。
+
+### 已知限制
+- 毛玻璃是「抓屏 + 模糊」的**静态**底图，面板开着时背后的窗口变化不会实时跟随（macOS 会）。
+  分层窗口（`AllowsTransparency=true`）拿不到 DWM 的系统 acrylic，要真跟随得改非分层窗口 + 自绘圆角。
+- 「AUMID 激活失败且找不到窗口」的提示路径没实测到（本机每条通知都能找到来源应用）。
+
+## 2026-11-30（修：顶栏输入法图标恒显示「A」）
+
+### 修复
+- **图标永远是「A」，怎么切都不变**：中/英判断混用了 IMM 的 conversion mode，而微信输入法/微软拼音这类
+  TSF 输入法对它恒返回"英文"——实测 Chrome 窗口 `ImmGetContext` 返回 0、`ImmGetDefaultIMEWnd` 拿到窗口但
+  `WM_IME_CONTROL(IMC_GETCONVERSIONMODE)` 返回 0，据此画「A」等于把中文输入法永远画成英文。
+  改为**只按 TSF 的 `langid` 判断**：中文输入法（0x0804）画它自己的图标，英文键盘布局才画「A」。
+- **兜底窗口根本不存在**：`FindWindowW("Progman")` 在 Win11 上返回 0，兜底失效后回退去读 MacDock 自己的窗口
+  （本进程 IME 上下文永远是英文模式）→ 顶栏钉死在「A」。改成拿不到用户窗口就返回 0，交给 langid 判断。
+- 日志增加 `lang=` / `anchor=` / `mode=` 三个字段，能区分「输入法变了」和「只是中英模式变了」。
+
+### 已知限制
+- 中文输入法内按 **Shift 切中英**，图标不会变成「A」：TSF 输入法不报告可靠的 conversion mode，
+  要精确区分需要读 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`（未做）。
+
+## 2026-11-30（菜单栏输入法：只显示图标 + 键盘切换实时跟随）
+
+### 改进
+- **顶栏不再显示输入法名字，只画一个 16×16 图标**：中文模式用输入法自己登记的图标
+  （微信输入法 `wetype_tip.dll` #0、微软拼音 `ResourceDll.dll` #0，来自注册表
+  `SOFTWARE\Microsoft\CTF\TIP\{clsid}\LanguageProfile\{langid}\{guid}` 的 `IconFile`/`IconIndex`）；
+  英文模式整块换成「A」字形；取不到图标退化成「中」字形，不留空白。宽度固定 16，切换不抖。
+- **键盘切换（Win+Space / Shift）顶栏立刻跟随**：读数从 `GetForegroundWindow()` 改成锚定
+  「最后一个不是 MacDock 自己的前台窗口」。点顶栏/面板时本进程会短暂成为前台，以前这时读到的是
+  MacDock 自己的输入法状态 —— 这就是"怎么切都显示不好"的直接原因。启动瞬间还没有锚点时退回桌面（Progman）。
+- **切换后回读不再被 400ms 缓存挡住**：`RecheckImeSoon()` 增调 `InvalidateLiveCache()`。
+  TIP 之间共用同一个 HKL，缓存键完全命中，以前回读 100% 拿到切换前的值，乐观更新被旧值盖回去。
+- **Shift / Win+Space 注入等前台回落**：面板收起后先等 90ms 再注入，否则前台还是 MacDock，按键被吞（"点了没反应"）。
+- **输入法面板列表也带上图标**（与顶栏同源），选中项仍是「●」。
+
+### 验证
+- 日志：`menubar: ime active=微软拼音 … icon=C:\Windows\SYSTEM32\InputMethod\Shared\ResourceDll.dll#0`
+  → Win+Space → `menubar: ime active=微信输入法 … icon=C:\Windows\system32\wetype_tip.dll#0`。
+- 截图：同一菜单栏区域 620×78，切换前后像素差 628 处，图标确实跟着变了。
+
 ## 2026-11-30（启动台：打开变丝滑 + 液体玻璃图标）
 
 ### 修复

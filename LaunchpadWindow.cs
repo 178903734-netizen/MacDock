@@ -1469,7 +1469,8 @@ internal sealed class LaunchpadWindow : Window
             return "办公";
         if (Match(s, "code", "visualstudio", "devenv", "pycharm", "idea", "webstorm", "goland",
                 "node", "npm", "git", "postman", "dbeaver", "navicat", "xshell", "putty",
-                "terminal", "powershell", "cmd", "claude", "minicode", "docker", "python", "java", "dotnet"))
+                "terminal", "powershell", "cmd", "claude", "chatgpt", "gpt", "copilot", "gemini",
+                "minicode", "docker", "python", "java", "dotnet"))
             return "开发";
         if (Match(s, "steam", "epic", "game", "游戏", "wegame", "英雄联盟", "lol"))
             return "游戏";

@@ -806,11 +806,14 @@ public partial class DockWindow : Window
         // 启动台图标预热：等 Dock 启动动画走完再慢慢抓，用户点启动台时就不用等图标了。
         // 顺手把应用列表也扫好（那次扫描 150ms，放这里比放在点击路径上好得多）。
         var warm = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-        warm.Tick += (_, _) =>
+        warm.Tick += async (_, _) =>
         {
             warm.Stop();
             try
             {
+                // AppsFolder 枚举一次要 300ms+：先在后台把缓存填好，回到 UI 线程时
+                // CollectLaunchpadApps 里那步就是命中缓存（0 成本），不会卡住渲染。
+                await Task.Run(() => { try { AppsFolder.Apps(); } catch { /* 枚举失败就只用 .lnk */ } });
                 var apps = LaunchpadAppsCached(force: true);
                 LaunchpadWindow.Prewarm(apps);
                 // 启动台窗口也提前建好（不显示）：首次打开那 ~250ms 的"建 hwnd + 算显示器 + 建网格"
@@ -2133,6 +2136,15 @@ public partial class DockWindow : Window
 
         if (!string.IsNullOrEmpty(entry.LaunchTarget))
         {
+            // MSIX 包内的 exe（C:\Program Files\WindowsApps\...）不能直接 Start，
+            // AppContainer 会拒绝启动，用户看到的就是"点了没反应"。换成 AUMID 激活。
+            var packagedAumid = AppsFolder.AumidForExePath(entry.ExePath ?? entry.LaunchTarget);
+            if (packagedAumid != null && AppsFolder.Activate(packagedAumid))
+            {
+                RunLog.AppendFly($"dock: activate packaged {entry.Name} -> {packagedAumid}");
+                StartLaunchBounce(entry);
+                return;
+            }
             try
             {
                 Process.Start(new ProcessStartInfo(entry.LaunchTarget) { UseShellExecute = true });
@@ -2277,6 +2289,18 @@ public partial class DockWindow : Window
     /// </summary>
     private void LaunchFromLaunchpad(string name, string? exe, string path)
     {
+        // UWP/MSIX 应用没有 exe，只有 AUMID：Process.Start 起不来，必须走 Shell 激活。
+        // 必须放在 Dock 同名条目匹配之前——Dock 里固定的 ChatGPT 指向 WindowsApps 下的 exe，
+        // 那条路直接 Start 会被 AppContainer 拒绝，表现为"点了没反应"。
+        if (string.IsNullOrEmpty(exe) && AppsFolder.IsAumidPath(path))
+        {
+            if (AppsFolder.Activate(AppsFolder.AumidOf(path)))
+            {
+                RunLog.AppendFly($"launchpad: activate {name} -> {path}");
+                return;
+            }
+        }
+
         var entry = _entries.FirstOrDefault(e => !e.IsLaunchpad && !string.IsNullOrEmpty(e.ExePath)
                           && !string.IsNullOrEmpty(exe)
                           && string.Equals(e.ExePath, exe, StringComparison.OrdinalIgnoreCase))
@@ -2307,11 +2331,15 @@ public partial class DockWindow : Window
     /// <summary>刚刚由启动台发起、还没出现在 Dock 上的应用：等它被刷新进 Dock 后补一次弹跳。</summary>
     private readonly HashSet<string> _launchPending = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>启动台列表：桌面/开始菜单全部快捷方式 + 运行中应用 + Dock 固定项，按 exe 去重。</summary>
+    /// <summary>
+    /// 启动台列表：桌面/开始菜单全部快捷方式 + AppsFolder（UWP/MSIX：ChatGPT、Claude 这类没有 .lnk）
+    /// + 运行中应用 + Dock 固定项，按 exe/AUMID 与名字去重。
+    /// </summary>
     private List<(string Name, string Path, string? Exe)> CollectLaunchpadApps()
     {
         var list = new List<(string, string, string?)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var lnk in Shortcuts.ScanAllShortcuts())
@@ -2320,6 +2348,7 @@ public partial class DockWindow : Window
                 var exe = Shortcuts.ResolveTarget(lnk);
                 if (Shortcuts.IsLaunchpadJunk(lnk, exe)) continue;
                 if (!seen.Add(exe ?? lnk)) continue;
+                seenNames.Add(name);
                 list.Add((name, lnk, exe));
             }
         }
@@ -2329,10 +2358,30 @@ public partial class DockWindow : Window
         }
         try
         {
+            // UWP/Store 应用只按 AUMID 注册，开始在菜单里没有 .lnk，必须从 AppsFolder 补。
+            // 命中缓存的枚举是 0 成本，缓存在 Dock 起来的预热里已经填好。
+            foreach (var app in AppsFolder.Apps())
+            {
+                if (seenNames.Contains(app.Name)) continue;       // 与 .lnk / Dock 固定项同名的不重复铺
+                if (!seen.Add(app.Target)) continue;
+                seenNames.Add(app.Name);
+                list.Add((app.Name, app.LaunchPath, app.IsAumid ? null : app.Target));
+            }
+        }
+        catch
+        {
+            // AppsFolder 枚举失败不影响 .lnk 那部分
+        }
+        try
+        {
             foreach (var w in RunningApps.Enumerate(_hwnd))
             {
+                var name = Path.GetFileNameWithoutExtension(w.ExePath);
                 if (!seen.Add(w.ExePath)) continue;
-                list.Add((Path.GetFileNameWithoutExtension(w.ExePath), w.ExePath, w.ExePath));
+                // 同名只留一个：ChatGPT/Claude 这类既是 MSIX 又在运行时，
+                // 不挡的话启动台里会出现两个同名图标（一个 AUMID 版、一个 exe 版）。
+                if (!seenNames.Add(name)) continue;
+                list.Add((name, w.ExePath, w.ExePath));
             }
         }
         catch
@@ -2342,6 +2391,7 @@ public partial class DockWindow : Window
         foreach (var e in _entries.Where(x => !x.IsLaunchpad && !string.IsNullOrEmpty(x.ExePath)))
         {
             if (!seen.Add(e.ExePath!)) continue;
+            if (!seenNames.Add(e.Name)) continue;
             list.Add((e.Name, e.LaunchTarget ?? e.ExePath!, e.ExePath));
         }
         return list.OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
@@ -2948,6 +2998,28 @@ public partial class DockWindow : Window
         _alertHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_ALERT, Native.EVENT_SYSTEM_ALERT,
             IntPtr.Zero, _alertProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
         RunLog.AppendFly($"alert hook installed={_alertHook}");
+
+        // 第三条路（真正能收到微信/QQ 来消息的那条）：shell hook 的 HSHELL_FLASH。
+        // EVENT_SYSTEM_ALERT 实测在本机一次都没触发（fly.log 里 0 条），而"任务栏按钮闪"走的是 shell 通知。
+        // 任务栏被我们藏起来了，所以这个信号以前没人接 —— 现在由它驱动 Dock 图标弹跳 + 顶栏图标闪动。
+        TrayIcons.StartFlashWatch();
+        TrayIcons.Flashed += hwnd => Dispatcher.BeginInvoke(new Action(() => OnFlashAttention(hwnd)));
+    }
+
+    /// <summary>窗口请求用户注意（来消息闪任务栏）→ 对应 Dock 图标跳几下；2 秒内同一窗口只跳一次。</summary>
+    private void OnFlashAttention(IntPtr hwnd)
+    {
+        try
+        {
+            var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+            if (entry == null) return;
+            var now = _clock.Elapsed.TotalMilliseconds;
+            if (_lastAlertAt.TryGetValue(hwnd, out var last) && now - last < 2000) return;
+            _lastAlertAt[hwnd] = now;
+            RunLog.AppendFly($"bounce: flash hwnd={hwnd} entry={entry.Name}");
+            BounceEntry(entry, 3);
+        }
+        catch { /* 弹跳失败不影响其它逻辑 */ }
     }
 
     private void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)

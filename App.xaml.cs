@@ -113,6 +113,83 @@ public partial class App : Application
             return;
         }
 
+        // 自检：播放设备枚举 + 默认设备切换 + 蓝牙设备 + 亮度 + 勿扰（一次跑完，结果写 fly.log）
+        if (e.Args.Length >= 1 && e.Args[0] == "--av-test")
+        {
+            var devs = SystemState.GetRenderDevices();
+            RunLog.AppendFly($"av-test: render devices={devs.Count} :: " +
+                string.Join(" | ", devs.Select(d => (d.IsDefault ? "[默认]" : "") + d.Name)));
+
+            var bts = Task.Run(() => SystemState.GetBluetoothDevicesAsync()).GetAwaiter().GetResult();
+            RunLog.AppendFly($"av-test: bt devices={bts.Count} :: " +
+                string.Join(" | ", bts.Select(d => d.Name + (d.Connected ? "(已连接)" : "(未连接)"))));
+
+            // 亮度连读三次：DDC/CI 首次查询常常超时（本机实测首次失败、之后成功），
+            // 三次都失败才是真的不支持。这也验证了"失败不永久标死"的重试逻辑。
+            for (var i = 1; i <= 3; i++)
+            {
+                var ok = SystemState.TryGetBrightness(out var v);
+                RunLog.AppendFly($"av-test: brightness try{i} ok={ok} value={v:0}");
+                if (ok) break;
+                System.Threading.Thread.Sleep(400);
+            }
+
+            var dnd = SystemState.GetDoNotDisturb();
+            RunLog.AppendFly($"av-test: dnd={dnd}");
+
+            var other = devs.FirstOrDefault(d => !d.IsDefault);
+            if (other != null)
+            {
+                var sw = SystemState.SetDefaultRenderDevice(other.Id);
+                var nowDefault = SystemState.GetRenderDevices().FirstOrDefault(d => d.IsDefault);
+                RunLog.AppendFly($"av-test: switch -> '{other.Name}' ok={sw} now='{nowDefault?.Name}'");
+
+                var back = devs.FirstOrDefault(d => d.IsDefault);
+                if (back != null)
+                {
+                    SystemState.SetDefaultRenderDevice(back.Id);
+                    var restored = SystemState.GetRenderDevices().FirstOrDefault(d => d.IsDefault);
+                    RunLog.AppendFly($"av-test: restore -> '{back.Name}' now='{restored?.Name}'");
+                }
+            }
+            Shutdown(0);
+            return;
+        }
+
+        // 诊断：按名字切输入法（--ime-switch 微软拼音），用于验证「切换后顶栏是否重绘」
+        if (e.Args.Length >= 2 && e.Args[0] == "--ime-switch")
+        {
+            var want = e.Args[1];
+            var all = ImeProfiles.Enumerate();
+            ImeProfiles.ImeInfo? hit = null;
+            foreach (var p in all)
+                if (p.Name.Contains(want, StringComparison.OrdinalIgnoreCase)) { hit = p; break; }
+
+            if (hit == null)
+            {
+                RunLog.AppendFly($"[IME-S] no match '{want}' among {string.Join(" / ", all.ConvertAll(x => x.Name))}");
+            }
+            else
+            {
+                var (ok, how) = ImeProfiles.Activate(hit);
+                RunLog.AppendFly($"[IME-S] switch to {hit.Name} ok={ok} how={how}");
+                System.Threading.Thread.Sleep(1200);
+                var q = ImeProfiles.Query();
+                RunLog.AppendFly($"[IME-S] after: {q.Name ?? "NULL"} (0x{q.LangId:X4}) icon={q.IconFile ?? "-"}#{q.IconIndex}");
+            }
+            Shutdown(0);
+            return;
+        }
+
+        // 诊断：输入法读数三路对照（--ime-test [秒数]），结果写 fly.log
+        if (e.Args.Length >= 1 && e.Args[0] == "--ime-test")
+        {
+            var sec = e.Args.Length >= 2 && int.TryParse(e.Args[1], out var s) ? s : 12;
+            ImeProfiles.DiagLoop(sec, msg => RunLog.AppendFly(msg));
+            Shutdown(0);
+            return;
+        }
+
         // 菜单栏 / 控制中心预览：--menubar [cc|nc|ime|bt|sound|apps]
         // 只起一个独立的顶部菜单栏窗口，不接管任务栏、不影响现有 Dock 的任何逻辑。
         if (e.Args.Length >= 1 && e.Args[0] == "--menubar")

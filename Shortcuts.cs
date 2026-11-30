@@ -25,7 +25,8 @@ internal static class Shortcuts
         "Visual Studio Code", "哔哩哔哩", "爱奇艺", "迅雷", "WinRAR", "LightC"
     };
 
-    private static readonly string[] Excluded =
+    /// <summary>启动台/AppsFolder 共用的排除词：这些不是"用户想启动的应用"。</summary>
+    internal static readonly string[] Excluded =
     {
         "MacDock", "卸载", "Uninstall", "Setup", "安装", "Installer"
     };
@@ -217,6 +218,10 @@ internal static class Shortcuts
 
     public static ImageSource? IconForPath(string path)
     {
+        // UWP/MSIX 的 AUMID 不是文件路径，SHGetFileInfo 认不出来，走 Shell 项图片工厂
+        if (AppsFolder.IsAumidPath(path))
+            return AppsFolder.IconForAumid(AppsFolder.AumidOf(path));
+
         var hIcon = IntPtr.Zero;
         try
         {
@@ -253,7 +258,7 @@ internal static class Shortcuts
     }
 
     /// <summary>裁掉四周全透明像素：有些程序的图标本身只有 32px，在 256px 画布里居中留白，直接用会显得很小。</summary>
-    private static BitmapSource TrimTransparent(BitmapSource src)
+    internal static BitmapSource TrimTransparent(BitmapSource src)
     {
         try
         {

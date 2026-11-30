@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace MacDockPrototype;
@@ -85,17 +88,34 @@ internal static class SystemState
     }
 
     // ================= 亮度：Dxva2 DDC/CI =================
+    //
+    // 以前这里是"失败一次就永久标死"（_brightnessDead），于是显示器只要在启动那一刻
+    // 还没被 DDC/CI 探到（本机实测同一台显示器连读 3 次都成功，说明能力是有的），
+    // 整个会话就一直是"此显示器不支持亮度调节"，滑块灰到底。
+    // 现在改成：失败只做 3 秒冷却，之后重试；句柄也跟着换显示器的场景重新取。
 
     static IntPtr _phys;
-    static bool _brightnessDead;
+    /// <summary>句柄是否已经取到。注意：本机实测 hPhysicalMonitor 返回的就是 0，
+    /// 但 GetMonitorBrightness(0) 照样能读到主显示器（PowerShell 探针同样传 0 成功）。
+    /// 所以不能用"句柄 != 0"来判断初始化成功。</summary>
+    static bool _monReady;
+    static long _physRetryAt;
+    static long _brightnessErrAt;
 
     public static bool TryGetBrightness(out double percent)
     {
         percent = 0;
         if (!EnsureMonitor()) return false;
-        if (!GetMonitorBrightness(_phys, out var min, out var cur, out var max) || max <= min)
+        if (!GetMonitorBrightness(_phys, out var min, out var cur, out var max))
         {
-            _brightnessDead = true;
+            RunLog.AppendFly($"[BR] GetMonitorBrightness failed h=0x{_phys.ToInt64():X} err={Marshal.GetLastWin32Error()}");
+            InvalidateMonitor();
+            return false;
+        }
+        if (max <= min)
+        {
+            RunLog.AppendFly($"[BR] odd range min={min} cur={cur} max={max}");
+            InvalidateMonitor();
             return false;
         }
         percent = Math.Round((cur - min) * 100.0 / (max - min));
@@ -105,35 +125,89 @@ internal static class SystemState
     public static bool TrySetBrightness(double percent)
     {
         if (!EnsureMonitor()) return false;
-        if (!GetMonitorBrightness(_phys, out var min, out _, out var max) || max <= min) return false;
+        if (!GetMonitorBrightness(_phys, out var min, out _, out var max) || max <= min)
+        {
+            InvalidateMonitor();
+            return false;
+        }
         var target = (uint)Math.Round(min + (max - min) * Math.Clamp(percent, 0, 100) / 100.0);
-        return SetMonitorBrightness(_phys, target);
+        if (SetMonitorBrightness(_phys, target)) return true;
+        InvalidateMonitor();
+        return false;
+    }
+
+    /// <summary>句柄失效（换显示器 / DDC 暂时不响应）：丢掉句柄，3 秒后才允许重试，避免每帧都戳一次。</summary>
+    static void InvalidateMonitor()
+    {
+        if (_phys != IntPtr.Zero)
+        {
+            try { DestroyPhysicalMonitors(1, new[] { new PHYSICAL_MONITOR { hPhysicalMonitor = _phys, szPhysicalMonitorDescription = "" } }); }
+            catch { /* 释放失败不影响下次重新取 */ }
+        }
+        _phys = IntPtr.Zero;
+        _physRetryAt = Environment.TickCount64 + 1000;   // 1 秒冷却：面板再打开就能重试，不必等太久
+        _brightnessErrAt = Environment.TickCount64;
     }
 
     static bool EnsureMonitor()
     {
-        if (_phys != IntPtr.Zero) return true;
-        if (_brightnessDead) return false;
+        if (_monReady) return true;
+        if (Environment.TickCount64 < _physRetryAt) return false;
+        _physRetryAt = Environment.TickCount64 + 1000;   // 本次尝试期间的冷却
         try
         {
             var hm = MonitorFromPoint(new POINT(), 1 /*MONITOR_DEFAULTTOPRIMARY*/);
-            if (hm == IntPtr.Zero ||
-                !GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out var n) || n == 0) { _brightnessDead = true; return false; }
-            var arr = new PHYSICAL_MONITOR[n];
-            if (!GetPhysicalMonitorsFromHMONITOR(hm, n, arr)) { _brightnessDead = true; return false; }
-            _phys = arr[0].hPhysicalMonitor;
-            for (var i = 1u; i < n; i++) DestroyPhysicalMonitors(1, new[] { arr[i] });
-            if (_phys == IntPtr.Zero) { _brightnessDead = true; return false; }
-            return true;
+            var n = 0u;
+            var okN = GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n);
+            if (hm == IntPtr.Zero || !okN || n == 0)
+            {
+                RunLog.AppendFly($"[BR] no physical monitor hm=0x{hm.ToInt64():X} okN={okN} n={n} err={Marshal.GetLastWin32Error()}");
+                return false;
+            }
+
+            // 直接读非托管内存，不用 PHYSICAL_MONITOR[] 数组 + marshaler。
+            // 结构布局（x64）：HANDLE hPhysicalMonitor @0 (8B) + WCHAR szDescription[128] @8 (256B) = 264B。
+            const int stride = 264;
+            var buf = Marshal.AllocHGlobal(stride * (int)n);
+            try
+            {
+                if (!GetPhysicalMonitorsFromHMONITORRaw(hm, n, buf))
+                {
+                    RunLog.AppendFly($"[BR] GetPhysicalMonitors failed err={Marshal.GetLastWin32Error()}");
+                    return false;
+                }
+                _phys = Marshal.ReadIntPtr(buf, 0);
+                var desc = Marshal.PtrToStringUni(buf + 8) ?? "";
+                for (var i = 1; i < (int)n; i++)
+                {
+                    var extra = Marshal.ReadIntPtr(buf, i * stride);
+                    if (extra != IntPtr.Zero) DestroyPhysicalMonitor(extra);
+                }
+                // 本机 hPhysicalMonitor 就是 0，但 GetMonitorBrightness(0) 能读到主显示器，
+                // 所以这里只要有 physical monitor 就认为可用（真正的成败交给下面的读取判断）。
+                _monReady = true;
+                RunLog.AppendFly($"[BR] phys=0x{_phys.ToInt64():X} desc={desc}");
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(buf); }
         }
-        catch
+        catch (Exception ex)
         {
-            _brightnessDead = true;
+            RunLog.AppendFly("[BR] EnsureMonitor exception " + ex.Message);
             return false;
         }
     }
 
-    // ================= 蓝牙：WinRT Radio =================
+    [DllImport("dxva2.dll", EntryPoint = "GetPhysicalMonitorsFromHMONITOR", SetLastError = true)]
+    static extern bool GetPhysicalMonitorsFromHMONITORRaw(IntPtr hMonitor, uint count, IntPtr monitors);
+
+    /// <summary>上次亮度读取是否失败过（面板上仍然给滑块，只是提示"该显示器暂不响应"）。</summary>
+    public static bool BrightnessLastFailed => _brightnessErrAt != 0 && _phys == IntPtr.Zero;
+
+    // ================= 蓝牙：WinRT Radio（开关）+ 已配对设备（列表） =================
+    //
+    // 以前面板里的设备是写死的（「Mac 键盘」「AirPods Pro」「鼠标」，还有写死的「2 个设备」），
+    // 和这台机器实际配对的设备完全无关。现在改成读系统里真正配对过的蓝牙设备。
 
     public static async Task<bool?> GetBluetoothAsync()
     {
@@ -159,6 +233,243 @@ internal static class SystemState
             return status == Windows.Devices.Radios.RadioAccessStatus.Allowed;
         }
         catch { return false; }
+    }
+
+    public sealed class BtDevice
+    {
+        public string Name = "";
+        public bool Connected;
+    }
+
+    /// <summary>已配对（或曾经配对）的蓝牙设备 + 当前是否连着。读不到就返回空列表，UI 显示"没有设备"。</summary>
+    public static async Task<List<BtDevice>> GetBluetoothDevicesAsync()
+    {
+        var list = new List<BtDevice>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string name, bool connected)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            if (!seen.Add(name)) return;
+            list.Add(new BtDevice { Name = name, Connected = connected });
+        }
+
+        // 经典蓝牙（耳机/手机/键盘鼠标的双模部分）
+        try
+        {
+            var selector = Windows.Devices.Bluetooth.BluetoothDevice.GetDeviceSelectorFromPairingState(true);
+            var infos = await Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(selector);
+            foreach (var info in infos)
+            {
+                try
+                {
+                    var dev = await Windows.Devices.Bluetooth.BluetoothDevice.FromIdAsync(info.Id);
+                    if (dev == null) continue;
+                    var name = string.IsNullOrWhiteSpace(dev.Name) ? info.Name : dev.Name;
+                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected);
+                }
+                catch { /* 单个设备读失败跳过 */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("bt: classic enumerate failed " + ex.Message);
+        }
+
+        // BLE（MX Master 3 这类只走 BLE 的设备，BluetoothDevice 那条根本列不出来）
+        try
+        {
+            var selector = Windows.Devices.Bluetooth.BluetoothLEDevice.GetDeviceSelectorFromPairingState(true);
+            var infos = await Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(selector);
+            foreach (var info in infos)
+            {
+                try
+                {
+                    var dev = await Windows.Devices.Bluetooth.BluetoothLEDevice.FromIdAsync(info.Id);
+                    if (dev == null) continue;
+                    var name = string.IsNullOrWhiteSpace(dev.Name) ? info.Name : dev.Name;
+                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected);
+                }
+                catch { /* 单个设备读失败跳过 */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("bt: ble enumerate failed " + ex.Message);
+        }
+
+        // 已连接的排前面
+        list.Sort((a, b) => b.Connected.CompareTo(a.Connected));
+        return list;
+    }
+
+    // ================= 音频输出设备：CoreAudio 端点枚举 =================
+
+    public sealed class AudioDevice
+    {
+        public string Id = "";
+        public string Name = "";
+        public bool IsDefault;
+    }
+
+    /// <summary>所有「活动的」播放设备（插拔/禁用会变，调用方不要缓存）。</summary>
+    public static List<AudioDevice> GetRenderDevices()
+    {
+        var list = new List<AudioDevice>();
+        IMMDeviceEnumeratorFull? en = null;
+        try
+        {
+            en = CreateEnumerator();
+            if (en == null) return list;
+
+            en.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out var def);
+            var defId = "";
+            if (def != null)
+            {
+                try { if (def.GetId(out var s) >= 0) defId = s; } catch { }
+                Marshal.ReleaseComObject(def);
+            }
+
+            if (en.EnumAudioEndpoints(0 /*eRender*/, DEVICE_STATE_ACTIVE, out var coll) < 0 || coll == null) return list;
+            try
+            {
+                if (coll.GetCount(out var n) < 0) return list;
+                for (var i = 0; i < n; i++)
+                {
+                    IMMDevice? dev = null;
+                    try
+                    {
+                        if (coll.Item(i, out dev) < 0 || dev == null) continue;
+                        if (dev.GetId(out var id) < 0) continue;
+                        list.Add(new AudioDevice { Id = id, Name = FriendlyNameOf(dev), IsDefault = id == defId });
+                    }
+                    catch { /* 单个端点失败跳过 */ }
+                    finally { if (dev != null) Marshal.ReleaseComObject(dev); }
+                }
+            }
+            finally { Marshal.ReleaseComObject(coll); }
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("audio: enumerate failed " + ex.Message);
+        }
+        finally { if (en != null) Marshal.ReleaseComObject(en); }
+        return list;
+    }
+
+    /// <summary>当前默认播放设备名（顶栏/控制中心显示用）。</summary>
+    public static string? DefaultRenderName()
+    {
+        var list = GetRenderDevices();
+        foreach (var d in list) if (d.IsDefault) return d.Name;
+        return list.Count > 0 ? list[0].Name : null;
+    }
+
+    /// <summary>
+    /// 把默认播放设备切到指定端点。走 IPolicyConfig（系统没有公开 API，这是各音频工具通用的做法），
+    /// 切完回读确认；失败返回 false，界面会退回"打开系统声音设置"。
+    /// </summary>
+    public static bool SetDefaultRenderDevice(string deviceId)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return false;
+        object? com = null;
+        try
+        {
+            var type = Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9"));
+            if (type == null) return false;
+            com = Activator.CreateInstance(type);
+            if (com is not IPolicyConfig cfg) return false;
+            for (var role = 0; role < 3; role++)      // Console / Multimedia / Communications
+            {
+                try { cfg.SetDefaultEndpoint(deviceId, role); } catch { }
+            }
+            var list = GetRenderDevices();
+            foreach (var d in list) if (d.IsDefault) return d.Id == deviceId;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"audio: set default failed 0x{ex.HResult:X8}");
+            return false;
+        }
+        finally { if (com != null) { try { Marshal.FinalReleaseComObject(com); } catch { } } }
+    }
+
+    static string FriendlyNameOf(IMMDevice dev)
+    {
+        IPropertyStore? store = null;
+        try
+        {
+            if (dev.OpenPropertyStore(0 /*STGM_READ*/, out store) < 0 || store == null) return "音频设备";
+            var key = PKEY_Device_FriendlyName;
+            if (store.GetValue(ref key, out var pv) < 0) return "音频设备";
+            try
+            {
+                if (PropVariantToStringAlloc(ref pv, out var p) >= 0 && p != IntPtr.Zero)
+                {
+                    try { return Marshal.PtrToStringUni(p) ?? "音频设备"; }
+                    finally { LocalFree(p); }
+                }
+                return "音频设备";
+            }
+            finally { PropVariantClear(ref pv); }
+        }
+        catch { return "音频设备"; }
+        finally { if (store != null) Marshal.ReleaseComObject(store); }
+    }
+
+    static IMMDeviceEnumeratorFull? CreateEnumerator()
+    {
+        var clsid = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
+        var iid = typeof(IMMDeviceEnumeratorFull).GUID;
+        if (CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out var obj) < 0) return null;
+        return obj as IMMDeviceEnumeratorFull;
+    }
+
+    // ================= 勿扰（专注助手） =================
+    //
+    // 原来控制中心那个「通知」卡片点了只改自己的一个 bool，对系统毫无影响 —— 假开关。
+    // 这里接两样真东西：
+    //   读：SHQueryUserNotificationState（系统是否处在「专注/演示/全屏」= 通知被压制）
+    //   写：HKCU ...\Notifications\Settings\NOC_GLOBAL_SETTING_TOASTS_ENABLED = 0 关掉 toast
+
+    public static bool GetDoNotDisturb()
+    {
+        try
+        {
+            if (SHQueryUserNotificationState(out var state) == 0)
+            {
+                // 2=BUSY 4=PRESENTATION 6=QUIET_TIME 都表示通知被压制
+                if (state is 2 or 4 or 6) return true;
+            }
+        }
+        catch { }
+        try
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings");
+            if (k?.GetValue("NOC_GLOBAL_SETTING_TOASTS_ENABLED") is int v) return v == 0;
+        }
+        catch { }
+        return false;
+    }
+
+    public static bool SetDoNotDisturb(bool on)
+    {
+        try
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings");
+            if (k == null) return false;
+            k.SetValue("NOC_GLOBAL_SETTING_TOASTS_ENABLED", on ? 0 : 1,
+                Microsoft.Win32.RegistryValueKind.DWord);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("dnd: write failed " + ex.Message);
+            return false;
+        }
     }
 
     // ================= 输入法中/英模式切换 =================
@@ -275,11 +586,100 @@ internal static class SystemState
         [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice? device);
     }
 
+    /// <summary>完整版 IMMDeviceEnumerator（枚举播放设备要用，方法顺序必须照 vtable 排）。</summary>
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumeratorFull
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection? devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice? device);
+        [PreserveSig] int GetDevice(string id, out IMMDevice? device);
+        [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr client);
+        [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr client);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int Item(int index, out IMMDevice? device);
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
+
+    /// <summary>
+    /// 切换默认播放设备。系统没有公开 API，这是各音频工具通用的 IPolicyConfig 做法；
+    /// 只在 Win10 上验证过，失败会让调用方退回"打开系统声音设置"。
+    /// </summary>
+    [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat(string id, out IntPtr format);
+        [PreserveSig] int GetDeviceFormat(string id, int isDefault, out IntPtr format);
+        [PreserveSig] int ResetDeviceFormat(string id);
+        [PreserveSig] int SetDeviceFormat(string id, IntPtr endpointFormat, IntPtr mixFormat);
+        [PreserveSig] int GetProcessingPeriod(string id, int isDefault, out long defaultPeriod, out long minimumPeriod);
+        [PreserveSig] int SetProcessingPeriod(string id, ref long period);
+        [PreserveSig] int GetShareMode(string id, out IntPtr mode);
+        [PreserveSig] int SetShareMode(string id, IntPtr mode);
+        [PreserveSig] int GetPropertyValue(string id, ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetPropertyValue(string id, ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+        [PreserveSig] int SetEndpointVisibility(string id, int visible);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPERTYKEY
+    {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    /// <summary>PROPVARIANT 在 x64 上是 24 字节（2+2+2+2 + 16 字节 union）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROPVARIANT
+    {
+        public ushort vt;
+        public ushort r1, r2, r3;
+        public IntPtr p1;
+        public IntPtr p2;
+    }
+
+    static PROPERTYKEY PKEY_Device_FriendlyName => new()
+    {
+        fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+        pid = 14,
+    };
+
+    const int DEVICE_STATE_ACTIVE = 1;
+
+    [DllImport("propsys.dll", CharSet = CharSet.Unicode)]
+    static extern int PropVariantToStringAlloc(ref PROPVARIANT value, out IntPtr str);
+
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref PROPVARIANT value);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr ptr);
+
+    [DllImport("shell32.dll")]
+    static extern int SHQueryUserNotificationState(out int state);
+
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams,
             [MarshalAs(UnmanagedType.IUnknown)] out object? iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore? store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int state);
     }
 
     [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -348,10 +748,195 @@ internal static class SystemState
     static extern bool GetMonitorBrightness(IntPtr hMonitor, out uint min, out uint current, out uint max);
 
     [DllImport("dxva2.dll", SetLastError = true)]
+    static extern bool DestroyPhysicalMonitor(IntPtr hMonitor);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
     static extern bool SetMonitorBrightness(IntPtr hMonitor, uint brightness);
 
     [DllImport("dxva2.dll", SetLastError = true)]
     static extern bool DestroyPhysicalMonitors(uint count, [In] PHYSICAL_MONITOR[] monitors);
+
+    // ================= WiFi：Radio 开关 + netsh 状态/网络列表 =================
+    //
+    // 开关走 WinRT Radio（和蓝牙同一套；实测 SetStateAsync 返回 Allowed，不需要管理员）。
+    // 状态/网络列表/连接走 netsh wlan（中文输出按 GBK/936 读，正则同时认中英文标签）。
+    // 一次 netsh 要 100~300ms，所以全部包在 Task.Run 里，绝不占 UI 线程。
+
+    public sealed class WifiNetwork
+    {
+        public string Ssid = "";
+        public int Signal;          // 0~100
+        public bool Secure;
+        public bool Saved;          // 有配置文件（以前连过），可以直接连
+    }
+
+    public sealed class WifiState
+    {
+        public bool? RadioOn;       // null = 读不到（没有无线网卡）
+        public bool Connected;
+        public string Ssid = "";
+        public int Signal;
+        public string InterfaceName = "";
+    }
+
+    public static async Task<bool?> GetWifiRadioAsync()
+    {
+        try
+        {
+            var radios = await Windows.Devices.Radios.Radio.GetRadiosAsync();
+            var wifi = radios.FirstOrDefault(r => r.Kind == Windows.Devices.Radios.RadioKind.WiFi);
+            return wifi == null ? null : wifi.State == Windows.Devices.Radios.RadioState.On;
+        }
+        catch { return null; }
+    }
+
+    public static async Task<bool> SetWifiRadioAsync(bool on)
+    {
+        try
+        {
+            var radios = await Windows.Devices.Radios.Radio.GetRadiosAsync();
+            var wifi = radios.FirstOrDefault(r => r.Kind == Windows.Devices.Radios.RadioKind.WiFi);
+            if (wifi == null) return false;
+            var status = await wifi.SetStateAsync(on
+                ? Windows.Devices.Radios.RadioState.On
+                : Windows.Devices.Radios.RadioState.Off);
+            RunLog.AppendFly($"wifi: radio set={on} status={status}");
+            return status == Windows.Devices.Radios.RadioAccessStatus.Allowed;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"wifi: radio set fail {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static async Task<WifiState> ReadWifiStateAsync()
+    {
+        var st = new WifiState { RadioOn = await GetWifiRadioAsync() };
+        var text = await Task.Run(() => RunNetsh("wlan show interfaces"));
+        if (text.Length == 0) return st;
+
+        var name = Regex.Match(text, @"^\s*(名称|Name)\s*:\s*(.+)$", RegexOptions.Multiline);
+        if (name.Success) st.InterfaceName = name.Groups[2].Value.Trim();
+
+        var ssid = Regex.Match(text, @"^\s*SSID\s*:\s*(.+)$", RegexOptions.Multiline);
+        if (ssid.Success) st.Ssid = ssid.Groups[1].Value.Trim();
+
+        var sig = Regex.Match(text, @"^\s*(信号|Signal)\s*:\s*(\d+)%", RegexOptions.Multiline);
+        if (sig.Success) st.Signal = int.Parse(sig.Groups[2].Value);
+
+        st.Connected = st.Ssid.Length > 0 &&
+                       Regex.IsMatch(text, @"^\s*(状态|State)\s*:\s*(已连接|connected)",
+                           RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        return st;
+    }
+
+    /// <summary>
+    /// 触发一次无线扫描。netsh 读到的永远是系统上一次扫描的缓存——刚打开面板时经常只有当前那一个网络，
+    /// 过一两秒系统扫完才变成十几个。所以打开面板要先调这个，等一下再 ReadWifiNetworksAsync。
+    /// </summary>
+    public static Task TriggerWifiScanAsync() => Task.Run(() => RunNetsh("wlan show networks"));
+
+    /// <summary>可见网络（按信号从强到弱），并标出哪些有配置可以直接连。</summary>
+    public static async Task<List<WifiNetwork>> ReadWifiNetworksAsync()    {
+        var (text, saved) = await Task.Run(() =>
+            (RunNetsh("wlan show networks mode=bssid"),
+             new HashSet<string>(ParseWlanProfiles(RunNetsh("wlan show profiles")), StringComparer.OrdinalIgnoreCase)));
+
+        var list = new List<WifiNetwork>();
+        WifiNetwork? cur = null;
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            var head = Regex.Match(line, @"^SSID\s+\d+\s*:\s*(.*)$");
+            if (head.Success)
+            {
+                var name = head.Groups[1].Value.Trim();
+                cur = null;
+                if (name.Length == 0) continue;         // 隐藏网络不列
+                cur = new WifiNetwork { Ssid = name, Saved = saved.Contains(name) };
+                list.Add(cur);
+                continue;
+            }
+            if (cur == null) continue;
+
+            var sig = Regex.Match(line, @"^\s*(信号|Signal)\s*:\s*(\d+)%");
+            if (sig.Success)
+            {
+                var v = int.Parse(sig.Groups[2].Value);
+                if (v > cur.Signal) cur.Signal = v;     // 多个 BSSID 取最强的
+                continue;
+            }
+            var auth = Regex.Match(line, @"^\s*(身份验证|Authentication)\s*:\s*(.+)$");
+            if (auth.Success)
+            {
+                var a = auth.Groups[2].Value.ToLowerInvariant();
+                cur.Secure = !(a.Contains("开放") || a.Contains("open"));
+            }
+        }
+        return list.OrderByDescending(x => x.Signal).ToList();
+    }
+
+    /// <summary>连到指定 SSID。没有配置（新网络要输密码）返回 false，界面引导去系统网络面板。</summary>
+    public static async Task<bool> ConnectWifiAsync(string ssid)
+    {
+        var text = await Task.Run(() =>
+        {
+            var saved = ParseWlanProfiles(RunNetsh("wlan show profiles"));
+            if (!saved.Contains(ssid, StringComparer.OrdinalIgnoreCase)) return "NO_PROFILE";
+            return RunNetsh($"wlan connect name=\"{ssid}\" ssid=\"{ssid}\"");
+        });
+        if (text == "NO_PROFILE") return false;
+        var ok = text.Contains("已成功") || text.Contains("successfully", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("已完成");
+        RunLog.AppendFly($"wifi: connect {ssid} ok={ok}");
+        return ok;
+    }
+
+    public static async Task<bool> DisconnectWifiAsync()
+    {
+        var text = await Task.Run(() => RunNetsh("wlan disconnect"));
+        var ok = text.Length == 0 || text.Contains("已成功") ||
+                 text.Contains("successfully", StringComparison.OrdinalIgnoreCase);
+        RunLog.AppendFly($"wifi: disconnect ok={ok}");
+        return ok;
+    }
+
+    /// <summary>跑 netsh 并按 GBK 读输出：中文系统的字段名/取值全是中文，用 UTF-8 读会变成乱码。</summary>
+    static string RunNetsh(string arguments)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("netsh", arguments)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.GetEncoding(936),
+                StandardErrorEncoding = Encoding.GetEncoding(936),
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return "";
+            var output = p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit(6000);
+            return output;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"wifi: netsh fail {ex.GetType().Name}: {ex.Message}");
+            return "";
+        }
+    }
+
+    static List<string> ParseWlanProfiles(string text)
+    {
+        var list = new List<string>();
+        foreach (Match m in Regex.Matches(text, @"^\s*(?:所有用户配置文件|All User Profile)\s*:\s*(.+)$", RegexOptions.Multiline))
+            list.Add(m.Groups[1].Value.Trim());
+        return list;
+    }
 
     const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
 }

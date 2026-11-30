@@ -27,7 +27,12 @@ internal static class NotificationService
         {
             var listener = UserNotificationListener.Current;
             if (listener == null) return;
-            listener.NotificationChanged += (_, _) => Changed?.Invoke();
+            // 事件是「实时」的主路；某些桌面/凭证环境下 WinRT 不会触发，日志留一行好判断
+            listener.NotificationChanged += (_, e) =>
+            {
+                RunLog.AppendFly($"notif: changed kind={e.ChangeKind} id={e.UserNotificationId}");
+                Changed?.Invoke();
+            };
             _watching = true;
         }
         catch { /* 无身份/未授权 */ }

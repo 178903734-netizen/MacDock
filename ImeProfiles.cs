@@ -57,6 +57,9 @@ internal static class ImeProfiles
         public IntPtr Hkl;
         /// <summary>用户启用列表里的顺序号（越小越靠前），只在 Enumerate 内部排序用。</summary>
         public int Order = 999;
+        /// <summary>TSF 登记的图标来源：dll/exe 路径 + 资源序号（传统键盘布局没有，为 null）。</summary>
+        public string? IconFile;
+        public int IconIndex = -1;
 
         public bool IsTip => ProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
         public bool IsChinese => IsChineseLang(LangId);
@@ -137,11 +140,14 @@ internal static class ImeProfiles
 
     // ================= 1) 顶栏实时状态（无 COM，可 200~400ms 高频读） =================
 
-    public static LiveState ReadForeground()
+    public static LiveState ReadForeground(IntPtr hwnd = default)
     {
         var st = new LiveState { LangName = "", LayoutName = null };
-        IntPtr fg;
-        try { fg = GetForegroundWindow(); } catch { return st; }
+        var fg = hwnd;
+        if (fg == IntPtr.Zero)
+        {
+            try { fg = GetForegroundWindow(); } catch { return st; }
+        }
         if (fg == IntPtr.Zero) return st;
 
         var tid = GetWindowThreadProcessId(fg, out _);
@@ -208,8 +214,89 @@ internal static class ImeProfiles
         return null;
     }
 
+    /// <summary>
+    /// 切换输入法后必须立刻回读真实状态，这里把 400ms 微缓存清掉。
+    /// 不清的话：切换前后前台窗口和 HKL 都没变（TIP 之间共用同一个 HKL），缓存键完全命中，
+    /// 回读拿到的还是切换前的值 —— 乐观更新被旧值盖回去，看着就是"点了没变"。
+    /// </summary>
+    public static void InvalidateLiveCache()
+    {
+        _modeFg = IntPtr.Zero;
+        _modeHkl = IntPtr.Zero;
+        _modeValue = null;
+        _modeTick = 0;
+    }
+
     /// <summary>中文语言判断按 primary language id（低 10 位）走，0804/0404/0C04/1004 都算。</summary>
     public static bool IsChineseLang(ushort langid) => (langid & 0x3FF) == 0x04;
+
+    // ================= 中/英模式：两路一起读 =================
+    //
+    // 实测（probe/ImeProbe，2026-11-30，微信输入法 + 微软拼音）：
+    //   微软拼音：切英文 → IMC_GETCONVERSIONMODE 从 0x401 变 0x0，OPENSTATUS 恒 1
+    //   微信输入法：CONVERSIONMODE 恒 0x401，切英文只有 IMC_GETOPENSTATUS 从 1 变 0
+    // 所以「中文模式 = 原生位(IME_CMODE_NATIVE) 开着 且 输入法没被关掉(OPENSTATUS != 0)」，
+    // 两路都问才同时覆盖这两个输入法。只读任意一路，必然有一个输入法的 Shift 切换看不出来。
+    //
+    // 目标窗口要用「真正有焦点的那个控件」：从 GetGUIThreadInfo 里取 hwndFocus。
+    // Chrome 这类进程顶层窗口的 ImmGetDefaultIMEWnd 是另一个进程的 IME 窗口，
+    // 用焦点控件去问才拿到自己那份状态（实测 conv=0x1 与 0x401 两路结果不同）。
+    public static bool? QueryChineseMode(IntPtr focusOrTopWnd)
+    {
+        if (focusOrTopWnd == IntPtr.Zero) return null;
+        var imeWnd = ImmGetDefaultIMEWnd(focusOrTopWnd);
+        if (imeWnd == IntPtr.Zero) imeWnd = focusOrTopWnd;
+
+        var conv = SendIme(imeWnd, IMC_GETCONVERSIONMODE);
+        var open = SendIme(imeWnd, IMC_GETOPENSTATUS);
+        if (conv == null && open == null) return null;
+
+        // 有一路读不到就只信另一路，别把"读不到"当成英文
+        if (conv == null) return open != 0;
+        if (open == null) return (conv.Value & IME_CMODE_NATIVE) != 0;
+        return (conv.Value & IME_CMODE_NATIVE) != 0 && open.Value != 0;
+    }
+
+    static int? SendIme(IntPtr imeWnd, IntPtr cmd)
+    {
+        if (!AllowImeMessage) return null;
+        // 跨进程 SendMessage 必须设超时：对方线程卡住时不能把菜单栏一起拖死
+        if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, cmd, IntPtr.Zero,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, out var r) == IntPtr.Zero) return null;
+        return (int)r.ToInt64();
+    }
+
+    /// <summary>窗口所属线程里真正拿着键盘焦点的控件（找不到就返回顶层窗口）。</summary>
+    public static IntPtr FocusControlOf(IntPtr topWnd)
+    {
+        if (topWnd == IntPtr.Zero) return IntPtr.Zero;
+        var tid = GetWindowThreadProcessId(topWnd, out _);
+        if (tid == 0) return topWnd;
+        var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+        if (GetGUIThreadInfo(tid, ref gi))
+        {
+            if (gi.hwndFocus != IntPtr.Zero) return gi.hwndFocus;
+            if (gi.hwndActive != IntPtr.Zero) return gi.hwndActive;
+        }
+        return topWnd;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GUITHREADINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    const IntPtr IMC_GETOPENSTATUS = (IntPtr)0x0005;
+
+    [DllImport("user32.dll")]
+    static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
 
     /// <summary>Keyboard Layouts 注册表里的布局名；第三方 TIP 不注册自己的 HKL，多数查不到。</summary>
     static string? LayoutNameFromRegistry(IntPtr hkl)
@@ -265,6 +352,12 @@ internal static class ImeProfiles
                         : LayoutNameFromRegistry(p.hkl) ?? LangName(p.langid);
                     if (string.IsNullOrWhiteSpace(name)) continue;
 
+                    // TIP 在注册表里登记了自己的图标（微信输入法 → wetype_tip.dll、微软拼音 → ResourceDll.dll），
+                    // 传统键盘布局没有图标，留空由顶栏回退成字形。
+                    var icon = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+                        ? IconFromRegistry(p.clsid, p.langid, p.guidProfile)
+                        : (file: (string?)null, index: -1);
+
                     // 同一输入法可能占多个 langid 条目，按「类型+名字」去重
                     if (!seen.Add(((int)p.dwProfileType) + "|" + name)) continue;
 
@@ -276,6 +369,8 @@ internal static class ImeProfiles
                         Clsid = p.clsid,
                         GuidProfile = p.guidProfile,
                         Hkl = p.hkl,
+                        IconFile = icon.file,
+                        IconIndex = icon.index,
                     });
                 }
                 if (got < batch) break;
@@ -420,8 +515,20 @@ internal static class ImeProfiles
 
     // ================= TSF 读「当前进程」活跃输入法名（限频调用） =================
 
-    /// <summary>返回 (hr, 名称, 来源)。hr==0 且 name!=null 才算真正取到。</summary>
-    public static (int hr, string? name, string? source) Query()
+    /// <summary>当前活跃输入法的完整信息（名字 + 图标来源）。Hr==0 且 Name!=null 才算真正取到。</summary>
+    public struct ActiveProfile
+    {
+        public int Hr;
+        public string? Name;
+        public string? Source;
+        /// <summary>这份 profile 的语言 ID（0x0804 = 中文输入法）。拿不到用户窗口时靠它判中/英。</summary>
+        public ushort LangId;
+        /// <summary>顶栏画图标用：dll/exe 路径 + 资源序号；传统布局或读取失败为 null / -1。</summary>
+        public string? IconFile;
+        public int IconIndex;
+    }
+
+    public static ActiveProfile Query()
     {
         object? com = null;
         try
@@ -432,26 +539,44 @@ internal static class ImeProfiles
 
             var hr = mgr.GetActiveProfile(ref cat, out var p);
             // S_FALSE(1) 表示没找到，不能当成功
-            if (hr != 0 || p.dwProfileType == 0) return (hr, null, null);
+            if (hr != 0 || p.dwProfileType == 0) return new ActiveProfile { Hr = hr };
 
             if (p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR)
             {
                 var profiles = (ITfInputProcessorProfiles)com!;
                 var clsid = p.clsid;
                 var guid = p.guidProfile;
+                var icon = IconFromRegistry(p.clsid, p.langid, p.guidProfile);
                 if (profiles.GetLanguageProfileDescription(ref clsid, p.langid, ref guid, out var desc) == 0
                     && !string.IsNullOrWhiteSpace(desc))
-                    return (0, desc, "api");
+                    return new ActiveProfile
+                    {
+                        Name = desc, Source = "api", LangId = p.langid,
+                        IconFile = icon.file, IconIndex = icon.index,
+                    };
 
                 var reg = RegistryName(p.clsid, p.langid, p.guidProfile);
-                return (0, reg ?? p.clsid.ToString("B"), "registry");
+                return new ActiveProfile
+                {
+                    Name = reg ?? p.clsid.ToString("B"),
+                    Source = "registry",
+                    LangId = p.langid,
+                    IconFile = icon.file,
+                    IconIndex = icon.index,
+                };
             }
 
-            return (0, LayoutNameFromRegistry(p.hkl) ?? LangName(p.langid), "hkl-type");
+            return new ActiveProfile
+            {
+                Name = LayoutNameFromRegistry(p.hkl) ?? LangName(p.langid),
+                Source = "hkl-type",
+                LangId = p.langid,
+                IconIndex = -1,
+            };
         }
         catch (Exception ex)
         {
-            return (ex.HResult, null, null);
+            return new ActiveProfile { Hr = ex.HResult, IconIndex = -1 };
         }
         finally
         {
@@ -467,9 +592,9 @@ internal static class ImeProfiles
     /// 但它会把本进程和前台的输入队列合并，前台正在打字时容易把输入法上下文搅乱，
     /// 表现就是"突然打不出字"，所以直接去掉。
     /// </summary>
-    public static (int hr, string? name, string? source) ForegroundQuery() => Query();
+    public static ActiveProfile ForegroundQuery() => Query();
 
-    public static string? GetActiveName() => Query().name;
+    public static string? GetActiveName() => Query().Name;
 
     // ================= 名字来源 =================
 
@@ -478,11 +603,56 @@ internal static class ImeProfiles
         try { return new CultureInfo(langid).NativeName; } catch { return $"0x{langid:X4}"; }
     }
 
+    static string TipProfileKey(Guid clsid, ushort langid, Guid profile) =>
+        $@"SOFTWARE\Microsoft\CTF\TIP\{clsid.ToString("B").ToUpperInvariant()}" +
+        $@"\LanguageProfile\0x{langid:x8}\{profile.ToString("B").ToUpperInvariant()}";
+
+    /// <summary>
+    /// 读 TIP 在注册表里登记的图标：IconFile 是 dll/exe 路径，IconIndex 是资源序号。
+    /// 实测本机：微信输入法 → C:\Windows\system32\wetype_tip.dll 0，微软拼音 → ResourceDll.dll 0。
+    /// </summary>
+    static (string? file, int index) IconFromRegistry(Guid clsid, ushort langid, Guid profile)
+    {
+        // 顶栏 250ms 就要读一次名字/图标，注册表 IO 不能每次都做；同一 profile 的结果不会变。
+        // 现在 Query() 会在后台线程上跑，这里必须加锁：Dictionary 并发写会直接崩。
+        var key = $"{clsid:N}|{langid:X4}|{profile:N}";
+        lock (_iconCache)
+        {
+            if (_iconCache.TryGetValue(key, out var hit)) return hit;
+        }
+        var v = IconFromRegistryCore(clsid, langid, profile);
+        lock (_iconCache) _iconCache[key] = v;
+        return v;
+    }
+
+    static readonly Dictionary<string, (string? file, int index)> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+
+    static (string? file, int index) IconFromRegistryCore(Guid clsid, ushort langid, Guid profile)
+    {
+        var sub = TipProfileKey(clsid, langid, profile);
+        foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
+        {
+            try
+            {
+                using var k = root.OpenSubKey(sub);
+                if (k?.GetValue("IconFile") is not string file || file.Length == 0) continue;
+                var idx = 0;
+                switch (k.GetValue("IconIndex"))
+                {
+                    case int i: idx = i; break;
+                    case string s when int.TryParse(s, out var n): idx = n; break;
+                }
+                return (file, idx);
+            }
+            catch { /* 换下一个根继续 */ }
+        }
+        return (null, -1);
+    }
+
     /// <summary>从注册表读 TIP 显示名（可能是 "@dll,-123"，需要 SHLoadIndirectString）。</summary>
     static string? RegistryName(Guid clsid, ushort langid, Guid profile)
     {
-        var sub = $@"SOFTWARE\Microsoft\CTF\TIP\{clsid.ToString("B").ToUpperInvariant()}" +
-                  $@"\LanguageProfile\0x{langid:x8}\{profile.ToString("B").ToUpperInvariant()}";
+        var sub = TipProfileKey(clsid, langid, profile);
         foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
         {
             try
@@ -505,6 +675,44 @@ internal static class ImeProfiles
 
     // ================= 诊断（启动时打一次，日志里看哪一路有效） =================
 
+    /// <summary>
+    /// 「打开文本框开始输入后，切换输入法顶栏不跟随」的对照诊断（--ime-test [秒数]）。
+    /// 每秒同时打印三路读数：
+    ///   plain    = 本进程线程直接读 TSF GetActiveProfile（顶栏现在用的是这条）
+    ///   attached = AttachThreadInput 到前台线程后再读（读同一时刻的前台真实 profile）
+    ///   hkl/lang/mode = 前台窗口线程的键盘布局与中英模式
+    /// 切一次输入法，看哪一路跟着变，就能确定是"读数路径读不到"还是"根本没有切换信号"。
+    /// </summary>
+    public static void DiagLoop(int seconds, Action<string> log)
+    {
+        var self = GetCurrentThreadId();
+        log($"[IME-T] start self={self} seconds={seconds}");
+        for (var i = 0; i < seconds; i++)
+        {
+            var fg = GetForegroundWindow();
+            var tid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
+            var st = ReadForeground(fg);
+            var plain = Query();
+
+            var attached = "skip";
+            if (tid != 0 && tid != self && AttachThreadInput(self, tid, true))
+            {
+                try
+                {
+                    var a = Query();
+                    attached = $"{(a.Name ?? "NULL")}(0x{a.LangId:X4})";
+                }
+                finally { AttachThreadInput(self, tid, false); }
+            }
+
+            log($"[IME-T] #{i} fg=0x{fg.ToInt64():X} tid={tid} hkl=0x{st.Hkl.ToInt64():X} lang=0x{st.LangId:X4} " +
+                $"mode={(st.ChineseMode.HasValue ? (st.ChineseMode.Value ? "中" : "英") : "-")} " +
+                $"| plain={(plain.Name ?? "NULL")}(0x{plain.LangId:X4}) attached={attached}");
+            Thread.Sleep(1000);
+        }
+        log("[IME-T] end");
+    }
+
     public static void Probe(Action<string> log)
     {
         try
@@ -512,7 +720,8 @@ internal static class ImeProfiles
             var st = ReadForeground();
             log($"[IME] fg HKL=0x{st.Hkl.ToInt64():X} lang=0x{st.LangId:X4} mode={(st.ChineseMode.HasValue ? (st.ChineseMode.Value ? "中" : "英") : "null")} layout={st.LayoutName ?? "-"}");
             var fgq = ForegroundQuery();
-            log($"[IME] tsf hr=0x{fgq.hr:X8} -> {fgq.name ?? "NULL"} ({fgq.source ?? "-"})");
+            log($"[IME] tsf hr=0x{fgq.Hr:X8} -> {fgq.Name ?? "NULL"} ({fgq.Source ?? "-"}) " +
+                $"icon={(fgq.IconFile ?? "-")}#{fgq.IconIndex}");
 
             var all = Enumerate();
             log($"[IME] enum count={all.Count} :: {string.Join(" / ", all.ConvertAll(x => x.Name + (x.IsChinese ? "(中)" : "(英)")))}");
