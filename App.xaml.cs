@@ -18,6 +18,16 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // 先定 DPI 感知，否则 175% 缩放下启动台会只铺满屏幕的一小块
+        Native.EnsureDpiAware();
+
+        // .NET Core 默认不带 GB2312，启动台的拼音搜索要靠它
+        try
+        {
+            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+        }
+        catch { /* 注册失败只影响拼音搜索 */ }
+
         // DComp 替身层自检：验证 D3D11/DirectComposition 管线能出画面
         if (e.Args.Length >= 1 && e.Args[0] == "--dcomp-test")
         {

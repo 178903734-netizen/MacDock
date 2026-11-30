@@ -788,7 +788,29 @@ public partial class DockWindow : Window
             };
             entry.Windows.AddRange(g);
             _entries.Add(entry);
+
+            // 从启动台拉起的新应用：等 Dock 把图标行重建出来再弹一下
+            if (_launchPending.Remove(first.ExePath))
+            {
+                var added = entry;
+                var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+                t.Tick += (_, _) =>
+                {
+                    t.Stop();
+                    try { StartLaunchBounce(added); } catch { /* 弹跳失败不影响启动 */ }
+                };
+                t.Start();
+            }
         }
+
+        // 启动台图标预热：等 Dock 启动动画走完再慢慢抓，用户点启动台时就不用等图标了
+        var warm = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        warm.Tick += (_, _) =>
+        {
+            warm.Stop();
+            try { LaunchpadWindow.Prewarm(CollectLaunchpadApps()); } catch { /* 预热失败不影响使用 */ }
+        };
+        warm.Start();
     }
 
     /// <summary>
@@ -2153,7 +2175,7 @@ public partial class DockWindow : Window
         }
         var apps = CollectLaunchpadApps();
         RunLog.AppendFly($"launchpad: open apps={apps.Count}");
-        _launchpad = new LaunchpadWindow(apps);
+        _launchpad = new LaunchpadWindow(apps, LaunchFromLaunchpad);
         _launchpad.Closed += (_, _) =>
         {
             _launchpad = null;
@@ -2161,6 +2183,42 @@ public partial class DockWindow : Window
         };
         _launchpad.ShowAnimated();
     }
+
+    /// <summary>
+    /// 启动台点图标：能对上 Dock 条目的走 Dock 自己的逻辑——
+    /// 已运行 → 把窗口提到前台（最小化的走还原动画）；没运行 → 启动 + 图标弹跳到窗口出现。
+    /// </summary>
+    private void LaunchFromLaunchpad(string name, string? exe, string path)
+    {
+        var entry = _entries.FirstOrDefault(e => !e.IsLaunchpad && !string.IsNullOrEmpty(e.ExePath)
+                          && !string.IsNullOrEmpty(exe)
+                          && string.Equals(e.ExePath, exe, StringComparison.OrdinalIgnoreCase))
+                    ?? _entries.FirstOrDefault(e => !e.IsLaunchpad
+                          && string.Equals(e.Name, name, StringComparison.CurrentCultureIgnoreCase));
+
+        if (entry != null)
+        {
+            RunLog.AppendFly($"launchpad: -> dock entry {entry.Name} running={entry.Running}");
+            ActivateEntry(entry);
+            return;
+        }
+
+        var target = !string.IsNullOrEmpty(exe) ? exe : path;
+        if (string.IsNullOrEmpty(target)) return;
+        if (!string.IsNullOrEmpty(exe)) _launchPending.Add(exe);
+        try
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            RunLog.AppendFly($"launchpad: start new {name} -> {target}");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"launchpad: start failed {name} {ex.Message}");
+        }
+    }
+
+    /// <summary>刚刚由启动台发起、还没出现在 Dock 上的应用：等它被刷新进 Dock 后补一次弹跳。</summary>
+    private readonly HashSet<string> _launchPending = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>启动台列表：桌面/开始菜单全部快捷方式 + 运行中应用 + Dock 固定项，按 exe 去重。</summary>
     private List<(string Name, string Path, string? Exe)> CollectLaunchpadApps()
@@ -2173,6 +2231,7 @@ public partial class DockWindow : Window
             {
                 var name = Path.GetFileNameWithoutExtension(lnk);
                 var exe = Shortcuts.ResolveTarget(lnk);
+                if (Shortcuts.IsLaunchpadJunk(lnk, exe)) continue;
                 if (!seen.Add(exe ?? lnk)) continue;
                 list.Add((name, lnk, exe));
             }
@@ -2209,20 +2268,31 @@ public partial class DockWindow : Window
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
         {
-            var rr = size * 0.22;
+            // 注意：位图按 96 DPI 输出，绘制坐标就能直接用像素；之前写成 96*dpi 会把内容裁掉右下角
+            // （图标只露出左上 4 个点，就是那个 bug）。
+            var rr = size * 0.225;
             var bg = new LinearGradientBrush(
-                Color.FromRgb(0xF6, 0xF6, 0xFA), Color.FromRgb(0xC9, 0xC9, 0xD2), 90);
-            dc.DrawRoundedRectangle(bg,
-                new Pen(new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF)), Math.Max(1, size * 0.012)),
-                new Rect(size * 0.03, size * 0.03, size * 0.94, size * 0.94), rr, rr);
-            var dot = new SolidColorBrush(Color.FromRgb(0x4E, 0x4E, 0x58));
-            var gap = size * 0.19;
-            var r = size * 0.05;
+                Color.FromRgb(0xFB, 0xFB, 0xFD), Color.FromRgb(0xC6, 0xC6, 0xD0), 90);
+            var rect = new Rect(size * 0.02, size * 0.02, size * 0.96, size * 0.96);
+            dc.DrawRoundedRectangle(bg, null, rect, rr, rr);
+
+            // 顶部高光 + 外描边，靠近 macOS 图标的金属质感
+            var gloss = new LinearGradientBrush(
+                Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 90);
+            dc.DrawRoundedRectangle(gloss, null,
+                new Rect(size * 0.02, size * 0.02, size * 0.96, size * 0.42), rr, rr);
+            dc.DrawRoundedRectangle(null,
+                new Pen(new SolidColorBrush(Color.FromArgb(0x33, 0x00, 0x00, 0x00)), Math.Max(1, size * 0.01)),
+                rect, rr, rr);
+
+            var dot = new SolidColorBrush(Color.FromRgb(0x4A, 0x4A, 0x54));
+            var gap = size * 0.155;
+            var r = size * 0.044;
             for (var y = -1; y <= 1; y++)
                 for (var x = -1; x <= 1; x++)
                     dc.DrawEllipse(dot, null, new Point(size * 0.5 + x * gap, size * 0.5 + y * gap), r, r);
         }
-        var rtb = new RenderTargetBitmap(size, size, 96 * dpi, 96 * dpi, PixelFormats.Pbgra32);
+        var rtb = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(dv);
         rtb.Freeze();
         return rtb;

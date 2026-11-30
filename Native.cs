@@ -403,4 +403,26 @@ internal static class Native
 
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
+    // ---- DPI 感知 ----
+    // manifest 里声明了 PerMonitorV2，但发布/提权等场景偶尔不生效（表现为窗口只铺满屏幕的 57%）。
+    // 启动时再显式调一次；已经生效时调用会失败，无害。
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    public static void EnsureDpiAware()
+    {
+        try
+        {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;   // PER_MONITOR_AWARE_V2
+        }
+        catch
+        {
+            // 老系统没有这个 API
+        }
+        try { SetProcessDPIAware(); } catch { /* 已由 manifest 处理 */ }
+    }
+
 }

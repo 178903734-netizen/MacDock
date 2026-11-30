@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-11-30（启动台返工：全屏 / 图标 / 搜索 / 点击）
+
+### 修复
+- **启动台只铺满屏幕的一小块**：`SystemParameters.PrimaryScreenWidth` 在 175% 缩放下给的是偏小值；
+  改为 `GetMonitorInfo` 拿物理像素 + `VisualTreeHelper`/`GetDpiForWindow` 拿 DPI，再 `SetWindowPos` 按物理像素对齐。
+  启动时还补了一次 `SetProcessDpiAwarenessContext(PerMonitorV2)`（manifest 不生效时的兜底）。
+- **Dock 上的启动台图标只画出 4 个点**：`RenderTargetBitmap(size, size, 96*dpi, 96*dpi)` 把绘制坐标当成像素、
+  位图 DPI 又是 1.75 倍，右下角被裁掉；改成按 96 DPI 输出。顺带调成 macOS 的 3×3 点阵 + 顶部高光 + 外描边。
+- **搜索框能搜到但看不到字、没有光标**：自定义 `ControlTemplate` 里的 `PART_ContentHost` 没带起 TextBoxView；
+  换回默认模板，圆角背景交给外层 Border。
+- **点图标没反应**：原来在 `PreviewMouseLeftButtonDown` 里缩放整个 cell 并 `CaptureMouse`，
+  Up 事件收不到；改成标准 `Button` + 模板透明化，只缩放图标本身。
+- **点了启动台自己就关了**：打开它的那次点击，抬起(Up)落在刚铺满屏幕的启动台上，被当成"点空白退出"；
+  打开后 400ms 内忽略空白点击。
+- **拼音搜不到**（wx → 微信）：.NET Core 默认没有 GB2312 码表，`Encoding.GetEncoding("GB2312")` 抛异常被吞；
+  启动时 `RegisterProvider(CodePagesEncodingProvider)`。
+
+### 改进
+- **背景**：打开时抓一张桌面 BitBlt → 缩到 1/6 → 三次 box blur → 铺满，得到 macOS 那种壁纸重模糊（不再是纯色）。
+- **布局**：7 列 × 5 行，图标 112，格子 200×192，图标下显示应用名（深色描字垫底保证可读），网格水平居中。
+- **图标**：白纸图标（无图标资源的 exe）判定后换成首字母渐变色块；并行 4 路提取 + Dock 启动 4 秒后预热缓存，
+  首次打开从 1.3s 降到毫秒级。
+- **搜索**：打开即可打字（自动聚焦 + 窗口级 TextInput 兜底），支持拼音首字母；结果少于 7 个时收窄列数并居中。
+- **应用启动**：接到 Dock 的 `ActivateEntry`——已运行就激活窗口（最小化的走还原动画），
+  没运行才启动并在 Dock 上弹跳；Dock 上还没有的条目启动后补一次弹跳。
+- **动画**：背景 260ms 先显影 → 内容 240ms（延迟 70ms）跟上 → 视口 1.035→1 缩放 340ms；
+  退出 150ms 淡出 + 0.985 收缩；图标 hover 1.06 / 按下 0.9 回弹；翻页 300ms CubicEaseOut。
+- **列表清理**：过滤开始菜单深处的 Windows 管理工具、文档、网页快捷方式（原来会铺一屏白纸图标）。
+
+### 已知未做
+- 启动台里没有文件夹 / 图标拖拽排序。
+- 启动台的匹配只按 exe 路径或同名，不同版本的同名应用（如旧版 WeChat vs 新版 Weixin）会各开各的。
+
 ## 2026-11-30（v0.6 遮挡与位置修复）
 
 ### 修复

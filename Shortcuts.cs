@@ -118,6 +118,44 @@ internal static class Shortcuts
     /// <summary>启动台用：全量扫描桌面/开始菜单的快捷方式（不做 Preferred 排序、"MacDock"等排除仍然生效）。</summary>
     public static List<string> ScanAllShortcuts() => Scan();
 
+    private static readonly string[] JunkDirs =
+    {
+        "administrative tools", "管理工具", "windows kits", "accessories", "附件",
+        "system tools", "系统工具", "windows power", "windows ease of access", "辅助工具"
+    };
+
+    private static readonly string[] JunkNames =
+    {
+        "documentation", "readme", "release notes", "license", "getting started",
+        "application verifier", "component services", "computer management", "control panel",
+        "character map", "disk cleanup", "dfrgui", "defrag", "system information",
+        "resource monitor", "performance monitor", "event viewer", "task scheduler",
+        "windows memory diagnostic", "steps recorder", "odbcconf", "certificate",
+        "local security policy", "print management", "quick assist", "uninstall", "卸载",
+        "manual", "使用说明", "帮助", "官网"
+    };
+
+    /// <summary>
+    /// 启动台筛掉 Windows 自带的系统管理工具/文档/网页链接。
+    /// 这些快捷方式本来就在开始菜单深处的"Windows 管理工具"里，全铺到启动台会是一屏白纸图标。
+    /// </summary>
+    public static bool IsLaunchpadJunk(string shortcutPath, string? targetExe)
+    {
+        var full = shortcutPath.ToLowerInvariant();
+        if (JunkDirs.Any(d => full.Contains(d, StringComparison.OrdinalIgnoreCase))) return true;
+
+        var name = Path.GetFileNameWithoutExtension(shortcutPath);
+        if (JunkNames.Any(n => name.Contains(n, StringComparison.OrdinalIgnoreCase))) return true;
+
+        // 指向文档/网页的快捷方式不进启动台（那里只放能启动的应用）
+        if (!string.IsNullOrEmpty(targetExe))
+        {
+            var ext = Path.GetExtension(targetExe).ToLowerInvariant();
+            if (ext is not (".exe" or ".bat" or ".cmd" or ".com")) return true;
+        }
+        return false;
+    }
+
     private static List<string> Scan()
     {
         var dirs = new[]
