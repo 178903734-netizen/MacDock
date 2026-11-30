@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -8,19 +9,65 @@ using Microsoft.Win32;
 namespace MacDockPrototype;
 
 /// <summary>
-/// 读「当前输入法」（TSF）。第三方输入法（微信输入法/搜狗/QQ拼音）是 TIP 文字服务，
-/// 不在 GetKeyboardLayoutList 的 HKL 列表里，只能走 TSF。
+/// 输入法三件事，三条路各走各的：
 ///
-/// 接口定义严格对照桌面案例 ImeProbe.cs / msctf.h：
-///   - ITfInputProcessorProfileMgr 的 IID 是 71C6E74C-0F28-11D8-A82A-00065B84435C
-///   - TF_INPUTPROCESSORPROFILE 是 9 个字段（hklSubstitute / dwCaps 不能漏）
-///   - GetActiveProfile 是 vtable 第 8 个方法，前 7 个必须占位
-/// 之前读不到名字就是因为这三处不匹配。
+///   1) 顶栏「中/英」徽标 —— 必须跨进程实时（前台可能是 Chrome/微信/VS Code）。
+///      用 GetKeyboardLayout(前台线程) 拿 HKL 判语言；中/英模式用 IMM → 默认 IME 窗口 → langid 三级兜底。
+///      以前只走 ImmGetContext，对 TSF 应用返回 0，徽标就一直冻结在旧值 —— 这就是"显示不正确"。
+///
+///   2) 输入法名字 —— 第三方输入法（微信/搜狗）是 TIP 文字服务，不在 HKL 列表里，只能走 TSF。
+///      TSF 的 profile 是 per-thread 的，要 AttachThreadInput 到前台线程才读得到。
+///      这条路开销大（COM 创建 + 挂线程），所以限频调用，不做高频轮询。
+///
+///   3) 切换输入法 —— 用 ITfInputProcessorProfileMgr::ActivateProfile(TF_IPPMF_FORSESSION)，
+///      等价于 Win+Space 全局切换，能切到微信输入法这类 TIP；PostMessage(WM_INPUTLANGCHANGEREQUEST)
+///      只对传统 HKL 布局有效，对 TIP 完全无效（以前点了没反应就是踩这个）。
+///
+/// 接口定义对照 msctf.h：
+///   - ITfInputProcessorProfileMgr  IID 71C6E74C-0F28-11D8-A82A-00065B84435C，GetActiveProfile 是第 8 个方法
+///   - IEnumTfInputProcessorProfiles IID 71C6E74D-0F28-11D8-A82A-00065B84435C
+///   - TF_INPUTPROCESSORPROFILE 9 个字段（hklSubstitute / dwCaps 不能漏）
 /// </summary>
 internal static class ImeProfiles
 {
     static readonly Guid CLSID_TF_InputProcessorProfiles = new("33C53A50-F456-4884-B049-85FD643ECFED");
     static readonly Guid GUID_TFCAT_TIP_KEYBOARD = new("34745C63-B2F0-4784-8B67-5E12C8701A31");
+
+    const uint TF_PROFILETYPE_INPUTPROCESSOR = 1;
+    const uint TF_PROFILETYPE_KEYBOARDLAYOUT = 2;
+    const uint TF_IPPMF_FORSESSION = 0x20000000;
+    const uint TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE = 0x0004;
+
+    /// <summary>一个输入法条目（面板列表 + 顶栏显示用）。</summary>
+    public sealed class ImeInfo
+    {
+        public string Name = "";
+        public ushort LangId;
+        public uint ProfileType;
+        public Guid Clsid;
+        public Guid GuidProfile;
+        public IntPtr Hkl;
+        /// <summary>用户启用列表里的顺序号（越小越靠前），只在 Enumerate 内部排序用。</summary>
+        public int Order = 999;
+
+        public bool IsTip => ProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+        public bool IsChinese => IsChineseLang(LangId);
+        public string Badge => IsChinese ? "中" : "英";
+    }
+
+    /// <summary>前台输入法的实时轻量状态（无 COM，可高频读）。</summary>
+    public struct LiveState
+    {
+        public IntPtr Hkl;
+        public ushort LangId;
+        public bool IsChineseLang;
+        /// <summary>true=中文模式 false=英文模式 null=读不到。</summary>
+        public bool? ChineseMode;
+        /// <summary>中文/英文的语言名，如「中文(简体)」「英语(美国)」。</summary>
+        public string LangName;
+        /// <summary>从 Keyboard Layouts 注册表查到的布局名，第三方 TIP 通常查不到。</summary>
+        public string? LayoutName;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TF_INPUTPROCESSORPROFILE
@@ -39,14 +86,29 @@ internal static class ImeProfiles
     [ComImport, Guid("71C6E74C-0F28-11D8-A82A-00065B84435C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface ITfInputProcessorProfileMgr
     {
-        void ActivateProfile();
-        void DeactivateProfile();
-        void GetProfile();
-        void EnumProfiles();
-        void ReleaseInputProcessor();
-        void RegisterProfile();
-        void UnregisterProfile();
+        [PreserveSig] int ActivateProfile(uint dwProfileType, ushort langid, ref Guid rclsid, ref Guid guidProfile,
+            IntPtr hkl, uint dwFlags);
+        [PreserveSig] int DeactivateProfile(uint dwProfileType, ushort langid, ref Guid rclsid, ref Guid guidProfile,
+            IntPtr hkl, uint dwFlags);
+        [PreserveSig] int GetProfile(uint dwProfileType, ushort langid, ref Guid rclsid, ref Guid guidProfile,
+            IntPtr hkl, out TF_INPUTPROCESSORPROFILE profile);
+        [PreserveSig] int EnumProfiles(ushort langid, out IEnumTfInputProcessorProfiles? ppEnum);
+        [PreserveSig] int ReleaseInputProcessor(ref Guid rclsid, uint dwFlags);
+        [PreserveSig] int RegisterProfile(ref Guid rclsid, ushort langid, ref Guid guidProfile,
+            [MarshalAs(UnmanagedType.LPWStr)] string pchDesc, uint cchDesc,
+            [MarshalAs(UnmanagedType.LPWStr)] string pchIconFile, uint cchFile, uint uIconIndex,
+            IntPtr hklSubstitute, uint dwPreferredLayout, uint dwFlags);
+        [PreserveSig] int UnregisterProfile(ref Guid rclsid, ushort langid, ref Guid guidProfile, uint dwFlags);
         [PreserveSig] int GetActiveProfile(ref Guid catid, out TF_INPUTPROCESSORPROFILE profile);
+    }
+
+    [ComImport, Guid("71C6E74D-0F28-11D8-A82A-00065B84435C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumTfInputProcessorProfiles
+    {
+        [PreserveSig] int Clone(out IntPtr ppEnum);
+        [PreserveSig] int Next(uint ulCount, IntPtr pProfile, out uint pcFetch);
+        [PreserveSig] int Reset();
+        [PreserveSig] int Skip(uint ulCount);
     }
 
     [ComImport, Guid("1F02B6C5-7842-4EE6-8A0B-9A24183A95CA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -65,20 +127,265 @@ internal static class ImeProfiles
             [MarshalAs(UnmanagedType.BStr)] out string desc);
     }
 
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint idThread);
-    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
-    static extern int SHLoadIndirectString(string src, StringBuilder buf, uint cch, IntPtr reserved);
+    // ================= 1) 顶栏实时状态（无 COM，可 200~400ms 高频读） =================
 
-    /// <summary>前台窗口所属线程的 HKL（只能区分语言，区分不了具体输入法）。</summary>
-    public static IntPtr ForegroundHkl()
+    public static LiveState ReadForeground()
     {
-        var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero) return IntPtr.Zero;
-        var tid = GetWindowThreadProcessId(hwnd, out _);
-        return GetKeyboardLayout(tid);
+        var st = new LiveState { LangName = "", LayoutName = null };
+        IntPtr fg;
+        try { fg = GetForegroundWindow(); } catch { return st; }
+        if (fg == IntPtr.Zero) return st;
+
+        var tid = GetWindowThreadProcessId(fg, out _);
+        if (tid != 0) st.Hkl = GetKeyboardLayout(tid);
+        st.LangId = (ushort)(st.Hkl.ToInt64() & 0xFFFF);
+        st.IsChineseLang = IsChineseLang(st.LangId);
+        st.LangName = LangName(st.LangId);
+        st.LayoutName = LayoutNameFromRegistry(st.Hkl);
+        st.ChineseMode = ReadChineseMode(fg);
+        return st;
     }
+
+    /// <summary>
+    /// 中/英模式三路兜底：
+    ///   a) ImmGetContext + ImmGetConversionStatus（传统 IME 应用直接成功）
+    ///   b) 默认 IME 窗口 SendMessageTimeout(WM_IME_CONTROL, IMC_GETCONVERSIONMODE)（TSF 兼容层，大多数 Win32/WPF 应用走这条）
+    ///   c) 都失败返回 null，由调用方退回 langid 判断
+    /// </summary>
+    static bool? ReadChineseMode(IntPtr hwnd)
+    {
+        var himc = ImmGetContext(hwnd);
+        if (himc != IntPtr.Zero)
+        {
+            try
+            {
+                if (ImmGetConversionStatus(himc, out var conv, out _))
+                    return (conv & IME_CMODE_NATIVE) != 0;
+            }
+            finally { ImmReleaseContext(hwnd, himc); }
+        }
+
+        var imeWnd = ImmGetDefaultIMEWnd(hwnd);
+        var target = imeWnd != IntPtr.Zero ? imeWnd : hwnd;
+        // 跨进程 SendMessage 必须设超时：对方线程卡住时不能把菜单栏一起拖死
+        if (SendMessageTimeout(target, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, IntPtr.Zero,
+                SMTO_ABORTIFHUNG, 50, out var r) != IntPtr.Zero)
+            return (r.ToInt64() & IME_CMODE_NATIVE) != 0;
+
+        return null;
+    }
+
+    /// <summary>中文语言判断按 primary language id（低 10 位）走，0804/0404/0C04/1004 都算。</summary>
+    public static bool IsChineseLang(ushort langid) => (langid & 0x3FF) == 0x04;
+
+    /// <summary>Keyboard Layouts 注册表里的布局名；第三方 TIP 不注册自己的 HKL，多数查不到。</summary>
+    static string? LayoutNameFromRegistry(IntPtr hkl)
+    {
+        if (hkl == IntPtr.Zero) return null;
+        var id = ((uint)hkl.ToInt64()) & 0xFFFF;
+        if (id == 0) return null;
+        var sub = $@"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\{id:x8}";
+        try
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(sub);
+            var text = k?.GetValue("Layout Text") as string;
+            if (string.IsNullOrEmpty(text)) return null;
+            if (!text.StartsWith("@")) return text;
+            var sb = new StringBuilder(260);
+            if (SHLoadIndirectString(text, sb, (uint)sb.Capacity, IntPtr.Zero) == 0) return sb.ToString();
+        }
+        catch { }
+        return null;
+    }
+
+    // ================= 2) 枚举输入法（面板列表用，低频） =================
+
+    /// <summary>枚举所有已安装输入法。TIP（微信输入法/微软拼音）和传统布局都在里面。</summary>
+    public static List<ImeInfo> Enumerate()
+    {
+        var list = new List<ImeInfo>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        object? com = null;
+        IntPtr buf = IntPtr.Zero;
+        IEnumTfInputProcessorProfiles? en = null;
+        try
+        {
+            com = Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles)!);
+            var mgr = (ITfInputProcessorProfileMgr)com!;
+            var profiles = (ITfInputProcessorProfiles)com!;
+            if (mgr.EnumProfiles(0, out en) != 0 || en == null) return list;
+
+            var size = Marshal.SizeOf<TF_INPUTPROCESSORPROFILE>();
+            const int batch = 8;
+            buf = Marshal.AllocHGlobal(size * batch);
+
+            for (var guard = 0; guard < 8; guard++)
+            {
+                if (en.Next(batch, buf, out var got) != 0 || got == 0) break;
+                for (var i = 0; i < got; i++)
+                {
+                    var p = Marshal.PtrToStructure<TF_INPUTPROCESSORPROFILE>(buf + i * size);
+                    if (p.dwProfileType == 0) continue;
+
+                    var name = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+                        ? TipName(profiles, p)
+                        : LayoutNameFromRegistry(p.hkl) ?? LangName(p.langid);
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+
+                    // 同一输入法可能占多个 langid 条目，按「类型+名字」去重
+                    if (!seen.Add(((int)p.dwProfileType) + "|" + name)) continue;
+
+                    list.Add(new ImeInfo
+                    {
+                        Name = name!,
+                        LangId = p.langid,
+                        ProfileType = p.dwProfileType,
+                        Clsid = p.clsid,
+                        GuidProfile = p.guidProfile,
+                        Hkl = p.hkl,
+                    });
+                }
+                if (got < batch) break;
+            }
+        }
+        catch { /* 读不到就给空列表，面板显示兜底项 */ }
+        finally
+        {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } }
+            if (com != null) { try { Marshal.FinalReleaseComObject(com); } catch { } }
+        }
+
+        // TSF 会把系统预装但用户没启用的几十个语音输入法全列出来（本机 30 个），
+        // 用 Windows 设置里那份"已启用"清单过滤 + 按用户顺序排。
+        var enabled = EnabledProfiles();
+        if (enabled.Count > 0)
+        {
+            var picked = new List<ImeInfo>();
+            foreach (var x in list)
+            {
+                if (enabled.TryGetValue(ProfileKey(x.Clsid, x.GuidProfile), out var order))
+                {
+                    x.Order = order;
+                    picked.Add(x);
+                }
+            }
+            if (picked.Count > 0)
+            {
+                picked.Sort((a, b) => a.Order.CompareTo(b.Order));
+                return picked;
+            }
+        }
+
+        // 中文输入法排前面，和系统输入法列表一致
+        list.Sort((a, b) =>
+        {
+            var c = b.IsChinese.CompareTo(a.IsChinese);
+            return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.CurrentCulture);
+        });
+        return list;
+    }
+
+    static string ProfileKey(Guid clsid, Guid profile) => clsid.ToString("N") + "|" + profile.ToString("N");
+
+    /// <summary>
+    /// 用户真正启用的输入法。注册表里长这样（值 = 顺序号）：
+    ///   HKCU\Control Panel\International\User Profile\zh-Hans-CN
+    ///     "0804:{CLSID}{GUIDPROFILE}" = 1        → 微信输入法
+    ///     "0804:{CLSID}{GUIDPROFILE}" = 2        → 微软拼音
+    /// </summary>
+    static Dictionary<string, int> EnabledProfiles()
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var root = Registry.CurrentUser.OpenSubKey(@"Control Panel\International\User Profile");
+            if (root == null) return map;
+            foreach (var lang in root.GetSubKeyNames())
+            {
+                try
+                {
+                    using var k = root.OpenSubKey(lang);
+                    if (k == null) continue;
+                    foreach (var name in k.GetValueNames())
+                    {
+                        // 形如 "0804:{CLSID}{GUIDPROFILE}"，去掉花括号和连字符后正好 64 个 hex
+                        if (name.Length < 70 || name[4] != ':') continue;
+                        var raw = name[5..].Replace("{", "").Replace("}", "").Replace("-", "");
+                        if (raw.Length < 64) continue;
+
+                        var order = 999;
+                        try
+                        {
+                            var v = k.GetValue(name);
+                            if (v is int i) order = i;
+                            else if (v is string s && int.TryParse(s, out var n)) order = n;
+                        }
+                        catch { }
+
+                        map[raw[..32] + "|" + raw.Substring(32, 32)] = order;
+                    }
+                }
+                catch { /* 单个语言分支坏掉不影响其它 */ }
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    static string TipName(ITfInputProcessorProfiles profiles, TF_INPUTPROCESSORPROFILE p)
+    {
+        try
+        {
+            var clsid = p.clsid;
+            var guid = p.guidProfile;
+            if (profiles.GetLanguageProfileDescription(ref clsid, p.langid, ref guid, out var desc) == 0
+                && !string.IsNullOrWhiteSpace(desc))
+                return desc;
+        }
+        catch { }
+        return RegistryName(p.clsid, p.langid, p.guidProfile) ?? p.clsid.ToString("B");
+    }
+
+    // ================= 3) 切换输入法（全局，等价 Win+Space） =================
+
+    /// <summary>
+    /// 全局切到指定输入法。TF_IPPMF_FORSESSION 让切换对整个登录会话生效，
+    /// 所以不用管"点面板之前前台是哪个窗口"。失败再退回不带 FORSESSION 的进程内切换。
+    /// </summary>
+    public static (bool ok, string how) Activate(ImeInfo p)
+    {
+        object? com = null;
+        try
+        {
+            com = Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles)!);
+            var mgr = (ITfInputProcessorProfileMgr)com!;
+            var clsid = p.Clsid;
+            var guid = p.GuidProfile;
+            var hkl = p.ProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT ? p.Hkl : IntPtr.Zero;
+
+            var hr = mgr.ActivateProfile(p.ProfileType,
+                p.LangId, ref clsid, ref guid, hkl,
+                TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+            if (hr == 0) return (true, "session");
+
+            hr = mgr.ActivateProfile(p.ProfileType, p.LangId, ref clsid, ref guid, hkl,
+                TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+            if (hr == 0) return (true, "process");
+
+            return (false, $"hr=0x{hr:X8}");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"0x{ex.HResult:X8}");
+        }
+        finally
+        {
+            if (com != null) { try { Marshal.FinalReleaseComObject(com); } catch { } }
+        }
+    }
+
+    // ================= TSF 读「当前进程」活跃输入法名（限频调用） =================
 
     /// <summary>返回 (hr, 名称, 来源)。hr==0 且 name!=null 才算真正取到。</summary>
     public static (int hr, string? name, string? source) Query()
@@ -94,9 +401,9 @@ internal static class ImeProfiles
             // S_FALSE(1) 表示没找到，不能当成功
             if (hr != 0 || p.dwProfileType == 0) return (hr, null, null);
 
-            if (p.dwProfileType == 1)
+            if (p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR)
             {
-                var profiles = (ITfInputProcessorProfiles)com;
+                var profiles = (ITfInputProcessorProfiles)com!;
                 var clsid = p.clsid;
                 var guid = p.guidProfile;
                 if (profiles.GetLanguageProfileDescription(ref clsid, p.langid, ref guid, out var desc) == 0
@@ -107,7 +414,7 @@ internal static class ImeProfiles
                 return (0, reg ?? p.clsid.ToString("B"), "registry");
             }
 
-            return (0, LangName(p.langid), "hkl-type");
+            return (0, LayoutNameFromRegistry(p.hkl) ?? LangName(p.langid), "hkl-type");
         }
         catch (Exception ex)
         {
@@ -115,39 +422,35 @@ internal static class ImeProfiles
         }
         finally
         {
-            if (com != null) Marshal.FinalReleaseComObject(com);
+            if (com != null) { try { Marshal.FinalReleaseComObject(com); } catch { } }
         }
     }
 
-    public static string? GetActiveName() => Query().name;
-
     /// <summary>
-    /// 问“前台应用线程”：AttachThreadInput 到前台窗口线程后再查 TSF。
-    /// TSF 的 profile 是 per-thread 的，直接查只能拿到本进程默认值；挂到前台线程才可能读到它当前用的输入法。
+    /// 问"前台应用线程"：AttachThreadInput 到前台窗口线程后再查 TSF。
+    /// TSF 的 profile 是 per-thread 的，直接查只能拿到本进程默认值。
+    /// 前置检查前台线程是否响应，避免前台卡死时把菜单栏拖住。
     /// </summary>
     public static (int hr, string? name, string? source) ForegroundQuery()
     {
         var fg = GetForegroundWindow();
         if (fg == IntPtr.Zero) return Query();
+
+        // 前台线程不响应就跳过这轮（AttachThreadInput 会跟着挂）
+        if (SendMessageTimeout(fg, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 80, out _) == IntPtr.Zero)
+            return (0, null, null);
+
         var tid = GetWindowThreadProcessId(fg, out _);
         var cur = GetCurrentThreadId();
         if (tid == 0 || tid == cur) return Query();
         if (!AttachThreadInput(cur, tid, true)) return Query();
-        try
-        {
-            return Query();
-        }
-        finally
-        {
-            AttachThreadInput(cur, tid, false);
-        }
+        try { return Query(); }
+        finally { AttachThreadInput(cur, tid, false); }
     }
 
-    [DllImport("user32.dll")]
-    static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    public static string? GetActiveName() => Query().name;
 
-    [DllImport("kernel32.dll")]
-    static extern uint GetCurrentThreadId();
+    // ================= 名字来源 =================
 
     static string LangName(ushort langid)
     {
@@ -179,27 +482,49 @@ internal static class ImeProfiles
         return null;
     }
 
-    /// <summary>诊断：在 UI 线程 / 新建 STA / 新建 MTA 三种环境各查一次，日志里看哪种随切换变化。</summary>
+    // ================= 诊断（启动时打一次，日志里看哪一路有效） =================
+
     public static void Probe(Action<string> log)
     {
-        var hkl = ForegroundHkl();
-        log($"[IME] foreground HKL=0x{hkl.ToInt64():X}");
-        Dump("ui-thread", log);
-        RunOn(ApartmentState.STA, "new-STA", log);
-        RunOn(ApartmentState.MTA, "new-MTA", log);
+        try
+        {
+            var st = ReadForeground();
+            log($"[IME] fg HKL=0x{st.Hkl.ToInt64():X} lang=0x{st.LangId:X4} mode={(st.ChineseMode.HasValue ? (st.ChineseMode.Value ? "中" : "英") : "null")} layout={st.LayoutName ?? "-"}");
+            var fgq = ForegroundQuery();
+            log($"[IME] tsf hr=0x{fgq.hr:X8} -> {fgq.name ?? "NULL"} ({fgq.source ?? "-"})");
+
+            var all = Enumerate();
+            log($"[IME] enum count={all.Count} :: {string.Join(" / ", all.ConvertAll(x => x.Name + (x.IsChinese ? "(中)" : "(英)")))}");
+        }
+        catch (Exception ex)
+        {
+            log($"[IME] probe failed 0x{ex.HResult:X8}");
+        }
     }
 
-    static void Dump(string tag, Action<string> log)
-    {
-        var (hr, name, src) = Query();
-        log($"[IME:{tag}] hr=0x{hr:X8} -> {(name ?? "NULL")} ({(src ?? "-")})");
-    }
+    // ================= P/Invoke =================
 
-    static void RunOn(ApartmentState apt, string tag, Action<string> log)
-    {
-        var t = new Thread(() => Dump(tag, log)) { IsBackground = true };
-        t.SetApartmentState(apt);
-        t.Start();
-        t.Join(2000);
-    }
+    const uint WM_NULL = 0x0000;
+    const uint WM_IME_CONTROL = 0x0283;
+    const IntPtr IMC_GETCONVERSIONMODE = (IntPtr)0x0001;
+    const int IME_CMODE_NATIVE = 0x0001;
+    const uint SMTO_ABORTIFHUNG = 0x0002;
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint idThread);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr hWnd);
+    [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+    [DllImport("imm32.dll")] static extern bool ImmGetConversionStatus(IntPtr hIMC, out int conversion, out int sentence);
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    static extern int SHLoadIndirectString(string src, StringBuilder buf, uint cch, IntPtr reserved);
 }

@@ -64,10 +64,10 @@ internal sealed class MenuBarWindow : Window
     bool _brightnessSupported;
     bool _btOn = true, _dnd;
     BarMode _mode = BarMode.Plain;
-    string _imeBadge = "中", _imeName = "拼音";
+    string _imeBadge = "中", _imeName = "输入法";
     IntPtr _imeHkl, _prevForeground;
 
-    readonly List<(string Name, string Badge, IntPtr Hkl)> _imes = new();
+    readonly List<ImeProfiles.ImeInfo> _imes = new();
     readonly List<(string Name, string Exe, IntPtr Hwnd)> _apps = new();
     readonly List<NotifGroup> _notifs = new();
     readonly HashSet<string> _hiddenApps = new(StringComparer.OrdinalIgnoreCase);
@@ -76,6 +76,8 @@ internal sealed class MenuBarWindow : Window
     bool _notifAllowed;
     bool _tsfNullLogged;
     string _lastImeName = "";
+    DateTime _nextTsfQuery;
+    string _notifFingerprint = "";
     DispatcherTimer? _notifTimer;
 
     PopupPanel? _panel;
@@ -116,20 +118,21 @@ internal sealed class MenuBarWindow : Window
 
         LoadIme();
         LoadApps();
-        SeedNotifications();
+        _notifAllowed = NotificationService.IsAccessAllowed();   // 构造时就同步读一次，面板第一眼不会误报"未授权"
         // 真实状态：音量读主输出端点，亮度读显示器 DDC/CI（不支持则滑块置灰）
         if (SystemState.TryGetVolume(out var vol0)) _volume = vol0;
         _brightnessSupported = SystemState.TryGetBrightness(out var br0);
         if (_brightnessSupported) _brightness = br0;
         BuildUi();
-        RunLog.AppendFly($"menubar: volume={_volume} brightness={(_brightnessSupported ? _brightness.ToString("0") : "unsupported")} apps={_apps.Count} ime={_imes.Count}");
+        RunLog.AppendFly($"menubar: volume={_volume} brightness={(_brightnessSupported ? _brightness.ToString("0") : "unsupported")} apps={_apps.Count} ime={_imes.Count} notifAllowed={_notifAllowed}");
         _ = SyncBluetoothAsync();
         _ = LoadNotificationsAsync();
         NotificationService.Changed += () => Dispatcher.BeginInvoke(new Action(() => _ = LoadNotificationsAsync()));
         NotificationService.StartWatching();
 
-        // 常驻轮询（面板没打开也同步）：打开面板时永远是当前最新，不必等下一次事件
-        _notifTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        // 兜底轮询：事件是主路（Changed），这里只防止漏事件。
+        // 原来 3 秒一次并且每次都重建整个面板，导致展开状态被冲掉、看着像"点了没反应"。
+        _notifTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
         _notifTimer.Tick += OnNotifTimer;
         _notifTimer.Start();
         ApplyMode(BarMode.Plain);
@@ -173,28 +176,40 @@ internal sealed class MenuBarWindow : Window
 
     // ================= 数据 =================
 
+    /// <summary>
+    /// 输入法列表从 TSF 枚举（微信输入法/搜狗/微软拼音都是 TIP，GetKeyboardLayoutList 根本列不出来，
+    /// 以前面板里永远只有一项就是这个原因）。枚举失败才退回 HKL 列表。
+    /// </summary>
     void LoadIme()
     {
-        var n = GetKeyboardLayoutList(0, null);
-        if (n > 0)
+        try { _imes.AddRange(ImeProfiles.Enumerate()); } catch { }
+
+        if (_imes.Count == 0)
         {
-            var arr = new IntPtr[n];
-            n = GetKeyboardLayoutList(n, arr);
-            for (var i = 0; i < n; i++)
+            var n = GetKeyboardLayoutList(0, null);
+            if (n > 0)
             {
-                var hkl = arr[i];
-                var sb = new StringBuilder(128);
-                ImmGetDescriptionW(hkl, sb, sb.Capacity);
-                var lang = (ushort)(hkl.ToInt64() & 0xFFFF);
-                var desc = sb.ToString().Trim();
-                var name = string.IsNullOrEmpty(desc)
-                    ? lang switch { 0x0804 => "中文（简体）", 0x0404 => "中文（繁体）", 0x0409 => "英语（美国）", _ => $"键盘 0x{lang:X4}" }
-                    : desc;
-                var badge = lang is 0x0804 or 0x0404 ? "中" : "英";
-                _imes.Add((name, badge, hkl));
+                var arr = new IntPtr[n];
+                n = GetKeyboardLayoutList(n, arr);
+                for (var i = 0; i < n; i++)
+                {
+                    var hkl = arr[i];
+                    var sb = new StringBuilder(128);
+                    ImmGetDescriptionW(hkl, sb, sb.Capacity);
+                    var lang = (ushort)(hkl.ToInt64() & 0xFFFF);
+                    var desc = sb.ToString().Trim();
+                    _imes.Add(new ImeProfiles.ImeInfo
+                    {
+                        Name = string.IsNullOrEmpty(desc) ? ImeProfiles.ReadForeground().LangName : desc,
+                        LangId = lang,
+                        ProfileType = 2,
+                        Hkl = hkl,
+                    });
+                }
             }
         }
-        if (_imes.Count == 0) _imes.Add(("拼音", "中", IntPtr.Zero));
+        if (_imes.Count == 0) _imes.Add(new ImeProfiles.ImeInfo { Name = "输入法", LangId = 0x0804 });
+
         var cur = _imes[0];
         _imeHkl = cur.Hkl;
         _imeName = cur.Name;
@@ -422,39 +437,47 @@ internal sealed class MenuBarWindow : Window
         _volIcon.Data = Geometry.Parse(_volume <= 0 ? GVolMute : _volume < 34 ? GSpeaker : _volume < 67 ? GVolMid : GVolHigh);
     }
 
-    /// <summary>顶栏输入法显示：中/英模式实时同步（跨进程可读）+ TSF 名字（第三方输入法名）。</summary>
+    /// <summary>
+    /// 顶栏输入法显示，两条路分开走：
+    ///   徽标（中/英）—— 每 250ms 读一次前台 HKL + conversion mode，跨进程、无 COM，切一下就变。
+    ///   名字 —— TSF profile 是 per-thread 的，必须 AttachThreadInput 到前台线程，开销大所以限频。
+    /// 以前两件事都塞在 250ms 的 COM+AttachThreadInput 里，既慢又拿不到中英状态（Imm 对 TSF 应用返回 0）。
+    /// </summary>
     void RefreshImeLabel()
     {
-        // 1) 中/英模式：读前台窗口的输入法上下文，Shift/键盘切换会实时变化
-        var chinese = SystemState.IsChineseMode(SystemState.ForegroundWindow());
-        if (chinese.HasValue)
+        var st = ImeProfiles.ReadForeground();
+
+        // 1) 中/英模式：拿到真实 conversion mode 就用它；拿不到退回 HKL 语言判断（至少不会冻结在旧值）
+        var badge = st.ChineseMode.HasValue
+            ? (st.ChineseMode.Value ? "中" : "英")
+            : (st.IsChineseLang ? "中" : "英");
+        if (((TextBlock)_imeChip.Child).Text != badge)
         {
-            var badge = chinese.Value ? "中" : "英";
-            if (((TextBlock)_imeChip.Child).Text != badge)
-            {
-                _imeBadge = badge;
-                ((TextBlock)_imeChip.Child).Text = badge;
-            }
+            _imeBadge = badge;
+            ((TextBlock)_imeChip.Child).Text = badge;
         }
 
-        // 2) 名字：TSF 读当前进程的输入法配置（第三方输入法名）。
-        //    注意：Windows 没有跨进程读"别的应用当前用哪个第三方输入法"的公开接口，
-        //    所以名字不会随别的应用里的切换实时变，只有中/英模式会。
+        // 2) 名字：限频 1.2 秒，名字没变就不碰 UI
+        var now = DateTime.UtcNow;
+        if (now < _nextTsfQuery) return;
+        _nextTsfQuery = now.AddMilliseconds(1200);
+
         var (hr, name, src) = ImeProfiles.ForegroundQuery();
         if (string.IsNullOrEmpty(name))
         {
+            // 前台是 TSF-only 应用时偶尔读不到：保留上一次的名字，别把顶栏清空
             if (!_tsfNullLogged)
             {
                 _tsfNullLogged = true;
-                RunLog.AppendFly($"menubar: tsf ime null hr=0x{hr:X8}");
+                RunLog.AppendFly($"menubar: tsf ime null hr=0x{hr:X8} lang=0x{st.LangId:X4} layout={st.LayoutName ?? "-"}");
             }
             return;
         }
         if (name == _lastImeName) return;
         _lastImeName = name;
         _imeName = name;
-        _imeLabel.Text = name.Length > 6 ? name[..6] : name;
-        RunLog.AppendFly($"menubar: ime active={name} source={src}");
+        _imeLabel.Text = name;   // 长度交给 TextTrimming，手工截断会把「微信输入法」切成「微信输入」
+        RunLog.AppendFly($"menubar: ime active={name} source={src} badge={badge}");
     }
 
     /// <summary>启动时对齐真实蓝牙状态；失败就保持默认，不影响其他功能。</summary>
@@ -476,19 +499,40 @@ internal sealed class MenuBarWindow : Window
             RunLog.AppendFly("menubar: notification no identity");
             return;
         }
-        _notifAllowed = await NotificationService.EnsureAccessAsync();
-        RunLog.AppendFly($"menubar: notification access={_notifAllowed}");
+
+        // 已授权时同步读状态就够了（廉价）；只有没授权才可能弹系统授权框
+        _notifAllowed = NotificationService.IsAccessAllowed() || await NotificationService.EnsureAccessAsync();
         if (!_notifAllowed)
         {
             if (_panel != null && _panelKind == PanelKind.Notification) RefreshPanel();
             return;
         }
+
         var (groups, platform) = await NotificationService.FetchAsync();
+
+        // 把「展开/收起」搬过来：Fetch 每次生成新对象，不搬的话用户点头部展开后，
+        // 下一次轮询就把它打回收起态 —— 表现就是"点了没反应"。
+        foreach (var g in groups)
+        {
+            var old = _notifs.FirstOrDefault(x => x.App == g.App);
+            if (old != null) g.Expanded = old.Expanded;
+        }
+
+        // 数据没变就不重建 UI：频繁重建会让面板闪烁，还会丢掉 hover / 滚动位置
+        var fp = NotifFingerprint(groups);
+        var changed = fp != _notifFingerprint;
+        _notifFingerprint = fp;
         _notifs.Clear();
         _notifs.AddRange(groups);
+
+        if (!changed) return;
         if (_panel != null && _panelKind == PanelKind.Notification) RefreshPanel();
         RunLog.AppendFly($"menubar: notifications platform={platform} groups={groups.Count} items={groups.Sum(g => g.Items.Count)}");
     }
+
+    static string NotifFingerprint(List<NotifGroup> gs) =>
+        string.Join("|", gs.Select(g => g.App + "#" + g.Items.Count + "#" +
+            string.Join(",", g.Items.Select(i => i.Id))));
 
     // ================= 面板调度 =================
 
@@ -586,35 +630,8 @@ internal sealed class MenuBarWindow : Window
         });
     }
 
-    /// <summary>通知假数据。接系统通知需要 sparse package 包标识 + User Notification Listener capability。</summary>
-    void SeedNotifications()
-    {
-        _notifs.Add(new NotifGroup
-        {
-            App = "微信", Glyph = "微", Color = "#26C281",
-            Items =
-            {
-                new NotifItem { Time = "18 分钟前", Title = "设计群 · 3 条新消息", Body = "小李：右上角那版可以，图标再收一点就更像了" },
-                new NotifItem { Time = "1 小时前", Title = "王工", Body = "sparse package 的注册脚本我放你桌面了" },
-            },
-        });
-        _notifs.Add(new NotifGroup
-        {
-            App = "邮件", Glyph = "邮", Color = "#0A84FF",
-            Items =
-            {
-                new NotifItem { Time = "2 分钟前", Title = "新邮件：周报与排期", Body = "附件 2 个 · 请在今天 18:00 前确认" },
-            },
-        });
-        _notifs.Add(new NotifGroup
-        {
-            App = "提醒事项", Glyph = "查", Color = "#8E8E93",
-            Items =
-            {
-                new NotifItem { Time = "1 小时前", Title = "备份 dock.json", Body = "今天 · 已完成 4 / 6 项" },
-            },
-        });
-    }
+    // 示例通知已移除：包标识 + 授权都通了，真实通知能直接读（日志 platform=31）。
+    // 留着假数据只会在读失败时冒充"有通知"，让人以为是旧数据不刷新。
 
     static Brush ColorBrush(string hex)
     {
@@ -885,8 +902,20 @@ internal sealed class MenuBarWindow : Window
         });
         card.Child = body;
 
+        card.Cursor = Cursors.Hand;
         card.MouseEnter += (_, _) => card.Background = Frozen(0x1C, 0xFF, 0xFF, 0xFF);
         card.MouseLeave += (_, _) => card.Background = CardBg;
+
+        // 点卡片 = 打开通知来源应用（和 macOS 一致）。以前整张卡没有任何点击处理，
+        // 加上每 3 秒重建面板，所以看起来"点了没反应"。
+        card.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            var aumid = it.Aumid;
+            ClosePanel();
+            var ok = !string.IsNullOrWhiteSpace(aumid) && NotificationService.ActivateApp(aumid);
+            RunLog.AppendFly($"menubar: notif activate {(ok ? "ok" : "failed")} aumid={aumid}");
+        };
         return card;
     }
 
@@ -915,11 +944,9 @@ internal sealed class MenuBarWindow : Window
         {
             e.Handled = true;
             SystemState.ToggleImeMode();
-            _imeBadge = _imeBadge == "中" ? "英" : "中";
-            _imeName = _imeBadge == "中" ? "中文" : "英文";
-            ((TextBlock)_imeChip.Child).Text = _imeBadge;
-            RunLog.AppendFly($"menubar: ime mode -> {_imeBadge}");
             ClosePanel();
+            RecheckImeSoon(200);
+            RunLog.AppendFly("menubar: ime toggle shift");
         };
         root.Children.Add(toggle);
 
@@ -937,23 +964,21 @@ internal sealed class MenuBarWindow : Window
         next.Child = ng;
         next.MouseEnter += (_, _) => next.Background = HoverBg;
         next.MouseLeave += (_, _) => next.Background = Frozen(0x14, 0xFF, 0xFF, 0xFF);
-        next.MouseLeftButtonUp += async (_, e) =>
+        next.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
             SystemState.NextInputMethod();
-            await Task.Delay(260);
-            var hkl = SystemState.CurrentLayout(_prevForeground);
-            var lang = (ushort)(hkl.ToInt64() & 0xFFFF);
-            _imeBadge = lang is 0x0804 or 0x0404 ? "中" : "英";
-            ((TextBlock)_imeChip.Child).Text = _imeBadge;
-            RunLog.AppendFly($"menubar: ime next -> {_imeBadge} (0x{lang:X4})");
             ClosePanel();
+            RecheckImeSoon(300);
+            RunLog.AppendFly("menubar: ime next (win+space)");
         };
         root.Children.Add(next);
 
-        foreach (var ime in _imes.Take(6))
+        // 列表用 TSF 枚举出来的真实输入法（微信输入法/微软拼音/搜狗都在），
+        // 选中项按"TSF 当前名字"判断——TIP 之间 HKL 是一样的，用 HKL 根本区分不出来。
+        foreach (var ime in _imes.Take(8))
         {
-            var active = ime.Hkl == _imeHkl;
+            var active = !string.IsNullOrEmpty(_lastImeName) && ime.Name == _lastImeName;
             var item = new Border
             {
                 CornerRadius = new CornerRadius(8),
@@ -964,14 +989,14 @@ internal sealed class MenuBarWindow : Window
             };
             var g = new Grid();
             g.Children.Add(new TextBlock { Text = ime.Name, FontSize = 12.5, Foreground = W90, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 24, 0) });
-            g.Children.Add(new TextBlock { Text = ime.Badge, FontSize = 10, Foreground = active ? W90 : W65, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
+            g.Children.Add(new TextBlock { Text = active ? "●" : ime.Badge, FontSize = 10, Foreground = active ? Brushes.White : W65, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center });
             item.Child = g;
             if (!active)
             {
                 item.MouseEnter += (_, _) => item.Background = HoverBg;
                 item.MouseLeave += (_, _) => item.Background = Brushes.Transparent;
             }
-            item.MouseLeftButtonUp += (_, e) => { e.Handled = true; SwitchIme(ime.Hkl, ime.Name, ime.Badge); ClosePanel(); };
+            item.MouseLeftButtonUp += (_, e) => { e.Handled = true; ClosePanel(); SwitchIme(ime); };
             root.Children.Add(item);
         }
         root.Children.Add(new Border { Height = 1, Background = W12, Margin = new Thickness(2, 6, 2, 6) });
@@ -983,19 +1008,47 @@ internal sealed class MenuBarWindow : Window
         return root;
     }
 
-    void SwitchIme(IntPtr hkl, string name, string badge)
+    /// <summary>
+    /// 切到指定输入法。TIP（微信输入法/微软拼音/搜狗）必须走 TSF ActivateProfile；
+    /// PostMessage(WM_INPUTLANGCHANGEREQUEST) 只对传统 HKL 布局有效，对 TIP 完全无效 ——
+    /// 以前点列表"没反应"就是踩了这一条。
+    /// </summary>
+    void SwitchIme(ImeProfiles.ImeInfo ime)
     {
-        if (hkl == IntPtr.Zero) return;
-        // 先发给"点开面板之前"的前台窗口；对方是管理员进程会被 UIPI 挡住，退回本线程切换
-        var ok = SystemState.SwitchIme(_prevForeground, hkl);
-        if (!ok) ActivateKeyboardLayout(hkl, 1 /* KLF_ACTIVATE */);
+        var (ok, how) = (false, "-");
+        if (ime.IsTip) (ok, how) = ImeProfiles.Activate(ime);
 
-        _imeHkl = hkl;
-        _imeName = name;
-        _imeBadge = badge;
-        _imeLabel.Text = name;
-        ((TextBlock)_imeChip.Child).Text = badge;
-        RunLog.AppendFly($"menubar: ime -> {name} ({(ok ? "foreground" : "self")})");
+        if (!ok && ime.Hkl != IntPtr.Zero)
+        {
+            // 传统键盘布局：先发给"点开面板之前"的前台窗口，不行再退回本线程
+            var posted = SystemState.SwitchIme(_prevForeground, ime.Hkl);
+            if (!posted) ActivateKeyboardLayout(ime.Hkl, 1 /* KLF_ACTIVATE */);
+            ok = posted;
+            how = posted ? "hkl-post" : "hkl-self";
+        }
+
+        _imeHkl = ime.Hkl;
+        _imeName = ime.Name;
+        _imeBadge = ime.Badge;
+        _imeLabel.Text = ime.Name;
+        ((TextBlock)_imeChip.Child).Text = ime.Badge;
+        _lastImeName = ime.Name;
+        RunLog.AppendFly($"menubar: ime -> {ime.Name} ({(ok ? how : "failed " + how)})");
+
+        RecheckImeSoon(220);   // 以系统回读为准，纠正乐观显示
+    }
+
+    /// <summary>切完等一下再回读真实状态（切输入法不是同步完成的）。</summary>
+    void RecheckImeSoon(int ms)
+    {
+        _nextTsfQuery = DateTime.MinValue;
+        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
+        t.Tick += (_, _) =>
+        {
+            t.Stop();
+            if (IsLoaded) RefreshImeLabel();
+        };
+        t.Start();
     }
 
     /// <summary>激活后台应用：优先原窗口（最小化先还原）。</summary>
