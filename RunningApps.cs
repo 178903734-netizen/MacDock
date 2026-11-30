@@ -246,7 +246,7 @@ internal static class RunningApps
     // 否则前台窗口每 1.5s 换一次，动画快照很快被挤掉，还原就退化成小图标放大。
     private static readonly Dictionary<IntPtr, (BitmapSource Shot, Rect RectPx, DateTime At, bool FromAnim)> Snapshots = new();
     private static readonly object SnapshotLock = new();
-    private const int MaxSnapshots = 16;
+    private const int MaxSnapshots = 24;
 
     public static void RefreshForegroundSnapshot(IntPtr exclude)
     {

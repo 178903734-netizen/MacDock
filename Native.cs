@@ -350,6 +350,51 @@ internal static class Native
         public uint dwFlags;
     }
 
+    // ---- AppBar：让 Dock 占用的底部区域成为"工作区之外"，最大化窗口不再被盖 ----
+    //
+    // 背景：Dock 用 ShowWindow(SW_HIDE) 藏任务栏，任务栏的 AppBar 注册仍在，
+    // 所以工作区仍是 2090（屏 2160）；而 Dock 条顶边在 2044 → 最大化窗口底部被盖 45px。
+    // 注册我们自己的底部 AppBar 后，shell 会把工作区收到 2044，最大化窗口正好让出 Dock。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct APPBARDATA
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
+
+    public const uint ABM_NEW = 0;
+    public const uint ABM_REMOVE = 1;
+    public const uint ABM_QUERYPOS = 2;
+    public const uint ABM_SETPOS = 3;
+    public const uint ABE_LEFT = 0, ABE_TOP = 1, ABE_RIGHT = 2, ABE_BOTTOM = 3;
+
+    [DllImport("shell32.dll")]
+    public static extern IntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+    public const int WS_CAPTION = 0x00C00000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CURSORINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hCursor;
+        public POINT ptScreenPos;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorPos(out POINT pt);
+
+    public const uint SPI_SETWORKAREA = 0x002F;
+    public const uint SPIF_SENDCHANGE = 0x0002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
 

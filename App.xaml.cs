@@ -90,10 +90,15 @@ public partial class App : Application
         }
 
         // 任何未处理异常都要先把任务栏放回来，避免桌面被"锁死"
-        AppDomain.CurrentDomain.UnhandledException += (_, _) => Taskbar.EnsureVisible();
+        AppDomain.CurrentDomain.UnhandledException += (_, _) =>
+        {
+            Taskbar.EnsureVisible();
+            DockWindow.RestoreWorkAreaIfLeaked();
+        };
         DispatcherUnhandledException += (_, args) =>
         {
             Taskbar.EnsureVisible();
+            DockWindow.RestoreWorkAreaIfLeaked();
             try
             {
                 Directory.CreateDirectory(RunLog.Dir);

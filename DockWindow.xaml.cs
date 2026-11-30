@@ -144,12 +144,13 @@ public partial class DockWindow : Window
         // 被任务栏压住下半截（两者都贴底、Dock 更高），过一会儿才被挪走 —— 看起来就是
         // "Dock 先出现被遮住半屏、然后消失、然后才重新浮上来"。
         _sliding = true;
-        Top = SystemParameters.PrimaryScreenHeight;
+        Top = ScreenHeightDip;
 
         _refreshTimer.Tick += (_, _) => RefreshRunning();
         _refreshTimer.Start();
         InstallMinimizeHook();
         InstallMouseHook();
+        StartFullScreenWatch();
 
         // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来
         DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
@@ -188,6 +189,7 @@ public partial class DockWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _refreshTimer.Stop();
+        _fullScreenTimer?.Stop();
         CompositionTarget.Rendering -= OnFrame;
         _renderingHooked = false;
         try { _tipWindow?.Close(); } catch { }
@@ -195,16 +197,47 @@ public partial class DockWindow : Window
         if (_alertHook != IntPtr.Zero) Native.UnhookWinEvent(_alertHook);
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
         _hookDispatcher?.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Normal);
+        UnregisterAppBar();
         Taskbar.EnsureVisible();
     }
 
     private void PlaceAtScreenBottom()
     {
-        var screenW = SystemParameters.PrimaryScreenWidth;
-        var screenH = SystemParameters.PrimaryScreenHeight;
-        Left = Math.Round((screenW - Width) / 2);
-        Top = Math.Round(screenH - Height);
+        // 必须用"屏幕"物理尺寸，不能用 SystemParameters.PrimaryScreenHeight：
+        // AppBar 把工作区从 2160 收到 2044 之后，WPF 这个值会跟着工作区变，
+        // Dock 就会浮到工作区底边（实测窗口 Top 从 1992 变成 1876），不贴屏幕底。
+        var screenW = ScreenWidthDip;
+        var screenH = ScreenHeightDip;
+        var newLeft = Math.Round((screenW - Width) / 2);
+        var newTop = Math.Round(screenH - Height);
+        if (Math.Abs(Top - newTop) > 0.5 || Math.Abs(Left - newLeft) > 0.5)
+            RunLog.AppendFly($"dock: place left={Left:0}->{newLeft:0} top={Top:0}->{newTop:0} " +
+                             $"screenH={screenH:0.##} dpi={ScreenDpi:0.##} px={Native.GetSystemMetrics(Native.SM_CYSCREEN)}");
+        Left = newLeft;
+        Top = newTop;
     }
+
+    /// <summary>
+    /// 把 Dock 拉回屏幕底边——但只在"它应该可见"的时候。
+    /// 场景：注册/注销 AppBar 之后 shell 会 SetWindowPos 我们的窗口，把它对到工作区底边
+    ///（实测 Top 从 1992 变成 1876，Dock 浮到半空，用户会看到"Dock 跑到上面去了"）；
+    /// 全屏让位、启动/退出序列、自动滑动期间不能动它。
+    /// 注意：悬停时也要修（AppBar 注册后 shell 移动的窗口正好覆盖鼠标所在位置，
+    /// 之前因为 _mouseX != null 跳过修正，位置就一直是错的）。
+    /// </summary>
+    private void EnsureDockAtScreenBottom()
+    {
+        if (_hiddenForFullscreen || _sliding || _autoSlideBusy || _exiting) return;
+        PlaceAtScreenBottom();
+    }
+
+    private double ScreenDpi => VisualTreeHelper.GetDpi(this).DpiScaleX > 0
+        ? VisualTreeHelper.GetDpi(this).DpiScaleX
+        : 1;
+
+    private double ScreenWidthDip => Native.GetSystemMetrics(Native.SM_CXSCREEN) / ScreenDpi;
+
+    private double ScreenHeightDip => Native.GetSystemMetrics(Native.SM_CYSCREEN) / ScreenDpi;
 
     // ---------------- 启动/退出序列（任务栏滑出 + Dock 浮入）----------------
 
@@ -219,7 +252,7 @@ public partial class DockWindow : Window
             var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
             if (dpi <= 0) dpi = 1;
 
-            var screenH = SystemParameters.PrimaryScreenHeight;
+            var screenH = ScreenHeightDip;
             var targetTop = Math.Round(screenH - Height);   // 贴屏幕底边的最终位置
 
             // 1. 确保 Dock 在屏幕外（OnLoaded 已经预先移出去），截图里不会拍进 Dock 自己
@@ -253,6 +286,9 @@ public partial class DockWindow : Window
                 UpdateTaskbarMenuText();
             }
 
+            // AppBar 在这之后（Dock 浮上来）才注册：shell 只对屏幕上可见的窗口生效，
+            // 提前注册会让工作区在 Dock 还没出现时就缩掉，最大化窗口先跳一下。
+
             // 4. 双动画
             if (_taskbarGhost != null)
             {
@@ -267,6 +303,7 @@ public partial class DockWindow : Window
             {
                 _sliding = false;
                 PlaceAtScreenBottom();
+                RegisterAppBar();   // 等 Dock 真的上屏再注册：shell 只对可见窗口的 AppBar 生效
             });
         }
         catch (Exception ex)
@@ -282,7 +319,10 @@ public partial class DockWindow : Window
     {
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         if (dpi <= 0) dpi = 1;
-        var screenH = SystemParameters.PrimaryScreenHeight;
+        var screenH = ScreenHeightDip;
+
+        // 先把 AppBar 注销：工作区交回任务栏，否则任务栏显示出来会叠在缩小的桌面上
+        UnregisterAppBar();
 
         // 任务栏替身用启动时缓存的截图（运行期间任务栏一直是隐藏的，无法现拍）
         TaskbarGhostWindow? ghost = null;
@@ -363,6 +403,250 @@ public partial class DockWindow : Window
         {
             // 提不到最前不影响功能
         }
+    }
+
+    // ---------------- AppBar：让 Dock 条占的高度从"工作区"里扣掉 ----------------
+    //
+    // 之前只 ShowWindow(SW_HIDE) 隐藏任务栏，任务栏的 AppBar 注册仍在 → 工作区还是 2160 的高度
+    //（实测 2090），而 Dock 条顶边在 2044 → 最大化窗口/全屏视频底部被 Dock 盖住 45px、点不到。
+    // 注册我们自己的底部 AppBar 后，shell 把工作区收到 Dock 条顶边，最大化窗口正好让出 Dock。
+    // 实测：注册 AppBar(高 116px) 后 workarea 2090 → 2044。
+
+    private bool _appBarRegistered;
+    private Native.APPBARDATA _appBarData;
+
+    /// <summary>注册底部 AppBar（Dock 条高度），使工作区让出 Dock。</summary>
+    private void RegisterAppBar()
+    {
+        if (_appBarRegistered || _hwnd == IntPtr.Zero) return;
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            if (dpi <= 0) dpi = 1;
+            var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            var screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+            // Dock 条实际占的物理高度：条高 + 底边距（不含上方图标放大用的透明留白，
+            // 那部分不挡内容；把 96 DIP 整窗都让出去会让最大化窗口底部空一条桌面）
+            var barPx = (int)Math.Round((BarHeight + BarBottomMargin) * dpi);
+
+            var data = new Native.APPBARDATA
+            {
+                cbSize = Marshal.SizeOf<Native.APPBARDATA>(),
+                hWnd = _hwnd,
+                uCallbackMessage = 0x0400 + 0x0D0,   // 我们不需要 ABM_ 回调，给个合法值即可
+                uEdge = Native.ABE_BOTTOM,
+            };
+            if (Native.SHAppBarMessage(Native.ABM_NEW, ref data) == IntPtr.Zero)
+            {
+                RunLog.AppendFly("appbar: ABM_NEW failed (最大化窗口仍会被 Dock 盖住)");
+                return;
+            }
+
+            data.rc.Left = 0;
+            data.rc.Top = screenH - barPx;
+            data.rc.Right = screenW;
+            data.rc.Bottom = screenH;
+            Native.SHAppBarMessage(Native.ABM_QUERYPOS, ref data);
+            // QUERYPOS 会把矩形收紧到可用空间；上下边可能被别的 AppBar 挤，重新钉回底部
+            data.rc.Top = Math.Min(screenH - barPx, data.rc.Bottom - 1);
+            data.rc.Bottom = screenH;
+            data.rc.Left = 0;
+            data.rc.Right = screenW;
+            Native.SHAppBarMessage(Native.ABM_SETPOS, ref data);
+
+            _appBarData = data;
+            _appBarRegistered = true;
+            RunLog.AppendFly($"appbar: registered bottom {barPx}px (workarea gives way to dock bar)");
+
+            // ABM_SETPOS 之后 shell 会把我们的窗口对到工作区底边（实测 Top 1992→1876，
+            // 用户看到的就是"Dock 跑到上面去了"）。立即修一次，再等 shell 处理完延迟修一次。
+            Dispatcher.BeginInvoke(new Action(EnsureDockAtScreenBottom),
+                System.Windows.Threading.DispatcherPriority.Background);
+            var fixTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            fixTimer.Tick += (_, _) =>
+            {
+                fixTimer.Stop();
+                EnsureDockAtScreenBottom();
+            };
+            fixTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("appbar: register failed " + ex.Message);
+        }
+    }
+
+    /// <summary>注销 AppBar 并恢复工作区。退出、切回任务栏、崩溃兜底都要走到这里。</summary>
+    private void UnregisterAppBar()
+    {
+        if (!_appBarRegistered) return;
+        _appBarRegistered = false;
+        try
+        {
+            var data = _appBarData;
+            if (data.cbSize == 0) data.cbSize = Marshal.SizeOf<Native.APPBARDATA>();
+            if (data.hWnd == IntPtr.Zero) data.hWnd = _hwnd;
+            Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
+            RunLog.AppendFly("appbar: removed, workarea restored");
+            // 注销后工作区复原，shell 也可能再动一次窗口
+            Dispatcher.BeginInvoke(new Action(EnsureDockAtScreenBottom),
+                System.Windows.Threading.DispatcherPriority.Background);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("appbar: remove failed " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 兜底恢复：AppBar 注册在进程被强杀/异常退出时 shell 不会自动回收
+    ///（实测：注册后直接退出，工作区永久停在 2044）。守护进程和异常处理都要调它。
+    /// 恢复值按"任务栏实际高度"算，不能直接写整屏——任务栏的 AppBar 仍占位，
+    /// 写整屏会被 shell 立即改回任务栏的位置（或让最大化窗口压到任务栏上）。
+    /// </summary>
+    internal static void RestoreWorkAreaIfLeaked()
+    {
+        try
+        {
+            var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            var screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+
+            var barBottom = 0;
+            var bar = Taskbar.FindBar();
+            if (bar != IntPtr.Zero && Native.GetWindowRect(bar, out var barRect))
+            {
+                // 只处理"贴屏幕底边"的任务栏；顶部/侧边任务栏由 shell 自己重算
+                if (barRect.Height > 0 && barRect.Height < screenH / 2 && barRect.Bottom >= screenH - 8)
+                    barBottom = barRect.Height;
+            }
+
+            var rect = new Native.RECT
+            {
+                Left = 0,
+                Top = 0,
+                Right = screenW,
+                Bottom = screenH - barBottom
+            };
+            Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref rect, Native.SPIF_SENDCHANGE);
+            RunLog.AppendFly($"safety: workarea restored to {screenW}x{rect.Bottom} (barH={barBottom})");
+        }
+        catch
+        {
+            // 恢复失败不影响 Dock 本身
+        }
+    }
+
+    // ---------------- 全屏应用自动让位 ----------------
+    //
+    // 全屏视频/游戏时 Dock 是 Topmost，会盖在画面底部（实测 105px）。macOS 的做法是全屏时隐藏 Dock。
+    // 这里用一条 250ms 的定时器检查前台窗口是否"真全屏"（覆盖整个显示器且无标题栏），
+    // 是则 Dock 滑下去，鼠标移到屏幕底部再滑回；退出全屏立刻滑回。
+
+    private DispatcherTimer? _fullScreenTimer;
+    private bool _hiddenForFullscreen;       // 前台是全屏应用、Dock 已滑到屏幕外
+    private bool _dockRevealedInFullscreen;  // 全屏模式下鼠标触底临时唤出了 Dock
+    private bool _autoSlideBusy;             // 自动让位动画进行中（防止两段叠加）
+
+    private void StartFullScreenWatch()
+    {
+        _fullScreenTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _fullScreenTimer.Tick += (_, _) => CheckFullScreenApp();
+        _fullScreenTimer.Start();
+    }
+
+    private void CheckFullScreenApp()
+    {
+        if (_sliding || _exiting || _autoSlideBusy) return;
+
+        var fg = Native.GetForegroundWindow();
+        var full = IsFullScreenWindow(fg);
+        var screenHDip = ScreenHeightDip;
+        var targetTop = Math.Round(screenHDip - Height);
+
+        if (!full)
+        {
+            // 退出全屏：把 Dock 放回来（只处理我们自己藏起来的那一次）
+            if (_hiddenForFullscreen)
+            {
+                _hiddenForFullscreen = false;
+                _dockRevealedInFullscreen = false;
+                RunLog.AppendFly("dock: fullscreen exited -> dock returns");
+                SlideAuto(Top, targetTop, () => PlaceAtScreenBottom());
+            }
+            return;
+        }
+
+        Native.GetCursorPos(out var pt);
+        var atBottom = pt.Y >= Native.GetSystemMetrics(Native.SM_CYSCREEN) - 4;
+
+        if (!_hiddenForFullscreen)
+        {
+            // 刚进入全屏：鼠标不在屏幕底部就让位；在底部时不抢（用户正要碰 Dock）
+            if (atBottom) return;
+            _hiddenForFullscreen = true;
+            _dockRevealedInFullscreen = false;
+            RunLog.AppendFly($"dock: fullscreen app -> hide (fg={fg})");
+            SlideAuto(Top, screenHDip);
+            return;
+        }
+
+        // 已让位：鼠标移到屏幕底边唤出 Dock；离开 Dock 且不在底部时重新滑下去
+        if (atBottom && !_dockRevealedInFullscreen)
+        {
+            _dockRevealedInFullscreen = true;
+            RunLog.AppendFly("dock: fullscreen reveal (cursor at bottom)");
+            SlideAuto(Top, targetTop);
+        }
+        else if (_dockRevealedInFullscreen && !atBottom && _mouseX == null)
+        {
+            _dockRevealedInFullscreen = false;
+            RunLog.AppendFly("dock: fullscreen hide again (cursor left dock)");
+            SlideAuto(Top, screenHDip);
+        }
+    }
+
+    /// <summary>自动让位用的滑动：不碰 _sliding（那个是启动/退出序列的状态），自己防叠加。</summary>
+    private void SlideAuto(double fromTop, double toTop, Action? done = null)
+    {
+        if (Math.Abs(fromTop - toTop) < 0.5)
+        {
+            try { Top = toTop; } catch { }
+            done?.Invoke();
+            return;
+        }
+        _autoSlideBusy = true;
+        AnimateSlide(this, fromTop, toTop, 220, () =>
+        {
+            _autoSlideBusy = false;
+            done?.Invoke();
+        });
+    }
+
+    /// <summary>真全屏判定：窗口覆盖它所在显示器的整个屏幕、且没有标题栏。</summary>
+    private static bool IsFullScreenWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+
+        var cls = new System.Text.StringBuilder(256);
+        Native.GetClassName(hwnd, cls, 256);
+        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd") return false;
+
+        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
+        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
+
+        var rect = RunningApps.WindowRectPx(hwnd);
+        if (rect == null) return false;
+
+        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
+
+        var m = info.rcMonitor;
+        return Math.Abs(rect.Value.Left - m.Left) <= 2
+            && Math.Abs(rect.Value.Top - m.Top) <= 2
+            && Math.Abs(rect.Value.Right - m.Right) <= 2
+            && Math.Abs(rect.Value.Bottom - m.Bottom) <= 2;
     }
 
     // ---------------- 应用条目 ----------------
@@ -521,6 +805,10 @@ public partial class DockWindow : Window
             // 安全网：某段动画中断会让那个窗口的系统过渡一直停在关闭状态，
             // 表现成"它以后最大化/还原没有动画、直接闪一下变"——不能让 Dock 留下这种影响。
             RecoverLeakedTransitions();
+
+            // 兜底：AppBar 注册/工作区变化后 shell 可能把 Dock 窗口挪到工作区底边，
+            // 每个刷新周期检查一次位置（只有真的偏了才动，静止时零开销）。
+            EnsureDockAtScreenBottom();
         }
         catch
         {
@@ -610,7 +898,8 @@ public partial class DockWindow : Window
         if (Math.Abs(Width - newWidth) > 0.5)
         {
             Width = newWidth;
-            if (!_sliding) PlaceAtScreenBottom();
+            // 全屏自动让位（_hiddenForFullscreen）时不能把 Dock 拉回屏幕内
+            if (!_sliding && !_hiddenForFullscreen) PlaceAtScreenBottom();
         }
 
         IconCanvas.Width = newWidth;
@@ -647,7 +936,7 @@ public partial class DockWindow : Window
     /// </summary>
     private void EnsureMetrics(int count)
     {
-        var maxBar = SystemParameters.PrimaryScreenWidth * BarWidthRatio;
+        var maxBar = ScreenWidthDip * BarWidthRatio;
         var size = MaxIconSize;
         var gap = 10.0;
         while (size > MinIconSize)
@@ -1403,7 +1692,7 @@ public partial class DockWindow : Window
         }
 
         var iconPx = IconScreenRectPx(entry);
-        var state = RunningApps.GetSnapshotState(window.Hwnd, TimeSpan.FromMinutes(10));
+        var state = RunningApps.GetSnapshotState(window.Hwnd, TimeSpan.FromMinutes(30));
 
         BitmapSource shot;
         Rect targetPx;
@@ -1428,11 +1717,12 @@ public partial class DockWindow : Window
                 RunningApps.DropSnapshot(window.Hwnd);
             }
 
-            var fallbackTarget = RunningApps.GetLastVisibleRect(window.Hwnd, TimeSpan.FromMinutes(10))
+            var fallbackTarget = RunningApps.GetLastVisibleRect(window.Hwnd, TimeSpan.FromMinutes(30))
                                  ?? FallbackTargetPx(window.Hwnd);
             if (fallbackTarget == null || !RunningApps.IsUsableRect(fallbackTarget.Value))
             {
-                RunLog.AppendFly($"restore: fallback({reason}) no usable target for {entry.Name} -> system animation");
+                RunLog.AppendFly($"restore: fallback({reason}) no usable target for {entry.Name} " +
+                                 $"hwnd={window.Hwnd} windows={entry.Windows.Count} -> system animation");
                 RunningApps.Activate(window.Hwnd);
                 return;
             }
@@ -1596,8 +1886,8 @@ public partial class DockWindow : Window
         try
         {
             var dpi = VisualTreeHelper.GetDpi(this);
-            _fsW = (int)Math.Round(SystemParameters.PrimaryScreenWidth * dpi.DpiScaleX);
-            _fsH = (int)Math.Round(SystemParameters.PrimaryScreenHeight * dpi.DpiScaleY);
+            _fsW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            _fsH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
 
             var layer = new DCompFlyLayer();
             if (!layer.Initialize(_fsW, _fsH))
@@ -2562,6 +2852,16 @@ public partial class DockWindow : Window
     {
         var visible = Taskbar.IsVisible();
         Taskbar.SetVisible(!visible);
+        if (visible)
+        {
+            // 显示任务栏：把底部空间还给任务栏，最大化窗口按系统工作区排
+            UnregisterAppBar();
+        }
+        else
+        {
+            // 再次隐藏任务栏：重新把 Dock 条高度从工作区扣掉
+            RegisterAppBar();
+        }
         UpdateTaskbarMenuText();
     }
 

@@ -66,10 +66,14 @@ internal static class Taskbar
 
         for (var i = 0; i < 20; i++)
         {
-            if (IsVisible()) return;
+            if (IsVisible()) break;
             SetVisible(true);
             System.Threading.Thread.Sleep(100);
-            if (IsVisible()) return;
+            if (IsVisible()) break;
         }
+
+        // AppBar 注册在进程被强杀/崩溃时 shell 不会自动回收（实测：工作区会永久停在缩小后的值）。
+        // 守护进程是"Dock 已经没了"之后唯一还活着的同源进程，这里必须把工作区恢复。
+        DockWindow.RestoreWorkAreaIfLeaked();
     }
 }

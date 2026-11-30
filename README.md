@@ -1,91 +1,81 @@
-# MacDock 原型 v0.2（.NET 8 + WPF）
+# MacDock 原型 v0.6（.NET 8 + WPF + D3D11/DirectComposition）
 
-屏幕底部一条贴屏幕底边的半透明圆角图标栏，鼠标悬停时图标按距离波浪放大并显示名称气泡，
+屏幕底部一条贴屏幕底边的半透明圆角图标栏：鼠标悬停时图标按距离波浪放大并显示名称气泡，
 点击图标激活已运行的应用（不新开实例），接管 Windows 任务栏（默认隐藏，右键可还原），
-窗口最小化时画面飞入 Dock 图标。只用 .NET 8 自带框架，无第三方 NuGet 包。
+窗口最小化时画面被"吸进"Dock 图标（Genie 形变，GPU 合成）。
 
 ## 怎么跑 / 怎么退
 
-- 双击 `MacDockPrototype.exe`，或桌面快捷方式「MacDock 原型.lnk」。
-- Dock 贴屏幕底边居中，并隐藏 Windows 任务栏。
-- 退出：在 Dock 条上右键 →「退出 Dock」。退出、崩溃、被强杀都会把任务栏放回来：
+- 双击 `publish\MacDockPrototype.exe`（需要 .NET 8 Desktop Runtime）。
+- Dock 贴屏幕底边居中；启动时任务栏截图替身下滑、Dock 浮入。
+- 退出：右键 Dock →「退出 Dock」。退出、崩溃、被强杀都会把任务栏和工作区恢复：
   - 正常退出 `OnClosed` 恢复；
   - 未处理异常时恢复；
-  - 同 exe 起的守护进程（`--guard <pid>`）在 Dock 进程消失后恢复（哪怕被任务管理器强杀）。
-- 右键菜单里「显示任务栏 / 隐藏任务栏」可随时还原系统任务栏（运行时隐藏的那个入口）。
+  - `--guard <pid>` 守护进程在 Dock 进程消失后恢复（哪怕被任务管理器强杀）。
+- 右键菜单里「显示任务栏 / 隐藏任务栏」可随时还原系统任务栏。
 
-## v0.2 做了什么
+## 当前功能
 
-- **视觉**：48 DIP 图标、10 DIP 间距、18 DIP 圆角条、顶部细高光描边；图标放大时向上溢出条外（macOS 行为），
-  悬停名称气泡是独立的小窗口贴着图标上方；运行中的应用图标下方有小白点。
-- **动画**：所有图标用 `RenderTransform`（Scale + Translate）每帧更新，不触发布局重排；
-  缩放按鼠标距离衰减（`1 - d/R`，指数 1.35，峰值 1.62 倍），放大时相邻图标被挤压平移，条宽保持不变。
-  帧率实测 60 fps（`%LOCALAPPDATA%\MacDockPrototype\run.log` 里的 `fps=` 行）。
-- **应用模型**：枚举顶层窗口（跳过工具窗口、cloaked、无标题、过小的窗口），按 exe 归组；
-  桌面/开始菜单快捷方式作为固定项，并按 `.lnk` 目标 exe 与运行中应用合并。
-  点击图标：有窗口 → 激活（最小化则先还原）；没有 → 启动。
-- **任务栏接管**：`FindWindow("Shell_TrayWnd")` + `ShowWindow(SW_HIDE)`。
-- **最小化动画**：拦标题栏最小化按钮（`WH_MOUSE_LL` + `WM_NCHITTEST==HTMINBUTTON`），先在 down 时后台抓
-  "画面 + 它对应的可见矩形"（`DWMWA_EXTENDED_FRAME_BOUNDS`），up 后临时关掉该系统过渡、替身层先画一帧
-  静态画面（`PresentStatic` + `DwmFlush`）盖住真窗口，再 `SW_MINIMIZE` 并播 420ms Genie 吸入。
-  **拦不到的入口（Win+D、程序自己最小化、窗口不响应 WM_NCHITTEST）不补替身**，只让系统那一次动画播完
-  —— 否则会出现"界面先缩小一下、然后又飞一次"。
-- **还原动画**：从 Dock 图标长回窗口（380ms），落点用与快照成对的可见矩形，收尾 `SW_RESTORE` 后再交叉淡出替身。
-- **最大化/还原（绿按钮）**：不拦，交回系统 DWM 动画。系统过渡只在上面两段替身动画期间临时关闭，
-  动画收尾立刻恢复（`EnableTransitions`），保证最大化仍然是系统动画。
+- **遮挡处理（v0.6 新增）**：
+  - 注册底部 AppBar，把 Dock 条占的高度从工作区扣掉 → 最大化窗口底边正好落在 Dock 条上方，
+    不再被盖住 45px（实测工作区 2090→2044，最大化窗口可见底边 2044 = Dock 条顶边）；
+  - 真全屏应用（视频/游戏，覆盖整个显示器且无标题栏）时 Dock 自动滑出屏幕，
+    鼠标移到屏幕底部唤出，退出全屏自动回来。
+- **视觉**：48 DIP 图标、10 DIP 间距、18 DIP 圆角条、顶部细高光描边；图标放大时向上溢出条外（macOS 行为）；
+  悬停名称气泡是独立小窗口；运行中的应用图标下方有小白点；新应用出现/应用请求注意时图标弹跳（2/3 下）。
+- **动画**：波浪放大用连续鱼眼模型（余弦钟形），光标正下方不动、两侧对称推开，底座跟着向外撑开；
+  所有变换只走 `RenderTransform`，不触发布局重排。
+- **应用模型**：枚举顶层窗口按 exe 归组，桌面/开始菜单快捷方式作为固定项并合并运行中应用；
+  点击图标：有窗口 → 激活（最小化则先还原，多窗口优先捞最小化的那个）；没有 → 启动。
+- **最小化 / 还原**：D3D11 + DirectComposition 替身层（GPU 合成）播放 Genie：
+  - 拦标准最小化按钮（`HTMINBUTTON`）；
+  - 认领式覆盖自绘标题栏（Electron/Qt/自绘 WPF）：点标题栏右侧按钮区就抓图 + 预盖替身，0x16 来了即认领；
+  - 还原从图标"长回来"，画面 + 落点用最小化时缓存的那一对（`DWMWA_EXTENDED_FRAME_BOUNDS`）；
+  - 事件路径（Win+D/程序自己最小化）**不补替身**，只让系统动画播一次（宁可没有 genie，也不要两次动画叠位置错）。
+- **位置自愈（v0.6 新增）**：AppBar 注册、工作区变化后 shell 会移动 Dock 窗口（实测 Top 1992→1876，
+  表现为"Dock 跑到上面"）；注册后立即 + 350ms 延迟修正，每个 1.5s 刷新周期再兜底检查一次。
+- **守护**：Dock 退出/崩溃/强杀后恢复任务栏，并按任务栏实际高度恢复工作区（AppBar 残留不会把桌面永久缩小）。
 
-## 渲染路径与已知限制
-
-- 主窗口是 `WindowStyle=None` + `AllowsTransparency=True` 的**分层窗口**，WPF 对这种窗口走**软件渲染**
-  （不进 GPU 合成），日志里 `allowsTransparency=True`、`renderTier=2` 说明系统本身有硬件加速能力，但这一路用不上。
-- 为把帧率做上去做的三件事（都在代码里）：
-  1. 帧驱动从 `DispatcherTimer`（受 15.6ms 定时器精度限制，实测 39 fps）改为 `CompositionTarget.Rendering`，
-     并用一次 `InvalidateVisual()` 把空闲的渲染循环拉起来 → 实测 60 fps，最大帧间隔 46ms → 21ms；
-  2. 图标源位图预缩放到"最大显示尺寸"（48×1.62×DPI），动画时接近 1:1 采样，缩放模式用 `Linear`；
-  3. 条的圆角渐变背景预渲染成 `RenderTargetBitmap`，每帧只剩一次图片 blit；
-     名称气泡移出主窗口（独立小窗口），主窗口高度 132→96 DIP，减少每帧重绘面积。
-- 仍然存在、需要下一版换渲染路径才能解决：
-  - 气泡是真实窗口，hover 快速切换时可能有 1 帧延迟；
-  - 分层窗口无法局部失效，每帧整窗提交，图标很多（20+）时软件合成为主成本；
-  - 真·Genie 扭曲效果做不到：最小化是用 `PrintWindow` 截图 + 缩放位移动画近似，
-    部分硬件加速应用（如某些 Chromium 窗口）抓不到画面时会退化为用应用图标飞行；
-  - 不接管 Windows 的窗口 Z 序/多桌面，UWP 应用的窗口归组按宿主 exe 计算。
-- 有意不做：台前调度、通知、写注册表、开机自启、改系统主题。
-
-## 验证记录（本机实测，2026-11-27）
+## 实测记录（本机 4K@175%，2026-11-30）
 
 | 项目 | 结果 |
 | --- | --- |
-| 启动 | 进程数 1，无子进程（不弹 cmd/conhost）；重复启动仍是 1 个实例 |
-| 悬停波浪放大 | 截图对比有差异，`fps=60.0 costMs=0.0 dtMaxMs=21.0` |
-| 点击已运行应用 | 前台窗口 notepad → Weixin（pid 3000），Weixin 实例数 5 → 5（未新开） |
-| 最小化动画 | `fly.log`: `entry=notepad captured=True from=991,175,1045,718 to=3096,2055,84,84`，抓帧显示飞行画面 |
-| 任务栏 | 启动后 `Shell_TrayWnd` visible True → False；退出/守护进程恢复 |
-| 退出 | 进程数 0，任务栏恢复 |
-| 最小化（拦截路径） | `--test-minimize`：`minhook: play from=1002,175 1023x707 shot=1023x707`（画面与矩形成对），只剩一段 `anim frames=30 dur=420ms`，窗口 `iconic=True` |
-| 图标落点（交叉验证） | 两条独立来源对上：自算 `computed=2679,2067 60x60` vs WPF 图标元素真实屏幕位置 `visual=2679,2068 60x60`，`delta=(0,2,1) verdict=OK` |
-| 最小化（事后路径） | `ShowWindow(SW_MINIMIZE)` 走 `EVENT_SYSTEM_MINIMIZESTART`：日志 `fly: skip event-path minimize (system animation only)`，不再叠加替身，全程只有系统那一次 |
-| 还原落点 | `VERDICT restorePos=OK`（delta=(0,0,0,0)，`restore: afterHide luma=251.4` 无黑帧，快照 `cached=True shot=1023x707` 未退化成图标） |
-| 最大化/还原（绿按钮） | 不拦截，交回系统：`--test-maximize` 点按钮后 `zoomed=True visible=True`，日志无 `maxhook`/`maxanim` |
-| DComp 替身层 | `--dcomp-test`：160 帧/2600ms ≈61fps（vsync 锁帧），readback `colored=12560 alphaSet=12560` 证明确实出画面 |
+| 启动 | 单实例；Dock 窗口 Top=1992px（贴屏幕底），工作区 3840×2044 |
+| 最大化窗口 | 可见底边 2044 = Dock 条顶边，不再被盖 |
+| 全屏应用 | Dock 滑出 top=2160；退出全屏回到 1992 |
+| 悬停波浪 | 22 图标慢速悬停 52–59 fps（快速扫动 60 fps），每秒 2–5 次 >25ms 卡顿 |
+| 最小化（认领路径） | `claim candidate` 34 次、`claimed play` 33 次（命中率 97%） |
+| 位置自愈 | AppBar 注册后 1 次修正（1072→1138），25 秒保持 1992 |
+| 退出 | 任务栏恢复、工作区恢复 3840×2090 |
 
-运行期事实日志：`%LOCALAPPDATA%\MacDockPrototype\run.log`（DPI、窗口像素矩形、图标坐标、fps），
-`fly.log`（最小化钩子与飞行动画参数）。
+## 已知限制
+
+- 主窗口是 `WindowStyle=None + AllowsTransparency=True` 的分层窗口，WPF 对这类窗口走软件渲染；
+  22 图标时悬停 52–59fps（不是稳定 60），明显卡顿 2–5 次/秒。
+- 事件路径（Win+D、程序自己最小化、部分自绘标题栏）没有 Genie，只有系统那一次动画。
+- 快照缺失/过期时还原退化成"占位块 + 正确落点"的简版动画（约四成还原走这条路，
+  TTL 已放宽到 30 分钟、上限 24 条）。
+- 没有拖拽排序、右键窗口列表、Dock 缩略图、自动隐藏选项；不接管多显示器/虚拟桌面。
+- UWP 应用的窗口按宿主 exe 归组。
 
 ## 文件
 
 ```
 prototype/
   MacDockPrototype.csproj / app.manifest (PerMonitorV2)
-  App.xaml(.cs)          单实例、--guard 守护、异常兜底恢复任务栏
-  DockWindow.xaml(.cs)   条布局、波浪放大、点击行为、最小化钩子、运行期日志
-  Shortcuts.cs           快捷方式扫描/解析、shell 大图标提取 + 透明边裁剪
-  RunningApps.cs         顶层窗口枚举/归组、激活、抓图
+  App.xaml(.cs)          单实例、--guard 守护、异常兜底
+  DockWindow.xaml(.cs)   条布局、波浪放大、点击、最小化钩子、AppBar、全屏让位、位置自愈
+  DCompFlyLayer.cs       D3D11 + DirectComposition 替身动画（主用）
+  FlyLayer.cs            切片版兜底（DComp 不可用时）
+  RunningApps.cs         顶层窗口枚举/归组、激活、抓图、快照
+  Shortcuts.cs           快捷方式扫描/解析、shell 大图标提取
   Taskbar.cs             任务栏隐藏/恢复 + 守护进程
-  FlyAnimation.cs        最小化/还原的飞行动画层
+  TaskbarGhostWindow.cs  任务栏截图替身（启动/退出滑动）
   TipWindow.cs           悬停名称气泡（独立小窗口）
-  Native.cs              全部 P/Invoke
+  Native.cs              全部 P/Invoke（含 AppBar）
   RunLog.cs              运行期日志
   publish/               双击运行的成品（需要 .NET 8 Desktop Runtime）
-  shots/                 验收截图与验证脚本
 ```
+
+诊断日志：`%LOCALAPPDATA%\MacDockPrototype\` 下 `run.log`（DPI/窗口矩形/图标坐标）、
+`fly.log`（最小化钩子、动画、AppBar、位置修正）、`fps.log`（渲染帧率/卡顿）、`crash.txt`。
