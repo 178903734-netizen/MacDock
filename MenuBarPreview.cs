@@ -457,10 +457,10 @@ internal sealed class MenuBarWindow : Window
             ((TextBlock)_imeChip.Child).Text = badge;
         }
 
-        // 2) 名字：限频 1.2 秒，名字没变就不碰 UI
+        // 2) 名字：限频 800ms，名字没变就不碰 UI
         var now = DateTime.UtcNow;
         if (now < _nextTsfQuery) return;
-        _nextTsfQuery = now.AddMilliseconds(1200);
+        _nextTsfQuery = now.AddMilliseconds(800);
 
         var (hr, name, src) = ImeProfiles.ForegroundQuery();
         if (string.IsNullOrEmpty(name))

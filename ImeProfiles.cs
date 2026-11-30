@@ -33,6 +33,14 @@ internal static class ImeProfiles
     static readonly Guid CLSID_TF_InputProcessorProfiles = new("33C53A50-F456-4884-B049-85FD643ECFED");
     static readonly Guid GUID_TFCAT_TIP_KEYBOARD = new("34745C63-B2F0-4784-8B67-5E12C8701A31");
 
+    /// <summary>
+    /// 是否允许给 IME 窗口发 WM_IME_CONTROL 读中英模式。
+    /// 万一还听到"叮"声或输入卡顿，设环境变量 MACDOCK_NO_IME_MSG=1 启动就能立刻排除这条路
+    /// （徽标会退回按 HKL 语言显示：中文输入法=中、英文键盘=英，Shift 切中英时不动）。
+    /// </summary>
+    static readonly bool AllowImeMessage =
+        Environment.GetEnvironmentVariable("MACDOCK_NO_IME_MSG") != "1";
+
     const uint TF_PROFILETYPE_INPUTPROCESSOR = 1;
     const uint TF_PROFILETYPE_KEYBOARDLAYOUT = 2;
     const uint TF_IPPMF_FORSESSION = 0x20000000;
@@ -142,17 +150,41 @@ internal static class ImeProfiles
         st.IsChineseLang = IsChineseLang(st.LangId);
         st.LangName = LangName(st.LangId);
         st.LayoutName = LayoutNameFromRegistry(st.Hkl);
-        st.ChineseMode = ReadChineseMode(fg);
+        st.ChineseMode = ReadChineseMode(fg, st.Hkl);
         return st;
     }
 
+    // 中英模式的读法是这两天"叮"声和输入卡顿的嫌疑点，所以加了缓存：
+    // 同一前台窗口 + 同一 HKL 时 400ms 内复用上次结果，不再反复去戳输入法。
+    static IntPtr _modeFg;
+    static IntPtr _modeHkl;
+    static bool? _modeValue;
+    static long _modeTick;
+
+    static bool? ReadChineseMode(IntPtr hwnd, IntPtr hkl)
+    {
+        var now = Environment.TickCount64;
+        if (hwnd == _modeFg && hkl == _modeHkl && now - _modeTick < 400)
+            return _modeValue;
+
+        var mode = ReadChineseModeCore(hwnd);
+        _modeFg = hwnd;
+        _modeHkl = hkl;
+        _modeValue = mode;
+        _modeTick = now;
+        return mode;
+    }
+
     /// <summary>
-    /// 中/英模式三路兜底：
-    ///   a) ImmGetContext + ImmGetConversionStatus（传统 IME 应用直接成功）
-    ///   b) 默认 IME 窗口 SendMessageTimeout(WM_IME_CONTROL, IMC_GETCONVERSIONMODE)（TSF 兼容层，大多数 Win32/WPF 应用走这条）
-    ///   c) 都失败返回 null，由调用方退回 langid 判断
+    /// 中/英模式两路：
+    ///   a) ImmGetContext + ImmGetConversionStatus（传统 IME 应用，纯查询无副作用）
+    ///   b) 只问「真正的 IME 窗口」SendMessageTimeout(WM_IME_CONTROL, IMC_GETCONVERSIONMODE)
+    ///
+    /// 这里刻意不给普通应用窗口发 WM_IME_CONTROL 了：拿到 IME 窗口句柄失败时退回去发，
+    /// 普通窗口不认识这条消息，轻则无效重则回一声"叮"，250ms 一次就变成"老是响"。
+    /// 所以拿不到就返回 null，让调用方退回 langid 判断。
     /// </summary>
-    static bool? ReadChineseMode(IntPtr hwnd)
+    static bool? ReadChineseModeCore(IntPtr hwnd)
     {
         var himc = ImmGetContext(hwnd);
         if (himc != IntPtr.Zero)
@@ -166,10 +198,11 @@ internal static class ImeProfiles
         }
 
         var imeWnd = ImmGetDefaultIMEWnd(hwnd);
-        var target = imeWnd != IntPtr.Zero ? imeWnd : hwnd;
+        if (imeWnd == IntPtr.Zero || !AllowImeMessage) return null;   // 没有 IME 窗口就到此为止，别乱发消息
+
         // 跨进程 SendMessage 必须设超时：对方线程卡住时不能把菜单栏一起拖死
-        if (SendMessageTimeout(target, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, IntPtr.Zero,
-                SMTO_ABORTIFHUNG, 50, out var r) != IntPtr.Zero)
+        if (SendMessageTimeout(imeWnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, IntPtr.Zero,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, out var r) != IntPtr.Zero)
             return (r.ToInt64() & IME_CMODE_NATIVE) != 0;
 
         return null;
@@ -427,26 +460,14 @@ internal static class ImeProfiles
     }
 
     /// <summary>
-    /// 问"前台应用线程"：AttachThreadInput 到前台窗口线程后再查 TSF。
-    /// TSF 的 profile 是 per-thread 的，直接查只能拿到本进程默认值。
-    /// 前置检查前台线程是否响应，避免前台卡死时把菜单栏拖住。
+    /// 读当前输入法名。
+    ///
+    /// 以前这里是 AttachThreadInput 到前台线程再查 TSF。对照实验（同一秒内 attach / 不 attach
+    /// 各读一次，再切输入法重复）证明两者结果完全一致 —— attach 一点用没有。
+    /// 但它会把本进程和前台的输入队列合并，前台正在打字时容易把输入法上下文搅乱，
+    /// 表现就是"突然打不出字"，所以直接去掉。
     /// </summary>
-    public static (int hr, string? name, string? source) ForegroundQuery()
-    {
-        var fg = GetForegroundWindow();
-        if (fg == IntPtr.Zero) return Query();
-
-        // 前台线程不响应就跳过这轮（AttachThreadInput 会跟着挂）
-        if (SendMessageTimeout(fg, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 80, out _) == IntPtr.Zero)
-            return (0, null, null);
-
-        var tid = GetWindowThreadProcessId(fg, out _);
-        var cur = GetCurrentThreadId();
-        if (tid == 0 || tid == cur) return Query();
-        if (!AttachThreadInput(cur, tid, true)) return Query();
-        try { return Query(); }
-        finally { AttachThreadInput(cur, tid, false); }
-    }
+    public static (int hr, string? name, string? source) ForegroundQuery() => Query();
 
     public static string? GetActiveName() => Query().name;
 
@@ -509,6 +530,7 @@ internal static class ImeProfiles
     const IntPtr IMC_GETCONVERSIONMODE = (IntPtr)0x0001;
     const int IME_CMODE_NATIVE = 0x0001;
     const uint SMTO_ABORTIFHUNG = 0x0002;
+    const uint SMTO_BLOCK = 0x0001;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
