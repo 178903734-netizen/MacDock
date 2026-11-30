@@ -140,13 +140,19 @@ public partial class DockWindow : Window
         PlaceAtScreenBottom();
         LayoutVisuals();
 
+        // 启动动画期间 Dock 必须一开始就在屏幕外：否则它会先以"正常位置"露出来，
+        // 被任务栏压住下半截（两者都贴底、Dock 更高），过一会儿才被挪走 —— 看起来就是
+        // "Dock 先出现被遮住半屏、然后消失、然后才重新浮上来"。
+        _sliding = true;
+        Top = SystemParameters.PrimaryScreenHeight;
+
         _refreshTimer.Tick += (_, _) => RefreshRunning();
         _refreshTimer.Start();
         InstallMinimizeHook();
         InstallMouseHook();
 
         // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来
-        DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+        DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
         startTimer.Tick += (_, _) =>
         {
             startTimer.Stop();
@@ -214,12 +220,12 @@ public partial class DockWindow : Window
             if (dpi <= 0) dpi = 1;
 
             var screenH = SystemParameters.PrimaryScreenHeight;
-            var targetTop = Top;
+            var targetTop = Math.Round(screenH - Height);   // 贴屏幕底边的最终位置
 
-            // 1. 先把 Dock 移出屏幕，这样待会儿截图里不会拍进 Dock 自己
+            // 1. 确保 Dock 在屏幕外（OnLoaded 已经预先移出去），截图里不会拍进 Dock 自己
             _sliding = true;
             Top = screenH;
-            await Task.Delay(120);
+            await Task.Delay(80);
 
             // 2. 截图任务栏（此刻还可见）
             var bar = Taskbar.FindBar();
