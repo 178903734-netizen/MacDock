@@ -198,6 +198,7 @@ public partial class DockWindow : Window
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
         _hookDispatcher?.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Normal);
         UnregisterAppBar();
+        DestroyAppBarHost();
         Taskbar.EnsureVisible();
     }
 
@@ -277,6 +278,10 @@ public partial class DockWindow : Window
                 _taskbarGhost = new TaskbarGhostWindow(_taskbarShot, _taskbarRectPx, dpi);
                 _taskbarGhost.Show();
                 BringSelfToFront();     // Dock 保持在替身之上：任务栏从 Dock 后面滑下去
+                // 等替身这一帧真的合成上屏，再隐藏真任务栏——否则任务栏消失的瞬间
+                // 替身还没画出来，底部会露出桌面/白条（用户看到的"闪一下"）。
+                Native.DwmFlush();
+                await Task.Delay(20);
             }
 
             if (Taskbar.IsVisible())
@@ -286,10 +291,13 @@ public partial class DockWindow : Window
                 UpdateTaskbarMenuText();
             }
 
-            // AppBar 在这之后（Dock 浮上来）才注册：shell 只对屏幕上可见的窗口生效，
-            // 提前注册会让工作区在 Dock 还没出现时就缩掉，最大化窗口先跳一下。
+            // 4. 趁 Dock 还在屏幕外注册 AppBar。
+            //    实测（probe-wpf2/off）：对"底部超出新工作区"的可见窗口，shell 会在注册后 ~50ms
+            //    把窗口移到工作区底边（1992→1876）；对完全在屏幕外的窗口则完全不动。
+            //    之前等 Dock 浮上来才注册，用户看到的就是"Dock 出现后闪一下/跳一下"。
+            RegisterAppBar();
 
-            // 4. 双动画
+            // 5. 双动画
             if (_taskbarGhost != null)
             {
                 var ghost = _taskbarGhost;
@@ -303,7 +311,6 @@ public partial class DockWindow : Window
             {
                 _sliding = false;
                 PlaceAtScreenBottom();
-                RegisterAppBar();   // 等 Dock 真的上屏再注册：shell 只对可见窗口的 AppBar 生效
             });
         }
         catch (Exception ex)
@@ -321,8 +328,9 @@ public partial class DockWindow : Window
         if (dpi <= 0) dpi = 1;
         var screenH = ScreenHeightDip;
 
-        // 先把 AppBar 注销：工作区交回任务栏，否则任务栏显示出来会叠在缩小的桌面上
-        UnregisterAppBar();
+        // 注意：AppBar 不在这里注销。此时 Dock 还在屏幕上，注销会让工作区从 2044 弹回 2090，
+        // 所有最大化窗口瞬间下移 46px —— 用户看到的就是"退出时也闪一下"。
+        // 改到 Dock 已经滑出屏幕、任务栏替身就位之后再注销（见下方 done 回调）。
 
         // 任务栏替身用启动时缓存的截图（运行期间任务栏一直是隐藏的，无法现拍）
         TaskbarGhostWindow? ghost = null;
@@ -343,6 +351,8 @@ public partial class DockWindow : Window
             var ghostTarget = _taskbarRectPx.Top / dpi;
             AnimateSlide(g, screenH, ghostTarget, SlideMs, () =>
             {
+                // Dock 已经滑出屏幕：这时才把工作区交还任务栏（最大化窗口在 Dock 消失后才让位）
+                UnregisterAppBar();
                 Taskbar.SetVisible(true);      // 真任务栏在替身下面瞬间就位
                 try { g.Close(); } catch { }
                 _sliding = false;
@@ -355,6 +365,7 @@ public partial class DockWindow : Window
             timer.Tick += (_, _) =>
             {
                 timer.Stop();
+                UnregisterAppBar();
                 Taskbar.SetVisible(true);
                 _sliding = false;
                 Close();
@@ -414,11 +425,46 @@ public partial class DockWindow : Window
 
     private bool _appBarRegistered;
     private Native.APPBARDATA _appBarData;
+    private IntPtr _appBarHost;
+
+    /// <summary>
+    /// AppBar 用独立的小宿主窗口注册，不用 Dock 主窗口：
+    /// shell 在 ABM_SETPOS 之后会把"AppBar 窗口"SetWindowPos 到工作区底边
+    ///（实测 Dock 主窗口 Top 1992→1876），Dock 就会跳一下/闪一下 —— 用户反馈
+    /// "打开 dock 那个动画里出现新 dock 会闪一下" 就是它。
+    /// 宿主窗口 1x1 无内容，被移走也看不见，Dock 主窗口完全不受影响。
+    /// </summary>
+    private IntPtr EnsureAppBarHost()
+    {
+        if (_appBarHost != IntPtr.Zero) return _appBarHost;
+        try
+        {
+            var hwnd = Native.CreateWindowExW(
+                Native.WS_EX_TOOLWINDOW, "STATIC", "MacDockAppBarHost",
+                unchecked((int)0x80000000) /*WS_POPUP*/, -100, -100, 1, 1,
+                IntPtr.Zero, IntPtr.Zero, Native.GetModuleHandleW(null), IntPtr.Zero);
+            if (hwnd == IntPtr.Zero)
+            {
+                RunLog.AppendFly("appbar: host create failed");
+                return IntPtr.Zero;
+            }
+            Native.ShowWindow(hwnd, Native.SW_SHOWNA);   // 可见（屏外）才被 shell 认
+            _appBarHost = hwnd;
+            return hwnd;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("appbar: host create exception " + ex.Message);
+            return IntPtr.Zero;
+        }
+    }
 
     /// <summary>注册底部 AppBar（Dock 条高度），使工作区让出 Dock。</summary>
     private void RegisterAppBar()
     {
         if (_appBarRegistered || _hwnd == IntPtr.Zero) return;
+        var host = EnsureAppBarHost();
+        if (host == IntPtr.Zero) return;
         try
         {
             var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
@@ -432,7 +478,7 @@ public partial class DockWindow : Window
             var data = new Native.APPBARDATA
             {
                 cbSize = Marshal.SizeOf<Native.APPBARDATA>(),
-                hWnd = _hwnd,
+                hWnd = host,
                 uCallbackMessage = 0x0400 + 0x0D0,   // 我们不需要 ABM_ 回调，给个合法值即可
                 uEdge = Native.ABE_BOTTOM,
             };
@@ -458,17 +504,9 @@ public partial class DockWindow : Window
             _appBarRegistered = true;
             RunLog.AppendFly($"appbar: registered bottom {barPx}px (workarea gives way to dock bar)");
 
-            // ABM_SETPOS 之后 shell 会把我们的窗口对到工作区底边（实测 Top 1992→1876，
-            // 用户看到的就是"Dock 跑到上面去了"）。立即修一次，再等 shell 处理完延迟修一次。
+            // 兜底：工作区变化后 Dock 窗口位置若被改（注册宿主窗口后理论上不会），拉回屏幕底
             Dispatcher.BeginInvoke(new Action(EnsureDockAtScreenBottom),
                 System.Windows.Threading.DispatcherPriority.Background);
-            var fixTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
-            fixTimer.Tick += (_, _) =>
-            {
-                fixTimer.Stop();
-                EnsureDockAtScreenBottom();
-            };
-            fixTimer.Start();
         }
         catch (Exception ex)
         {
@@ -485,7 +523,7 @@ public partial class DockWindow : Window
         {
             var data = _appBarData;
             if (data.cbSize == 0) data.cbSize = Marshal.SizeOf<Native.APPBARDATA>();
-            if (data.hWnd == IntPtr.Zero) data.hWnd = _hwnd;
+            if (data.hWnd == IntPtr.Zero) data.hWnd = _appBarHost != IntPtr.Zero ? _appBarHost : _hwnd;
             Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
             RunLog.AppendFly("appbar: removed, workarea restored");
             // 注销后工作区复原，shell 也可能再动一次窗口
@@ -496,6 +534,14 @@ public partial class DockWindow : Window
         {
             RunLog.AppendFly("appbar: remove failed " + ex.Message);
         }
+    }
+
+    /// <summary>销毁 AppBar 宿主窗口（退出时调用，避免留下一个屏外的 1x1 窗口）。</summary>
+    private void DestroyAppBarHost()
+    {
+        if (_appBarHost == IntPtr.Zero) return;
+        try { Native.DestroyWindow(_appBarHost); } catch { /* 忽略 */ }
+        _appBarHost = IntPtr.Zero;
     }
 
     /// <summary>
