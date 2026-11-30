@@ -1,0 +1,3 @@
+[Files]
+"D:\MacDock\prototype\identity\AppxManifest.xml" "AppxManifest.xml"
+"D:\MacDock\prototype\identity\Assets\logo.png" "Assets\logo.png"

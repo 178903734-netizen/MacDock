@@ -13,6 +13,7 @@ namespace MacDockPrototype;
 public partial class App : Application
 {
     private Mutex? _single;
+    private MenuBarWindow? _menuBar;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -99,6 +100,29 @@ public partial class App : Application
             return;
         }
 
+        // 自检：真实音量 / 亮度读写（读原值 → 设 50% → 读回 → 还原），结果写 fly.log
+        if (e.Args.Length >= 1 && (e.Args[0] == "--audio-test" || e.Args[0] == "--brightness-test"))
+        {
+            var isVolume = e.Args[0] == "--audio-test";
+            bool get1 = isVolume ? SystemState.TryGetVolume(out var v0) : SystemState.TryGetBrightness(out v0);
+            bool set = isVolume ? SystemState.TrySetVolume(50) : SystemState.TrySetBrightness(50);
+            bool get2 = isVolume ? SystemState.TryGetVolume(out var v1) : SystemState.TryGetBrightness(out v1);
+            var restore = isVolume ? SystemState.TrySetVolume(v0) : SystemState.TrySetBrightness(v0);
+            RunLog.AppendFly($"{(isVolume ? "volume" : "brightness")}-test: get={get1} v0={v0} set50={set} get2={get2} v1={v1} restore={restore}");
+            Shutdown(get1 && set && get2 ? 0 : 1);
+            return;
+        }
+
+        // 菜单栏 / 控制中心预览：--menubar [cc|nc|ime|bt|sound|apps]
+        // 只起一个独立的顶部菜单栏窗口，不接管任务栏、不影响现有 Dock 的任何逻辑。
+        if (e.Args.Length >= 1 && e.Args[0] == "--menubar")
+        {
+            var menuBar = new MenuBarWindow(e.Args.Length >= 2 ? e.Args[1] : null);
+            MainWindow = menuBar;
+            menuBar.Show();
+            return;
+        }
+
         // 任何未处理异常都要先把任务栏放回来，避免桌面被"锁死"
         AppDomain.CurrentDomain.UnhandledException += (_, _) =>
         {
@@ -130,6 +154,17 @@ public partial class App : Application
             var win = new DockWindow();
             MainWindow = win;
             win.Show();
+
+            // 右上角菜单栏（控制中心 / 通知中心 / 输入法 / 蓝牙 / 声音 / 后台应用）：同进程、同生命周期
+            try
+            {
+                _menuBar = new MenuBarWindow();
+                _menuBar.Show();
+            }
+            catch (Exception mex)
+            {
+                RunLog.AppendFly("menubar: start failed " + mex.Message);
+            }
         }
         catch (Exception ex)
         {
@@ -957,6 +992,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try { _menuBar?.Close(); } catch { /* 退出路径不抛 */ }
         Taskbar.EnsureVisible();
         _single?.Dispose();
         base.OnExit(e);

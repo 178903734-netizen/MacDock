@@ -2,6 +2,13 @@
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="MacDockPrototype.app" />
 
+  <!-- 稀疏包身份：publisher / packageName / applicationId 必须与 identity\AppxManifest.xml 一致，
+       否则注册成功但运行时 Package.Current 为空，读不到系统通知。 -->
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1"
+        publisher="CN=MacDockDev"
+        packageName="MacDockPrototype"
+        applicationId="MacDock" />
+
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 / 11 -->

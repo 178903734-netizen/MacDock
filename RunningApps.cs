@@ -18,8 +18,49 @@ internal static class RunningApps
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI", "ForegroundStaging",
         "ApplicationManager_DesktopShellWindow", "MultitaskingViewFrame",
-        "XamlExplorerHostIslandWindow", "Windows.Internal.Shell.TabProxyWindow"
+        "XamlExplorerHostIslandWindow", "Windows.Internal.Shell.TabProxyWindow",
+        // 第三方输入法的候选窗/状态窗类名（CiceroUIWndFrame 是 TSF 输入法窗口）
+        "CiceroUIWndFrame", "SogouInputUI", "SogouPY", "SoPY_Status", "SoPY_Comp",
+        "QQPinyinUI", "QQPinyinStatus", "BaiduIME", "WeChatInputUI"
     };
+
+    /// <summary>
+    /// 输入法进程不进 Dock：输入时它们会弹出候选/状态窗口，被当成"应用"塞进 Dock。
+    /// Dock 只画应用，不画输入法（输入法状态在顶栏菜单栏里）。
+    /// </summary>
+    private static readonly HashSet<string> SkipProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // 微信输入法（WeType）
+        "wetype_renderer", "wetype_server", "wetype_service", "wetype_update", "WeType", "WeChatIME",
+        "SogouInput", "SGTool", "SogouImeBroker", "SogouCloud",
+        "QQPinyin", "QQPinyinDaemon", "QQPinyinInstall", "QQPinyinUpdate",
+        "BaiduPinyin", "BaiduIME", "BaiduImeBroker",
+        "WeChatInput", "WeChatAppEx",
+        "WeaselServer", "WeaselDeployer", "rime", "fcitx",
+        "ChsIME", "InputMethodHost", "TextInputHost", "XunfeiIME", "iFlyInput",
+        "logioptionsplus_agent",
+    };
+
+    /// <summary>
+    /// 通用输入法判定：不枚举具体产品，按进程名前缀 + 安装路径特征识别。
+    /// 覆盖微信输入法(wetype)、搜狗、QQ拼音、百度、小狼毫/Weasel、Rime、ChsIME、讯飞等。
+    /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex InputMethodName =
+        new(@"^(wetype|sogou|qqpinyin|baidu|wechatime|wechatinput|weasel|rime|fcitx|chsime|textinput|inputmethod|xunfei|ifly)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static bool IsInputMethodProcess(string path)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        if (string.IsNullOrEmpty(name)) return false;
+        if (InputMethodName.IsMatch(name)) return true;
+        if (SkipProcesses.Contains(name)) return true;
+        return path.Contains(@"\Tencent\WeType\", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"SogouInput", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\Baidu\BaiduPinyin", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"Microsoft Shared\IME", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\Rime\", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static List<AppWindow> Enumerate(params IntPtr[] exclude)
     {
@@ -40,7 +81,11 @@ internal static class RunningApps
                 var ex = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
                 var cls = new StringBuilder(256);
                 Native.GetClassName(h, cls, 256);
-                if (SkipClasses.Contains(cls.ToString())) return true;
+                var clsName = cls.ToString();
+                if (SkipClasses.Contains(clsName)) return true;
+                // 输入法候选/状态窗：类名里带 IME / InputMethod 的一律不进 Dock
+                if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
+                    clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
 
                 if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
                     && cloaked != 0)
@@ -51,9 +96,13 @@ internal static class RunningApps
                 var path = Native.GetProcessPath(pid);
                 if (string.IsNullOrEmpty(path)) return true;
                 if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                if (IsInputMethodProcess(path)) return true;
 
                 var title = new StringBuilder(512);
                 Native.GetWindowText(h, title, 512);
+
+                // 输入法候选/状态窗的典型组合：不可激活 + 工具窗 + 无标题
+                if ((ex & 0x08000000L) != 0 && (ex & Native.WS_EX_TOOLWINDOW) != 0 && title.Length == 0) return true;
 
                 // 最小化窗口的 GetWindowRect 是 -32000，不能用它判断；给最高优先级，保证它一定留在列表里
                 // （否则 entry.Windows 会漏掉最小化窗口，Running 判断也就错了）
