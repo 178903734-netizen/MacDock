@@ -1685,6 +1685,10 @@ public partial class DockWindow : Window
     private (IntPtr Hwnd, Task<(BitmapSource Shot, Rect RectPx)?>? Prep, double At)? _pendingClaim;
     private object? _claimToken;
     private const double ClaimWindowMs = 500;
+    // 预盖的替身：抓图完成后就把截图盖到窗口上（和窗口画面一样，看不出区别），
+    // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
+    private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
+    private Rect _claimRectPx;   // 认领时窗口的屏幕矩形（up 时用它判断窗口有没有被拖动）
 
     private void InstallMinimizeHook()
     {
@@ -1848,10 +1852,11 @@ public partial class DockWindow : Window
         var prep = Task.Run(() => RunningApps.CaptureWindow(root, screenShot));
         var token = _claimToken = new object();
         _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
+        _claimRectPx = r;
         DisableTransitions(root);   // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去
         RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
 
-        WarmClaimTexture(prep);
+        WarmClaimTexture(root, prep, token);
 
         _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
         {
@@ -1863,33 +1868,56 @@ public partial class DockWindow : Window
         });
     }
 
-    /// <summary>认领没兑现（这次点击不是最小化）：把系统过渡还回去。</summary>
+    /// <summary>认领没兑现（这次点击不是最小化）：撤掉预盖的替身，把系统过渡还回去。</summary>
     private void DropPendingClaim()
     {
         var c = _pendingClaim;
         if (c == null) return;
         _pendingClaim = null;
+
+        var shown = _claimLayerShown;
+        if (shown != null && shown.Value.Hwnd == c.Value.Hwnd)
+        {
+            _claimLayerShown = null;
+            RunSafely(() => _dcompFly?.Hide());
+            RunLog.AppendFly($"minhook: claim layer withdrawn hwnd={c.Value.Hwnd}");
+        }
+
         EnableTransitions(c.Value.Hwnd);
         RunLog.AppendFly($"minhook: claim expired hwnd={c.Value.Hwnd} (no 0x16)");
     }
 
-    /// <summary>抓图完成后先把纹理传进替身层（GPU 上传是最贵的一步），0x16 来了就能立刻开播。</summary>
-    private void WarmClaimTexture(Task<(BitmapSource Shot, Rect RectPx)?> prep)
+    /// <summary>
+    /// 抓图完成后：先把纹理传进替身层，再把替身"预盖"到窗口上（画面和窗口一模一样，看不出区别）。
+    /// 这样 0x16 到来时窗口外壳已经消失也无所谓——替身早就盖住了，看不到中间那一下闪。
+    /// </summary>
+    private void WarmClaimTexture(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?> prep, object token)
     {
         _ = prep.ContinueWith(t =>
         {
             if (t.Status != TaskStatus.RanToCompletion || t.Result == null) return;
-            var layer = _dcompFly;
-            if (layer == null) return;
-            try
+            var (shot, rectPx) = t.Result.Value;
+
+            // 纹理上传最贵，先在后台线程做（SetTexture 内部有锁）；0x16 时 PrepareFly 遇到同一张图会跳过
+            try { _dcompFly?.SetTexture(shot); }
+            catch (Exception ex) { RunLog.AppendFly("minhook: claim warm failed " + ex.Message); }
+
+            Dispatcher.BeginInvoke(() =>
             {
-                // SetTexture 内部有锁，后台线程上传不卡 UI；0x16 时 PrepareFly 遇到同一张图会跳过上传
-                layer.SetTexture(t.Result.Value.Shot);
-            }
-            catch (Exception ex)
-            {
-                RunLog.AppendFly("minhook: claim warm failed " + ex.Message);
-            }
+                if (!ReferenceEquals(_claimToken, token)) return;
+                var c = _pendingClaim;
+                if (c == null || c.Value.Hwnd != hwnd) return;
+                if (_animLayerBusy || _busyMinAnim || _busyRestoring) return;
+
+                var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+                var iconPx = entry != null ? IconScreenRectPx(entry) : null;
+                if (entry == null || iconPx == null) return;
+
+                if (!PrepareFly(shot, rectPx, iconPx.Value, 1f, out var fromRel, out var iconRel, out var layer)) return;
+                layer!.PresentStatic(fromRel);
+                _claimLayerShown = (hwnd, fromRel, iconRel);
+                RunLog.AppendFly($"minhook: claim layer armed hwnd={hwnd}");
+            });
         }, TaskScheduler.Default);
     }
 
@@ -1909,6 +1937,24 @@ public partial class DockWindow : Window
             {
                 var done = await Task.WhenAny(prep, Task.Delay(220));
                 if (ReferenceEquals(done, prep) && prep.Status == TaskStatus.RanToCompletion) state = prep.Result;
+            }
+
+            // 替身已经预盖在窗口上（抓图完成得早）：直接播。
+            // 窗口外壳在替身下面消失，用户看不到"先闪一下再吸"。
+            var shown = _claimLayerShown;
+            if (shown != null && shown.Value.Hwnd == hwnd && _dcompFly != null)
+            {
+                _claimLayerShown = null;
+                if (state != null) RunningApps.StoreSnapshot(hwnd, state.Value.Shot, state.Value.RectPx);
+                _selfMinimizing.Add(hwnd);
+                var preLayer = _dcompFly;
+                RunLog.AppendFly($"minhook: claimed play prewarmed hwnd={hwnd}");
+                preLayer.PlayAnimation(shown.Value.FromRel, shown.Value.IconRel, MinDurationMs, 1f, 0f, genie: true, () =>
+                {
+                    RunSafely(preLayer.Hide);
+                    EndMinAnim(hwnd);
+                }, Dispatcher);
+                return;
             }
 
             var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
@@ -2199,6 +2245,20 @@ public partial class DockWindow : Window
 
     private bool OnLlButtonUp(int x, int y)
     {
+        // 认领中的窗口如果已经被拖走（矩形变了），立刻撤掉预盖替身——否则贴图会留在原地
+        var claim = _pendingClaim;
+        if (claim != null)
+        {
+            var now = RunningApps.VisibleRectPx(claim.Value.Hwnd) ?? RunningApps.WindowRectPx(claim.Value.Hwnd);
+            if (now != null &&
+                (Math.Abs(now.Value.Left - _claimRectPx.Left) > 4 || Math.Abs(now.Value.Top - _claimRectPx.Top) > 4 ||
+                 Math.Abs(now.Value.Width - _claimRectPx.Width) > 4 || Math.Abs(now.Value.Height - _claimRectPx.Height) > 4))
+            {
+                RunLog.AppendFly($"minhook: claim dropped by window move hwnd={claim.Value.Hwnd}");
+                DropPendingClaim();
+            }
+        }
+
         var min = _pendingMinClick;
         if (min == null) return false;
 
