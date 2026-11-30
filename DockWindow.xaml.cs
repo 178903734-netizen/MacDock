@@ -2201,7 +2201,7 @@ public partial class DockWindow : Window
         return list.OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
     }
 
-    /// <summary>启动台图标：圆角深色底 + 3×3 白点（macOS Launchpad 的九宫格）。</summary>
+    /// <summary>启动台图标：macOS 风格——浅银渐变圆角底 + 深灰 3×3 点阵。</summary>
     private ImageSource BuildLaunchpadIcon()
     {
         var dpi = ScreenDpi;
@@ -2211,13 +2211,13 @@ public partial class DockWindow : Window
         {
             var rr = size * 0.22;
             var bg = new LinearGradientBrush(
-                Color.FromRgb(0x3E, 0x3E, 0x48), Color.FromRgb(0x1C, 0x1C, 0x22), 90);
+                Color.FromRgb(0xF6, 0xF6, 0xFA), Color.FromRgb(0xC9, 0xC9, 0xD2), 90);
             dc.DrawRoundedRectangle(bg,
-                new Pen(new SolidColorBrush(Color.FromArgb(0x35, 0xFF, 0xFF, 0xFF)), Math.Max(1, size * 0.012)),
+                new Pen(new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF)), Math.Max(1, size * 0.012)),
                 new Rect(size * 0.03, size * 0.03, size * 0.94, size * 0.94), rr, rr);
-            var dot = new SolidColorBrush(Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF));
+            var dot = new SolidColorBrush(Color.FromRgb(0x4E, 0x4E, 0x58));
             var gap = size * 0.19;
-            var r = size * 0.048;
+            var r = size * 0.05;
             for (var y = -1; y <= 1; y++)
                 for (var x = -1; x <= 1; x++)
                     dc.DrawEllipse(dot, null, new Point(size * 0.5 + x * gap, size * 0.5 + y * gap), r, r);
