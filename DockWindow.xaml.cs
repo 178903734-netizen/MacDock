@@ -87,6 +87,21 @@ public partial class DockWindow : Window
     private int _hitchCount;                 // 本秒内渲染帧间隔 >25ms 的次数（fps.log 里的 hitches）
     private System.Windows.Threading.Dispatcher? _hookDispatcher;   // 鼠标钩子所在线程的 Dispatcher
 
+    // ---- 拖拽排序 / 拖入添加 / 拖出移除 ----
+    private const double DragOutDip = 56;      // 拖到条上方多高算"拖出 Dock"
+    private const double DragStartDip = 6;     // 按下后移动多少 DIP 才算开始拖拽（区分点击）
+    private DockEntry? _dragEntry;
+    private IconVisual? _dragVisual;
+    private bool _dragArmed;                   // 已按下，还没超过拖拽阈值
+    private bool _dragging;
+    private Point _dragStartP;
+    private double _dragX;
+    private bool _dragOut;
+    private int _dragFromIndex;
+    private int _dragToIndex;
+    private double _dragSettleUntil;           // 归位动画结束时间（ms），期间冻结波浪
+    private readonly HashSet<string> _hiddenExe = new(StringComparer.OrdinalIgnoreCase);   // 拖出移除的运行中应用（本次会话）
+
     private sealed class DockEntry
     {
         public string Name = "";
@@ -95,6 +110,7 @@ public partial class DockWindow : Window
         public ImageSource? Icon;
         public List<AppWindow> Windows = new();
         public bool Dynamic;
+        public bool Pinned;               // 用户固定（拖拽/右键/配置文件），应用退出后仍保留
         public int MissingTicks;          // 连续多少次刷新没看到它的窗口（去抖用，避免轮询抖动就删图标）
         public bool Running => Windows.Count > 0;
     }
@@ -112,6 +128,7 @@ public partial class DockWindow : Window
         public double CurOffset;
         public double WrittenScale = 1, WrittenOffset;   // 上一次真正写进 Transform 的值（只在变了才写，静止时零开销）
         public double CurTop;
+        public double DragShift, DragShiftVel;            // 拖拽排序时邻居让位的偏移（弹簧收敛）
     }
 
     public DockWindow()
@@ -123,8 +140,12 @@ public partial class DockWindow : Window
         Closed += OnClosed;
         PreviewMouseMove += OnMouseMove;
         MouseLeave += OnMouseLeave;
+        PreviewMouseLeftButtonDown += OnMouseDown;
         PreviewMouseLeftButtonUp += OnMouseUp;
         PreviewMouseRightButtonUp += OnMouseRightUp;
+        AllowDrop = true;
+        DragOver += OnDragOver;
+        Drop += OnDrop;
     }
 
     // ---------------- 生命周期 ----------------
@@ -729,7 +750,8 @@ public partial class DockWindow : Window
                 Name = p.Name,
                 ExePath = p.TargetExe,
                 LaunchTarget = p.ShortcutPath,
-                Icon = p.Icon
+                Icon = p.Icon,
+                Pinned = true
             };
             if (p.TargetExe != null)
             {
@@ -743,7 +765,7 @@ public partial class DockWindow : Window
             _entries.Add(entry);
         }
 
-        foreach (var g in windows.Where(w => !used.Contains(w.Hwnd))
+        foreach (var g in windows.Where(w => !used.Contains(w.Hwnd) && !_hiddenExe.Contains(w.ExePath))
                      .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase))
         {
             if (!MakeRoom()) break;
@@ -809,7 +831,7 @@ public partial class DockWindow : Window
                 else e.MissingTicks++;
             }
 
-            var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath))
+            var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath) && !_hiddenExe.Contains(w.ExePath))
                 .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             var removed = _entries.Where(x => x.Dynamic && !x.Running && x.MissingTicks >= 3).ToList();
@@ -971,6 +993,8 @@ public partial class DockWindow : Window
             v.CurOffset = 0;
             v.WrittenScale = 1;
             v.WrittenOffset = 0;
+            v.DragShift = 0;
+            v.DragShiftVel = 0;
         }
         ApplyWave();     // 鼠标正悬停在 Dock 上时（比如刚好有应用启动/退出），立刻按当前放大量重排，不闪一下回原样
         WriteRunLog();
@@ -1205,6 +1229,51 @@ public partial class DockWindow : Window
         return wrote;
     }
 
+    /// <summary>
+    /// 拖拽中的布局：被拖图标跟随鼠标（放大 + 上浮，拖出区缩小变淡），
+    /// 其它图标按"插入位置"用弹簧平滑让位——这样拖动时是一串连续的推挤动画，不是跳格。
+    /// </summary>
+    private bool ApplyDragLayout(double dt)
+    {
+        var n = _visuals.Count;
+        if (n == 0 || _dragVisual == null || _dragFromIndex < 0) return false;
+
+        // 目标插入位置：鼠标 X 越过了多少个图标中心（跳过被拖项本身）
+        var target = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (i == _dragFromIndex) continue;
+            if (_dragX > _visuals[i].BaseCenter) target++;
+        }
+        _dragToIndex = target;
+
+        for (var i = 0; i < n; i++)
+        {
+            var v = _visuals[i];
+            if (i == _dragFromIndex) continue;
+            // 该图标在"拿掉被拖项"后的索引，再按插入位置决定最终索引
+            var j = i > _dragFromIndex ? i - 1 : i;
+            var finalIndex = j >= target ? j + 1 : j;
+            var targetCenter = _barBaseLeft + BarPad + finalIndex * _slot + _iconSize / 2;
+            StepSpring(ref v.DragShift, ref v.DragShiftVel, targetCenter - v.BaseCenter, 34, dt);
+            v.Move.X = v.DragShift;
+            v.DotMove.X = v.DragShift;
+            v.CurScale = 1;
+            v.Scale.ScaleX = v.Scale.ScaleY = 1;
+        }
+
+        var dv = _dragVisual;
+        var follow = _dragX - dv.BaseCenter;
+        dv.Move.X = follow;
+        dv.Move.Y = -8;                       // 拿起来微微上浮
+        dv.DotMove.X = follow;
+        var targetScale = _dragOut ? 0.82 : 1.14;
+        dv.CurScale = targetScale;
+        dv.Scale.ScaleX = dv.Scale.ScaleY = targetScale;
+        dv.Host.Opacity = _dragOut ? 0.62 : 1.0;
+        return true;
+    }
+
     /// <summary>临界阻尼弹簧（解析解，任意 dt 都稳定、不过冲）。</summary>
     private static void StepSpring(ref double x, ref double v, double target, double omega, double dt)
     {
@@ -1319,8 +1388,23 @@ public partial class DockWindow : Window
         }
         var cursorSettled = !inside || Math.Abs(_mouseX!.Value - _cursorX) < 0.05;
 
-        var wrote = ApplyWave();
-        var moving = !(hoverSettled && cursorSettled);
+        var wrote = false;
+        var moving = false;
+        if (_dragging)
+        {
+            wrote = ApplyDragLayout(dt);
+            moving = true;
+        }
+        else if (_clock.Elapsed.TotalMilliseconds < _dragSettleUntil)
+        {
+            // 拖拽松手后的归位动画（WPF 动画接管 Move.X）：期间不写波浪，保持渲染循环
+            moving = true;
+        }
+        else
+        {
+            wrote = ApplyWave();
+            moving = !(hoverSettled && cursorSettled);
+        }
         _movingNow = moving;
         _wasMoving = moving;
 
@@ -1365,9 +1449,58 @@ public partial class DockWindow : Window
 
     // ---------------- 鼠标 ----------------
 
+    private void OnMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left) return;
+        var p = e.GetPosition(Bar);
+        var idx = HitIndex(p.X);
+        if (idx < 0) return;
+        // 先只"武装"：移动超过阈值才算拖拽，短按仍是点击
+        _dragEntry = _visuals[idx].Entry;
+        _dragVisual = _visuals[idx];
+        _dragArmed = true;
+        _dragging = false;
+        _dragStartP = p;
+        _dragX = p.X;
+        _dragFromIndex = idx;
+        _dragOut = false;
+    }
+
     private void OnMouseMove(object sender, MouseEventArgs e)
     {
-        _mouseX = e.GetPosition(Bar).X;
+        var p = e.GetPosition(Bar);
+
+        if (_dragArmed && !_dragging)
+        {
+            if (Math.Abs(p.X - _dragStartP.X) > DragStartDip || Math.Abs(p.Y - _dragStartP.Y) > DragStartDip)
+            {
+                _dragging = true;
+                // 捕获鼠标：拖出区在窗口上方外面，不捕获的话鼠标一离开 Dock 窗口就收不到
+                // MouseMove/ButtonUp，松手既不会移除也不会重排（拖出失效的根因）。
+                CaptureMouse();
+                // 拖拽期间冻结波浪和气泡：否则拖着的图标会被放大算法推来推去
+                _hover = 0;
+                _hoverVel = 0;
+                _hoverActive = false;
+                _mouseX = null;
+                _tipName = null;
+                _tipWant = null;
+                _tipPending = false;
+                _tipProbeX = double.NaN;
+                _tipWindow?.HideTip();
+                RunLog.AppendFly($"drag: start {_dragEntry?.Name} from={_dragFromIndex}");
+            }
+        }
+
+        if (_dragging)
+        {
+            _dragX = p.X;
+            _dragOut = p.Y < -DragOutDip;
+            EnsureFrames();
+            return;
+        }
+
+        _mouseX = p.X;
         EnsureFrames();
     }
 
@@ -1465,6 +1598,18 @@ public partial class DockWindow : Window
     private void OnMouseUp(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton != MouseButton.Left) return;
+        if (_dragging)
+        {
+            e.Handled = true;
+            FinishDrag();
+            return;
+        }
+        if (_dragArmed)
+        {
+            _dragArmed = false;
+            _dragEntry = null;
+            _dragVisual = null;
+        }
         var idx = HitIndex(e.GetPosition(Bar).X);
         if (idx < 0) return;
         e.Handled = true;
@@ -1477,6 +1622,140 @@ public partial class DockWindow : Window
         catch (Exception ex)
         {
             RunLog.AppendFly($"click ERROR {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 拖拽松手：在 Dock 内 → 重排（并固定），动画归位；在拖出区 → 缩小淡出后移除。
+    /// </summary>
+    private void FinishDrag()
+    {
+        var entry = _dragEntry;
+        var visual = _dragVisual;
+        var from = _dragFromIndex;
+        var to = _dragToIndex;
+        var outZone = _dragOut;
+
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        _dragging = false;
+        _dragArmed = false;
+        _dragEntry = null;
+        _dragVisual = null;
+        _dragOut = false;
+        if (entry == null) return;
+
+        if (outZone)
+        {
+            RunLog.AppendFly($"drag: remove {entry.Name} (out)");
+            PlayRemovePulse(visual, () => RemoveEntry(entry, persist: true));
+            return;
+        }
+
+        // 记录松手瞬间每个图标的视觉位置，重排后从旧位置平滑动画到新位置
+        var oldCenters = new Dictionary<DockEntry, double>();
+        foreach (var v in _visuals)
+            oldCenters[v.Entry] = v.BaseCenter + v.DragShift;
+
+        if (from >= 0 && from < _entries.Count)
+        {
+            _entries.RemoveAt(from);
+            var insert = Math.Clamp(to, 0, _entries.Count);
+            _entries.Insert(insert, entry);
+            RunLog.AppendFly($"drag: reorder {entry.Name} {from}->{insert}");
+        }
+        // 拖动即固定（macOS 语义：把运行中应用的图标拖一下就会留在 Dock 上）
+        entry.Pinned = true;
+        entry.Dynamic = false;
+        SavePinned();
+
+        RebuildVisuals();
+        LayoutVisuals();
+        _dragSettleUntil = _clock.Elapsed.TotalMilliseconds + 260;
+        foreach (var v in _visuals)
+        {
+            if (!oldCenters.TryGetValue(v.Entry, out var oldC)) continue;
+            var delta = oldC - v.BaseCenter;
+            if (Math.Abs(delta) < 0.5) continue;
+            v.Move.X = delta;
+            v.DotMove.X = delta;
+            var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            anim.Completed += (_, _) =>
+            {
+                v.Move.BeginAnimation(TranslateTransform.XProperty, null);
+                v.DotMove.BeginAnimation(TranslateTransform.XProperty, null);
+                v.Move.X = 0;
+                v.DotMove.X = 0;
+            };
+            v.Move.BeginAnimation(TranslateTransform.XProperty, anim);
+            v.DotMove.BeginAnimation(TranslateTransform.XProperty, anim);
+        }
+
+        _mouseX = null;
+        _hover = 0;
+        _hoverVel = 0;
+        EnsureFrames();
+    }
+
+    /// <summary>拖出移除的小动画：缩小 + 淡出，结束后再真正删除条目。</summary>
+    private void PlayRemovePulse(IconVisual? v, Action done)
+    {
+        if (v == null)
+        {
+            done();
+            return;
+        }
+        var shrink = new DoubleAnimation(0.1, TimeSpan.FromMilliseconds(170))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(170));
+        shrink.Completed += (_, _) => done();
+        v.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+        v.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+        v.Host.BeginAnimation(OpacityProperty, fade);
+    }
+
+    /// <summary>从 Dock 移除一项：固定的写配置；运行中的应用记住本次会话不再显示（退出后清空）。</summary>
+    private void RemoveEntry(DockEntry entry, bool persist)
+    {
+        if (!_entries.Remove(entry)) return;
+        if (persist)
+        {
+            if (entry.Pinned) SavePinned();
+            else if (!string.IsNullOrEmpty(entry.ExePath)) _hiddenExe.Add(entry.ExePath);
+        }
+        RebuildVisuals();
+        LayoutVisuals();
+        _mouseX = null;
+        _hover = 0;
+        _hoverVel = 0;
+        EnsureFrames();
+        RunLog.AppendFly($"dock: entry removed {entry.Name} pinned={entry.Pinned}");
+    }
+
+    /// <summary>把当前所有固定项（含顺序）写进 dock.json。</summary>
+    private void SavePinned()
+    {
+        try
+        {
+            var cfg = new DockConfig
+            {
+                Pinned = _entries.Where(e => e.Pinned).Select(e => new DockConfig.PinnedItem
+                {
+                    Path = e.LaunchTarget ?? e.ExePath ?? "",
+                    Name = e.Name,
+                    Exe = e.ExePath
+                }).ToList()
+            };
+            cfg.Save();
+            RunLog.AppendFly($"config: saved {cfg.Pinned.Count} pinned");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("config: save failed " + ex.Message);
         }
     }
 
@@ -1551,17 +1830,107 @@ public partial class DockWindow : Window
         };
         menu.Items.Add(action);
 
-        menu.Items.Add(new MenuItem { Header = "隐藏任务栏", IsEnabled = false, Visibility = Visibility.Collapsed });
+        // 固定 / 取消固定（固定项会写进 dock.json，重启后仍按这个顺序显示）
+        var pin = new MenuItem { Header = entry.Pinned ? "从 Dock 移除" : "固定到 Dock" };
+        pin.Click += (_, _) =>
+        {
+            if (entry.Pinned)
+            {
+                RemoveEntry(entry, persist: true);
+            }
+            else
+            {
+                entry.Pinned = true;
+                entry.Dynamic = false;
+                SavePinned();
+                RunLog.AppendFly($"dock: pin {entry.Name}");
+                BounceEntry(entry, 1);
+            }
+        };
+        menu.Items.Add(pin);
+
         var taskbar = new MenuItem { Header = Taskbar.IsVisible() ? "隐藏任务栏" : "显示任务栏" };
         taskbar.Click += (_, _) =>
         {
             Taskbar.SetVisible(!Taskbar.IsVisible());
             taskbar.Header = Taskbar.IsVisible() ? "隐藏任务栏" : "显示任务栏";
         };
-        menu.Items.RemoveAt(2);
         menu.Items.Add(taskbar);
 
         menu.IsOpen = true;
+    }
+
+    // ---------------- 拖入添加（从桌面/资源管理器拖 .lnk/.exe 进 Dock）----------------
+
+    private void OnDragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
+            ? DragDropEffects.Copy
+            : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void OnDrop(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
+        e.Handled = true;
+
+        var p = e.GetPosition(Bar);
+        var hit = HitIndex(p.X);
+        var insert = hit >= 0 ? hit + 1 : _entries.Count;
+        var added = 0;
+        foreach (var f in files.Take(8))
+        {
+            var ext = Path.GetExtension(f).ToLowerInvariant();
+            if (ext != ".lnk" && ext != ".exe") continue;
+            var exe = ext == ".exe" ? f : Shortcuts.ResolveTarget(f);
+            if (string.IsNullOrEmpty(exe)) continue;
+            if (_entries.Any(x => string.Equals(x.ExePath, exe, StringComparison.OrdinalIgnoreCase)))
+            {
+                // 已在 Dock：拖入只是把它移到插入点
+                var existing = _entries.First(x => string.Equals(x.ExePath, exe, StringComparison.OrdinalIgnoreCase));
+                _entries.Remove(existing);
+                insert = Math.Clamp(insert, 0, _entries.Count);
+                _entries.Insert(insert, existing);
+                insert++;
+                existing.Pinned = true;
+                existing.Dynamic = false;
+                continue;
+            }
+            var name = Path.GetFileNameWithoutExtension(f);
+            var entry = new DockEntry
+            {
+                Name = name,
+                ExePath = exe,
+                LaunchTarget = f,
+                Icon = Shortcuts.IconForPath(exe),
+                Pinned = true,
+                Dynamic = false
+            };
+            insert = Math.Clamp(insert, 0, _entries.Count);
+            _entries.Insert(insert, entry);
+            insert++;
+            added++;
+            RunLog.AppendFly($"dock: drop add {name} path={f}");
+        }
+        if (added == 0 && files.Length == 1 && Path.GetExtension(files[0]).ToLowerInvariant() is not (".lnk" or ".exe"))
+        {
+            RunLog.AppendFly($"dock: drop ignored {files[0]} (not .lnk/.exe)");
+            return;
+        }
+
+        SavePinned();
+        RebuildVisuals();
+        LayoutVisuals();
+        if (added > 0 && _entries.Count > 0)
+        {
+            var last = _entries[Math.Clamp(insert - 1, 0, _entries.Count - 1)];
+            BounceEntry(last, 2);
+        }
+        _mouseX = null;
+        _hover = 0;
+        _hoverVel = 0;
+        EnsureFrames();
     }
 
     private void QuitApp(DockEntry entry)

@@ -32,6 +32,47 @@ internal static class Shortcuts
 
     public static List<PinnedApp> LoadPinned(int max)
     {
+        // 优先用用户配置（拖拽排序 / 拖入添加 / 右键固定都写这里）
+        var cfg = DockConfig.Load();
+        if (cfg.Pinned.Count > 0)
+        {
+            var list = new List<PinnedApp>();
+            foreach (var item in cfg.Pinned.Take(max))
+            {
+                var target = string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Path)
+                    ? ResolveTarget(item.Path)
+                    : item.Exe;
+                list.Add(new PinnedApp
+                {
+                    ShortcutPath = item.Path,
+                    Name = item.Name,
+                    TargetExe = target,
+                    Icon = IconForPath(target ?? item.Path)
+                });
+            }
+            return list;
+        }
+
+        // 首次运行：扫描桌面/开始菜单初始化，并把结果写成配置（之后用户怎么改都持久）
+        var scanned = ScanPreferred(max);
+        if (scanned.Count > 0)
+        {
+            var save = new DockConfig
+            {
+                Pinned = scanned.Select(p => new DockConfig.PinnedItem
+                {
+                    Path = p.ShortcutPath,
+                    Name = p.Name,
+                    Exe = p.TargetExe
+                }).ToList()
+            };
+            save.Save();
+        }
+        return scanned;
+    }
+
+    private static List<PinnedApp> ScanPreferred(int max)
+    {
         var found = Scan();
         var ordered = new List<string>();
 
