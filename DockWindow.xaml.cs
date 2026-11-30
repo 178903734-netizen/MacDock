@@ -25,6 +25,8 @@ public partial class DockWindow : Window
     private const double InfluenceSlots = 3.0;       // 钟形曲线半径（单位：图标槽宽）。3.0 时邻居≈+75%、隔一个≈+25%，和 macOS 一致
     private const double BarCapDip = 24;             // 底座圆角段宽度（圆角半径 18 + 描边余量）
     private const double CursorTau = 0.018;          // 光标跟随的平滑时间常数（秒）：只用来滤掉鼠标抖动
+    private const double TipDelay = 0.05;            // 光标停稳多久后才显示/切换气泡（秒）
+    private const int HookUiTimeoutMs = 200;         // 钩子线程等 UI 线程做"要不要拦这次点击"的最长时间
     private const double MinFrameInterval = 0.012;   // 渲染回调的最小间隔（秒），更短的连发回调直接跳过
     private const double HoverOmega = 26;            // 放大量 0↔1 的临界阻尼弹簧频率（rad/s），约 0.18s 到 95%
     private const double BarWidthRatio = 0.45;       // 条宽上限占屏宽比例，超出就按比例缩小图标
@@ -53,7 +55,6 @@ public partial class DockWindow : Window
     private double _barBaseLeft, _barBaseRight;   // 静止时底座左右边界（窗口坐标）
     private double _bgDpi = 1;
     private int _bgCapPx, _bgLeftPx = int.MinValue, _bgRightPx = int.MinValue;
-    private bool _mouseDirty;
     private int _fpsFrames;
     private double _fpsMark;
     private double _fpsLast;
@@ -77,6 +78,13 @@ public partial class DockWindow : Window
     private double _lastTipX = -9999, _lastTipY = -9999;
     private double _lastRender;
     private bool _movingNow;
+    private bool _wasMoving;                 // 上一帧是否在动（只按"动画进行中"的间隔算卡顿）
+    private string? _tipWant;                // 光标此刻最近的图标名（气泡的"目标"：稳定一小会儿才真正显示）
+    private double _tipWantSince;
+    private double _tipProbeX = double.NaN;
+    private bool _tipPending;                // 气泡正在等光标停稳/波浪收敛：此时不能停帧
+    private int _hitchCount;                 // 本秒内渲染帧间隔 >25ms 的次数（fps.log 里的 hitches）
+    private System.Windows.Threading.Dispatcher? _hookDispatcher;   // 鼠标钩子所在线程的 Dispatcher
 
     private sealed class DockEntry
     {
@@ -123,6 +131,7 @@ public partial class DockWindow : Window
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _tipWindow = new TipWindow();
+        _tipWindow.Warmup();     // 首次 Show() 的建窗/建渲染面要几十毫秒，放到启动时做，别落在第一次悬停的动画里
         FlyLayer.EnsureHost();   // 切片版兜底，预热避免首次卡顿
         EnsureDCompFly();        // DComp 替身层（主用）
         BuildFromScratch();
@@ -184,6 +193,7 @@ public partial class DockWindow : Window
         if (_winEventHook != IntPtr.Zero) Native.UnhookWinEvent(_winEventHook);
         if (_alertHook != IntPtr.Zero) Native.UnhookWinEvent(_alertHook);
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
+        _hookDispatcher?.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Normal);
         Taskbar.EnsureVisible();
     }
 
@@ -273,10 +283,16 @@ public partial class DockWindow : Window
         try
         {
             var exclude = _hwnd;
+            // 前台窗口快照 = 对整个窗口做一次屏幕 BitBlt（4K 全屏窗口约 30MB）。它虽然在工作线程里跑，
+            // 但屏幕 BitBlt 要让 DWM 现出一份桌面拷贝，期间整个桌面的合成都会被拖住——
+            // 每 1.5s 一次，正好撞上悬停 Dock 时的波浪动画，就是那种"隔一会儿卡一下"。
+            // 所以只在 Dock 完全空闲（没悬停、没任何动画）时才抓；悬停期间跳过，下一个空闲周期补上。
+            var allowSnapshot = _mouseX == null && _hover < 0.001 && !_movingNow
+                                && !_animLayerBusy && !_busyMinAnim && !_busyRestoring;
             var cached = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
             var (windows, icons) = await Task.Run(() =>
             {
-                RunningApps.RefreshForegroundSnapshot(exclude);
+                if (allowSnapshot) RunningApps.RefreshForegroundSnapshot(exclude);
                 var list = RunningApps.Enumerate(exclude);
                 var missing = list.Select(w => w.ExePath)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -713,6 +729,7 @@ public partial class DockWindow : Window
         _fpsFrames = 0;
         _costSum = 0;
         _dtMax = 0;
+        _hitchCount = 0;
         CompositionTarget.Rendering += OnFrame;
         _renderingHooked = true;
         // 窗口静止时 WPF 不会主动渲染，Rendering 也就不回调；先强制失效一次把渲染循环拉起来
@@ -723,27 +740,8 @@ public partial class DockWindow : Window
     {
         var frameStart = _clock.Elapsed.TotalSeconds;
         var now = frameStart;
-        var cbDt = Math.Min(0.06, Math.Max(0.001, now - _lastFrame));
         _lastFrame = now;
-
-        _fpsFrames++;
-        if (now - _fpsMark >= 1.0)
-        {
-            _fpsLast = _fpsFrames / (now - _fpsMark);
-            AppendFps(_fpsLast, _costSum / Math.Max(1, _fpsFrames), _dtMax);
-            _fpsFrames = 0;
-            _costSum = 0;
-            _dtMax = 0;
-            _fpsMark = now;
-        }
-        if (cbDt > _dtMax) _dtMax = cbDt;
-
-        // 鼠标位置每帧只处理一次，避免 500Hz 的 MouseMove 反复重算/重绘
-        if (_mouseDirty)
-        {
-            _mouseDirty = false;
-            UpdateTip();
-        }
+        // 鼠标位置每帧只读一次最新值（_mouseX），不逐个处理 500Hz 的 MouseMove
 
         // 屏幕只有 60Hz，WPF 的 Rendering 回调偶尔会连着触发（同一个刷新周期内多次），多出来的帧纯属浪费。
         // 阈值必须小于"回调的正常间隔"：旧值 15.5ms 大于 71Hz 回调的间隔（≈14ms），
@@ -751,8 +749,12 @@ public partial class DockWindow : Window
         // 12ms 只会挡掉真正的连发（<12ms），不会误伤 60~80Hz 的正常节奏。
         if (now - _lastRender < MinFrameInterval)
         {
-            // 早退时也要能停下来，否则空转
-            if (!_movingNow && _tipName == null)
+            // 早退时也要能停下来，否则空转。
+            // 判据必须是"现在到底有没有活要干"，不能用 _movingNow/_tipPending 这些上一帧的旧值：
+            // EnsureFrames() 刚把 _lastRender 设成"现在"，下一帧回调往往只差 1ms 就撞上限帧，
+            // 此时 _movingNow 还是 false、_tipWant/_tipName 都还是空 —— 用旧值判断会把渲染循环
+            // 在波浪开始之前就摘掉（动画再也不动）。所以只要光标还在 Dock 里、或气泡有活、或还在动，就留着。
+            if (_mouseX == null && !_movingNow && _tipName == null && !_tipPending)
             {
                 CompositionTarget.Rendering -= OnFrame;
                 _renderingHooked = false;
@@ -763,8 +765,30 @@ public partial class DockWindow : Window
         // 动画步长必须是"距离上一次真正渲染"的时间。
         // 旧版用的是"距离上一次回调"：回调 71Hz 而每隔一次被限帧丢掉时，真正渲染的那一帧
         // 只拿到半个步长（约 14ms 而不是 28ms），整个动画实际上只有设计速度的一半，手感发黏。
-        var dt = Math.Min(0.06, Math.Max(0.001, now - _lastRender));
+        var gap = now - _lastRender;
+        var dt = Math.Min(0.06, Math.Max(0.001, gap));
         _lastRender = now;
+
+        // 统计"真正渲染的帧"：回调数不等于渲染数。记录最大帧间隔和 >25ms 的卡顿次数，
+        // 这两个数才是"流不流畅"的真实指标（平均 fps 再高，隔一会儿一个 60ms 的大间隔照样卡）。
+        // 只统计"上一帧还在动"的间隔：波浪收敛后循环会留着等气泡，期间 WPF 没有可画的东西，
+        // 那种长间隔是"本来就没东西可画"，算进 hitches 会把数字搅浑。
+        _fpsFrames++;
+        if (_wasMoving)
+        {
+            if (gap > _dtMax) _dtMax = gap;
+            if (gap > 0.025) _hitchCount++;
+        }
+        if (now - _fpsMark >= 1.0)
+        {
+            _fpsLast = _fpsFrames / (now - _fpsMark);
+            AppendFps(_fpsLast, _costSum / Math.Max(1, _fpsFrames), _dtMax, _hitchCount);
+            _fpsFrames = 0;
+            _costSum = 0;
+            _dtMax = 0;
+            _hitchCount = 0;
+            _fpsMark = now;
+        }
 
         // ---- 光标 + 放大量 ----
         var inside = _mouseX.HasValue;
@@ -803,16 +827,19 @@ public partial class DockWindow : Window
         var wrote = ApplyWave();
         var moving = !(hoverSettled && cursorSettled);
         _movingNow = moving;
+        _wasMoving = moving;
 
         // WPF 只有在有东西变了才会再回调 Rendering。动画还没收敛但这一帧恰好没有任何属性被写
         //（变化量都低于写入阈值）时，手动推一把，免得循环停在半路。
         if (moving && !wrote) Bar.InvalidateVisual();
 
-        // 气泡是独立的分层窗口，每移动一次就要一次 UpdateLayeredWindow；
-        // 动画期间不动它，等图标收敛后再校正位置（视觉上只是气泡晚几十毫秒归位）。
+        // 气泡是独立的分层窗口，每移动/改字一次就要重绘一次。只在光标停稳、波浪收敛后才切换，
+        // 扫过一排图标时不去折腾它（以前每掠过一个图标间隙就 Hide()+Show() 一次，一路扫过去就是一串卡顿）。
+        UpdateTip(now);
+        _tipPending = _mouseX.HasValue && _tipWant != _tipName;
         if (_tipName != null && !moving) PositionTip();
 
-        if (!moving && _tipName == null)
+        if (!moving && _tipName == null && !_tipPending)
         {
             CompositionTarget.Rendering -= OnFrame;
             _renderingHooked = false;
@@ -821,18 +848,24 @@ public partial class DockWindow : Window
         _costSum += _clock.Elapsed.TotalSeconds - frameStart;
     }
 
-    private void AppendFps(double fps, double costAvg, double dtMax)
+    private void AppendFps(double fps, double costAvg, double maxGap, int hitches)
     {
-        try
+        var line = $"renderedFps={fps:0.0} costMs={costAvg * 1000:0.0} maxGapMs={maxGap * 1000:0.0} " +
+                   $"hitches(>25ms)={hitches} at={DateTime.Now:HH:mm:ss}{Environment.NewLine}";
+        // 磁盘写交给线程池：以前在 UI 线程同步 AppendAllText，每秒一次，
+        // 杀毒软件/索引服务介入时一次能卡 10ms 以上，正好落在动画帧里。
+        Task.Run(() =>
         {
-            Directory.CreateDirectory(RunLog.Dir);
-            File.AppendAllText(Path.Combine(RunLog.Dir, "fps.log"),
-                $"fps={fps:0.0} costMs={costAvg * 1000:0.0} dtMaxMs={dtMax * 1000:0.0} at={DateTime.Now:HH:mm:ss}{Environment.NewLine}");
-        }
-        catch
-        {
-            // 统计失败不影响运行
-        }
+            try
+            {
+                Directory.CreateDirectory(RunLog.Dir);
+                File.AppendAllText(Path.Combine(RunLog.Dir, "fps.log"), line);
+            }
+            catch
+            {
+                // 统计失败不影响运行
+            }
+        });
     }
 
     // ---------------- 鼠标 ----------------
@@ -840,31 +873,65 @@ public partial class DockWindow : Window
     private void OnMouseMove(object sender, MouseEventArgs e)
     {
         _mouseX = e.GetPosition(Bar).X;
-        _mouseDirty = true;
         EnsureFrames();
     }
 
-    private void UpdateTip()
+    /// <summary>
+    /// 气泡状态机（每个渲染帧调用一次）。目标 = 光标最近的图标（间隙里也算，不再因为掠过 10px 的缝隙而消失）。
+    /// 目标变了：旧气泡立刻收起；光标停稳 TipDelay 且波浪收敛后，才在新图标上方显示。
+    /// 气泡是独立的分层窗口，改字 + 移动都会让 WPF 整窗重绘 + UpdateLayeredWindow，
+    /// 所以绝不在光标扫动、图标还在变大变小的时候去动它。
+    /// </summary>
+    private void UpdateTip(double now)
     {
-        var idx = _mouseX == null ? -1 : HitIndex(_mouseX.Value);
-        var name = idx >= 0 ? _visuals[idx].Entry.Name : null;
-        if (name == _tipName) return;
+        if (_mouseX == null) return;     // 离开 Dock 由 OnMouseLeave 处理
+        var mx = _mouseX.Value;
+        var idx = HitIndex(mx, loose: true);
+        var want = idx >= 0 ? _visuals[idx].Entry.Name : null;
 
-        _tipName = name;
-        if (name == null) _tipWindow?.HideTip();
-        else PositionTip();
+        // 光标离开上次采样点超过 3px，或目标换了 → 重新计时（"停稳"的定义）
+        if (double.IsNaN(_tipProbeX) || Math.Abs(mx - _tipProbeX) > 3 || want != _tipWant)
+        {
+            _tipProbeX = mx;
+            _tipWant = want;
+            _tipWantSince = now;
+        }
+
+        if (want == _tipName) return;
+
+        // 目标换了：旧气泡马上收起，免得它挂在旧图标上方。收起 = 停放到屏幕外，只是一次移动，不再 Hide()/Show()。
+        if (_tipName != null)
+        {
+            _tipName = null;
+            _tipWindow?.HideTip();
+            _lastTipX = _lastTipY = -9999;      // 否则回到同一个位置时"位置没变"的去重会让它再也出不来
+        }
+
+        if (want == null) return;
+        // "波浪够稳了"的判据比 _movingNow 宽松：放大量到 95%（图标位置误差 <2px，正好是 PositionTip 的去重阈值）、
+        // 平滑光标追上真实光标（<1px）即可。用 _movingNow（要到 99.95% 才算停）会让气泡晚 ~200ms 才出现。
+        var waveBusy = Math.Abs(1 - _hover) > 0.05 || Math.Abs(mx - _cursorX) > 1.0;
+        if (now - _tipWantSince < TipDelay || waveBusy) return;
+
+        _tipName = want;
+        PositionTip();
     }
 
     private void OnMouseLeave(object sender, MouseEventArgs e)
     {
         _mouseX = null;
-        _mouseDirty = false;
         _tipName = null;
+        _tipWant = null;
+        _tipProbeX = double.NaN;
+        _tipPending = false;
+        _lastTipX = _lastTipY = -9999;
         _tipWindow?.HideTip();
         EnsureFrames();     // 放大量要在后续帧里缓缓回落到 0
     }
 
-    private int HitIndex(double xInBar)
+    /// <param name="loose">true=按"整个槽位"判定（图标 + 两侧各半个间隙），用于气泡：光标掠过缝隙时仍算在邻近图标上。
+    /// 点击/右键仍用严格命中（false），点在缝隙里不会误触发。</param>
+    private int HitIndex(double xInBar, bool loose = false)
     {
         var best = -1;
         var bestDist = double.MaxValue;
@@ -872,7 +939,7 @@ public partial class DockWindow : Window
         {
             var v = _visuals[i];
             var center = v.BaseCenter + v.CurOffset;
-            var half = _iconSize * v.CurScale / 2;
+            var half = (_iconSize + (loose ? _gap : 0)) * v.CurScale / 2;
             var d = Math.Abs(xInBar - center);
             if (d <= half && d < bestDist)
             {
@@ -886,7 +953,7 @@ public partial class DockWindow : Window
     private void PositionTip()
     {
         if (_tipWindow == null || _mouseX == null) return;
-        var idx = HitIndex(_mouseX.Value);
+        var idx = HitIndex(_mouseX.Value, loose: true);
         if (idx < 0) return;
         var v = _visuals[idx];
         var centerX = Left + v.BaseCenter + v.CurOffset;
@@ -1768,37 +1835,92 @@ public partial class DockWindow : Window
     /// 拦不到的情况（Win+D、程序自己最小化、窗口没响应 WM_NCHITTEST）一律不补替身，
     /// 让系统那一次动画播完——宁可没有 genie，也不要两次动画叠位置错。
     /// </summary>
+    /// <summary>
+    /// WH_MOUSE_LL 是系统级钩子：系统里【每一个】鼠标事件（含每次移动）都要先交给安装它的线程处理完、
+    /// 钩子返回后才会继续派发。装在 UI 线程上，意味着 UI 线程一忙（动画每一帧都在忙），
+    /// 全系统的鼠标移动就要排队等它——悬停 Dock 时指针本身和波浪一起发涩。
+    /// 所以钩子放到专用线程（自带 Dispatcher 消息循环）：
+    ///   · 鼠标移动等海量事件在这个线程里直接放行，完全不碰 UI 线程；
+    ///   · 只有真正的左键按下/抬起才同步问一次 UI 线程"要不要拦"（那部分逻辑要读 _entries / WPF 对象，必须在 UI 线程）。
+    /// </summary>
     private void InstallMouseHook()
     {
-        // 钩子回调必须在安装它的线程上：用隐藏消息窗口线程承载
         _llMouseProc = OnLowLevelMouse;
-        _llMouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, _llMouseProc,
-            Native.GetModuleHandleW(null), 0);
-        RunLog.AppendFly($"minhook installed={_llMouseHook != IntPtr.Zero} err={Marshal.GetLastWin32Error()}");
+        var ready = new ManualResetEventSlim(false);   // 刻意不 Dispose：超时后线程仍可能 Set，Dispose 了会抛异常
+        var thread = new Thread(() =>
+        {
+            var ok = false;
+            try
+            {
+                _hookDispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+                _llMouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, _llMouseProc,
+                    Native.GetModuleHandleW(null), 0);
+                ok = _llMouseHook != IntPtr.Zero;
+                RunLog.AppendFly($"minhook installed={ok} thread=dedicated err={Marshal.GetLastWin32Error()}");
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly("minhook install failed: " + ex.Message);
+            }
+            finally
+            {
+                ready.Set();
+            }
+
+            // 消息循环：LL 钩子的回调是通过安装线程的消息队列派发的，没有它钩子根本不会被调用
+            if (ok) System.Windows.Threading.Dispatcher.Run();
+        })
+        {
+            IsBackground = true,
+            Name = "MacDock.MouseHook"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        ready.Wait(2000);
     }
 
     private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        // 忙碌（替身层被最小化/还原动画占用）时不拦：放行给系统走默认行为。
+        // 注意：这里跑在钩子线程上。忙碌（替身层被最小化/还原动画占用）时不拦：放行给系统走默认行为。
         // 拦下却播不了动画 → 点击被吃掉、窗口没反应。
         if (nCode == 0 && !_busyRestoring && !_animLayerBusy)
         {
             var msg = (uint)wParam;
             if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_LBUTTONUP)
             {
+                // lParam 只在回调期间有效：先把结构拷出来，再跨线程用
                 var data = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
-                var injected = (data.flags & Native.LLMHF_INJECTED) != 0;
-                // 只拦真实鼠标；自检模式的合成事件（SendInput）显式放行
-                if (!injected || AllowInjectedForTest)
+                var swallow = false;
+                try
                 {
-                    if (msg == Native.WM_LBUTTONDOWN && OnLlButtonDown(data.pt.X, data.pt.Y))
-                        return new IntPtr(1);   // 吞掉 down：窗口收不到这次点击，最小化时机由动画接管
-                    if (msg == Native.WM_LBUTTONUP && OnLlButtonUp(data.pt.X, data.pt.Y))
-                        return new IntPtr(1);
+                    var op = Dispatcher.InvokeAsync<bool>(() => DecideSwallow(msg, data),
+                        System.Windows.Threading.DispatcherPriority.Send);
+                    if (op.Wait(TimeSpan.FromMilliseconds(HookUiTimeoutMs))
+                        == System.Windows.Threading.DispatcherOperationStatus.Completed)
+                        swallow = op.Result;
+                    else
+                        op.Abort();     // UI 线程太忙：放行这次点击（系统自带动画照常），别把全系统输入拖住
                 }
+                catch
+                {
+                    // 出任何问题都放行，绝不能因为钩子异常吃掉用户的点击
+                }
+                if (swallow) return new IntPtr(1);   // 吞掉：窗口收不到这次点击，最小化时机由动画接管
             }
         }
         return Native.CallNextHookEx(_llMouseHook, nCode, wParam, lParam);
+    }
+
+    /// <summary>UI 线程上执行：这次左键按下/抬起要不要拦（原来 OnLowLevelMouse 里的判断，逻辑不变）。</summary>
+    private bool DecideSwallow(uint msg, Native.MSLLHOOKSTRUCT data)
+    {
+        if (_busyRestoring || _animLayerBusy) return false;
+        var injected = (data.flags & Native.LLMHF_INJECTED) != 0;
+        // 只拦真实鼠标；自检模式的合成事件（SendInput）显式放行
+        if (injected && !AllowInjectedForTest) return false;
+        if (msg == Native.WM_LBUTTONDOWN) return OnLlButtonDown(data.pt.X, data.pt.Y);
+        if (msg == Native.WM_LBUTTONUP) return OnLlButtonUp(data.pt.X, data.pt.Y);
+        return false;
     }
 
     /// <summary>自检模式放行 SendInput 合成点击（LLMHF_INJECTED），供 --test-minimize 走拦截路径。</summary>

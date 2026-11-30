@@ -54,6 +54,25 @@ internal sealed class TipWindow : Window
         };
     }
 
+    private const double ParkPos = -32000;
+    private bool _parked = true;
+
+    /// <summary>启动时预热：先在屏幕外 Show 一次，把建窗口/建分层渲染面的开销提前付掉。</summary>
+    public void Warmup()
+    {
+        try
+        {
+            Left = ParkPos;
+            Top = ParkPos;
+            Show();
+            _parked = true;
+        }
+        catch
+        {
+            // 预热失败不影响功能，退化成第一次悬停时才 Show
+        }
+    }
+
     public void ShowTip(string name, double centerXDip, double bottomYDip)
     {
         if (_text.Text != name)
@@ -69,10 +88,18 @@ internal sealed class TipWindow : Window
         Left = Math.Round(centerXDip - w / 2);
         Top = Math.Round(bottomYDip - h);
         if (!IsVisible) Show();
+        _parked = false;
     }
 
+    /// <summary>
+    /// "隐藏"= 停放到屏幕外，窗口一直保持 Show 状态。
+    /// Hide()/Show() 每次都要拆建分层窗口的渲染面（几 ms），而且 DWM 会闪一下；停放只是一次位置移动。
+    /// </summary>
     public void HideTip()
     {
-        if (IsVisible) Hide();
+        if (_parked || !IsVisible) return;
+        _parked = true;
+        Left = ParkPos;
+        Top = ParkPos;
     }
 }

@@ -1,26 +1,8 @@
-# ---- 构建产物 ----
 bin/
 obj/
 publish/
-release/
-*.pdb
-
-# ---- 历史源码快照 / 打包 ----
-*.zip
-
-# ---- 截图与诊断输出 ----
-_shots/
 shots/
-flyframes/
-minframes.png
-
-# ---- Mini-Code 工作目录（会话记录/工具结果，绝不入库）----
-.mini-code/
-.mini-code-backups/
-.mini-code/
-
-# ---- IDE / 本机 ----
-.vs/
-*.user
-*.suo
-*.DotSettings.user
+_shots/
+*.zip
+*.png
+*.old.txt
