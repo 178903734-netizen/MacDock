@@ -9,6 +9,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using System.Windows.Interop;
 using System.Windows.Threading;
 
 namespace MacDockPrototype;
@@ -144,20 +145,14 @@ public partial class DockWindow : Window
         InstallMinimizeHook();
         InstallMouseHook();
 
-        // 任务栏由 Dock 接管：先让 Dock 画出来再隐藏，避免桌面短暂全空
-        DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromMilliseconds(700) };
-        hideTimer.Tick += (_, _) =>
+        // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来
+        DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+        startTimer.Tick += (_, _) =>
         {
-            hideTimer.Stop();
-            if (Taskbar.IsVisible())
-            {
-                Taskbar.SetVisible(false);
-                Taskbar.StartGuard();
-                UpdateTaskbarMenuText();
-            }
-            PlaceAtScreenBottom();
+            startTimer.Stop();
+            _ = PlayStartupSequenceAsync();
         };
-        hideTimer.Start();
+        startTimer.Start();
     }
 
     /// <summary>
@@ -203,6 +198,165 @@ public partial class DockWindow : Window
         var screenH = SystemParameters.PrimaryScreenHeight;
         Left = Math.Round((screenW - Width) / 2);
         Top = Math.Round(screenH - Height);
+    }
+
+    // ---------------- 启动/退出序列（任务栏滑出 + Dock 浮入）----------------
+
+    /// <summary>
+    /// 启动序列：Dock 先藏到屏幕下方 → 截任务栏 → 截图替身盖住任务栏 → 隐藏真任务栏 →
+    /// 替身下滑 + Dock 上浮同时进行 → 替身关闭。退出序列是它的逆过程（见 PlayExitSequence）。
+    /// </summary>
+    private async Task PlayStartupSequenceAsync()
+    {
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            if (dpi <= 0) dpi = 1;
+
+            var screenH = SystemParameters.PrimaryScreenHeight;
+            var targetTop = Top;
+
+            // 1. 先把 Dock 移出屏幕，这样待会儿截图里不会拍进 Dock 自己
+            _sliding = true;
+            Top = screenH;
+            await Task.Delay(120);
+
+            // 2. 截图任务栏（此刻还可见）
+            var bar = Taskbar.FindBar();
+            var barRect = bar != IntPtr.Zero ? RunningApps.WindowRectPx(bar) : null;
+            // 只对底部任务栏做滑动；顶部/侧边任务栏滑出屏幕的方向不对，直接切更自然
+            var bottomBar = barRect != null && barRect.Value.Top > screenH * 0.5;
+            if (barRect != null)
+            {
+                _taskbarRectPx = barRect.Value;
+                _taskbarShot = RunningApps.CaptureScreen(barRect.Value);
+            }
+
+            // 3. 截图替身先盖上，再隐藏真任务栏：桌面不会空一帧
+            if (bottomBar && _taskbarShot != null)
+            {
+                _taskbarGhost = new TaskbarGhostWindow(_taskbarShot, _taskbarRectPx, dpi);
+                _taskbarGhost.Show();
+                BringSelfToFront();     // Dock 保持在替身之上：任务栏从 Dock 后面滑下去
+            }
+
+            if (Taskbar.IsVisible())
+            {
+                Taskbar.SetVisible(false);
+                Taskbar.StartGuard();
+                UpdateTaskbarMenuText();
+            }
+
+            // 4. 双动画
+            if (_taskbarGhost != null)
+            {
+                var ghost = _taskbarGhost;
+                AnimateSlide(ghost, ghost.Top, screenH, SlideMs, () =>
+                {
+                    try { ghost.Close(); } catch { }
+                    if (ReferenceEquals(_taskbarGhost, ghost)) _taskbarGhost = null;
+                });
+            }
+            AnimateSlide(this, screenH, targetTop, SlideMs + 40, () =>
+            {
+                _sliding = false;
+                PlaceAtScreenBottom();
+            });
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("dock: startup sequence failed " + ex.Message);
+            _sliding = false;
+            PlaceAtScreenBottom();
+        }
+    }
+
+    /// <summary>退出序列：Dock 沉下去 + 任务栏替身从下方升回原位 → 显示真任务栏 → 关闭。</summary>
+    private void PlayExitSequence()
+    {
+        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (dpi <= 0) dpi = 1;
+        var screenH = SystemParameters.PrimaryScreenHeight;
+
+        // 任务栏替身用启动时缓存的截图（运行期间任务栏一直是隐藏的，无法现拍）
+        TaskbarGhostWindow? ghost = null;
+        if (_taskbarShot != null && _taskbarRectPx.Width > 0)
+        {
+            ghost = new TaskbarGhostWindow(_taskbarShot, _taskbarRectPx, dpi);
+            ghost.Top = screenH;
+            ghost.Show();
+            BringSelfToFront();
+        }
+
+        _sliding = true;
+        AnimateSlide(this, Top, screenH, SlideMs);
+
+        if (ghost != null)
+        {
+            var g = ghost;
+            var ghostTarget = _taskbarRectPx.Top / dpi;
+            AnimateSlide(g, screenH, ghostTarget, SlideMs, () =>
+            {
+                Taskbar.SetVisible(true);      // 真任务栏在替身下面瞬间就位
+                try { g.Close(); } catch { }
+                _sliding = false;
+                Close();
+            });
+        }
+        else
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(SlideMs) };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                Taskbar.SetVisible(true);
+                _sliding = false;
+                Close();
+            };
+            timer.Start();
+        }
+    }
+
+    /// <summary>窗口从 fromTop 滑到 toTop（DIP），ease-out 收尾；窗口整体移动只能改 Top。</summary>
+    private void AnimateSlide(Window w, double fromTop, double toTop, double durationMs, Action? done = null)
+    {
+        if (Math.Abs(fromTop - toTop) < 0.5)
+        {
+            try { w.Top = toTop; } catch { }
+            done?.Invoke();
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        try { w.Top = fromTop; } catch { }
+        timer.Tick += (_, _) =>
+        {
+            var t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
+            var e = 1 - Math.Pow(1 - t, 3);
+            try { w.Top = fromTop + (toTop - fromTop) * e; } catch { }
+            if (t >= 1)
+            {
+                timer.Stop();
+                done?.Invoke();
+            }
+        };
+        timer.Start();
+    }
+
+    /// <summary>把 Dock 窗口重新提到 Topmost 组最前面（替身 Show 之后调用）。</summary>
+    private void BringSelfToFront()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            // HWND_TOPMOST + SWP_NOSIZE | SWP_NOMOVE
+            Native.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002);
+        }
+        catch
+        {
+            // 提不到最前不影响功能
+        }
     }
 
     // ---------------- 应用条目 ----------------
@@ -450,7 +604,7 @@ public partial class DockWindow : Window
         if (Math.Abs(Width - newWidth) > 0.5)
         {
             Width = newWidth;
-            PlaceAtScreenBottom();
+            if (!_sliding) PlaceAtScreenBottom();
         }
 
         IconCanvas.Width = newWidth;
@@ -1690,6 +1844,14 @@ public partial class DockWindow : Window
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
     private Rect _claimRectPx;   // 认领时窗口的屏幕矩形（up 时用它判断窗口有没有被拖动）
 
+    // 启动/退出序列：任务栏截图替身 + Dock 滑动
+    private TaskbarGhostWindow? _taskbarGhost;
+    private BitmapSource? _taskbarShot;      // 启动时缓存的截图（退出时复用，任务栏已隐藏无法再截）
+    private Rect _taskbarRectPx;
+    private bool _sliding;                   // 滑动中：LayoutVisuals 不要重置 Top
+    private bool _exiting;
+    private const double SlideMs = 380;
+
     private void InstallMinimizeHook()
     {
         _winEventProc = OnWinEvent;
@@ -2404,6 +2566,8 @@ public partial class DockWindow : Window
 
     private void OnExitClick(object sender, RoutedEventArgs e)
     {
-        Close();
+        if (_exiting) return;
+        _exiting = true;
+        PlayExitSequence();
     }
 }
