@@ -43,8 +43,14 @@ internal static class Native
 
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;  // 前台窗口变了（切应用 / 切虚拟桌面都会来一发）
     public const uint EVENT_SYSTEM_ALERT = 0x0002;      // 应用请求用户注意（闪窗/来消息常用它）
+    public const uint EVENT_OBJECT_CREATE = 0x8000;     // 顶层窗口创建
+    public const uint EVENT_OBJECT_DESTROY = 0x8001;    // …销毁
+    public const uint EVENT_OBJECT_SHOW = 0x8002;       // …显示（应用启动/从托盘出来）
+    public const uint EVENT_OBJECT_HIDE = 0x8003;       // …隐藏（关窗/缩到托盘）
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;  // 自己窗口的事件不用来回回调（省一次跨进程调用）
 
     // ---- 最大化按钮点击拦截 ----
     public const int WM_NCHITTEST = 0x0084;

@@ -183,6 +183,9 @@ float4 PSMain(VSOut i) : SV_Target
             className, "", WS_POPUP, 0, 0, w, h, IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
         if (_hwnd == IntPtr.Zero)
             RunLog.AppendFly($"dcomp: CreateWindowEx failed err={Marshal.GetLastWin32Error()}");
+        else
+            // 虚拟桌面：替身层宿主也要跟着 Dock 走，否则切完桌面播还原动画时画面落在旧桌面上
+            try { VirtualDesktop.RegisterHandle(_hwnd); } catch { /* 跟随失败不影响动画 */ }
     }
 
     private IntPtr OnWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)

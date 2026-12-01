@@ -242,6 +242,9 @@ internal sealed class MenuBarWindow : Window
         _notifTimer.Start();
         ApplyMode(BarMode.Plain);
 
+        // 虚拟桌面：顶栏也要跟着当前桌面走（它和 Dock 是两个窗口，各自都会被系统"留在"创建它的桌面上）
+        VirtualDesktop.Register(this);
+
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => UpdateClock();
         timer.Start();
@@ -370,6 +373,8 @@ internal sealed class MenuBarWindow : Window
         Native.EnumWindows((h, _) =>
         {
             if (!Native.IsWindowVisible(h) || Native.GetWindowTextLength(h) == 0) return true;
+            // 虚拟桌面：别的桌面上开着的应用不该出现在当前顶栏的"后台应用"面板里
+            if (!VirtualDesktop.IsWindowOnCurrentDesktop(h)) return true;
             Native.GetWindowThreadProcessId(h, out var pid);
             if (pid == self) return true;
             try

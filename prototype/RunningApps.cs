@@ -91,6 +91,10 @@ internal static class RunningApps
                     && cloaked != 0)
                     return true;
 
+                // 虚拟桌面：只收"现在这个桌面"上的窗口。别的桌面上开着的应用不该出现在当前 Dock 上
+                // （它们有的不是 cloaked —— 最小化窗口、部分自绘窗口 —— 光靠上面的 cloak 判断挡不住）。
+                if (!VirtualDesktop.IsWindowOnCurrentDesktop(h)) return true;
+
                 Native.GetWindowThreadProcessId(h, out var pid);
                 if (pid == 0) return true;
                 var path = Native.GetProcessPath(pid);

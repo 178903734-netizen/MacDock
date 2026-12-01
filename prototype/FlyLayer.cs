@@ -92,6 +92,10 @@ internal static class FlyLayer
         {
             // 预热失败不影响后续动画
         }
+
+        // 虚拟桌面：这个宿主窗口是在启动那一刻的桌面上建的，跟着 Dock 一起搬到当前桌面，
+        // 否则切完桌面播还原动画时，替身层还在旧桌面上（用户看不到动画）。
+        try { VirtualDesktop.Register(_win); } catch { /* 跟随失败不影响动画 */ }
     }
 
     /// <summary>

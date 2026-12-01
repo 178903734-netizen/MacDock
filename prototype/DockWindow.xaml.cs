@@ -48,12 +48,30 @@ public partial class DockWindow : Window
     // 底座单侧最多向外撑开 (PeakScale-1)*Influence/2；窗口左右各留这么多透明空间（透明像素点击穿透，不挡桌面）
     private double SideRoom => Math.Ceiling((_peakScale - 1) * Influence * 0.5) + 8;
     private const int MaxPinned = 11;
-    private const int MaxEntries = 26;               // 总图标上限；名额满时先挤掉未运行的固定项
+    private const int MaxEntries = 26;               // 总图标上限；名额满时先挤掉最右边（最晚出现）的运行中应用
 
     private readonly List<DockEntry> _entries = new();
     private readonly List<IconVisual> _visuals = new();
     private readonly Dictionary<string, ImageSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(1.5) };
+    // 兜底轮询：应用增减现在由 WinEvent 事件驱动（InstallAppsHook），这里只防漏事件、
+    // 并顺便做缩略图预热和"被 shell 挪走位置"的校正，所以从 1.5s 放到 4s。
+    private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+
+    // ---- 虚拟桌面（Dock 跟着当前桌面走；见 VirtualDesktop） ----
+    // 固定区（启动台 + 固定应用 + 废纸篓）的底座宽度：窗口按它居中定位，
+    // 运行中应用的增减只往右边长，固定图标一个像素都不动。
+    private double _anchorBarWidth;
+    // 动态图标按"第一次出现"的序号排队：应用退出再启动、切桌面来回，都回到原来的位置，不插到末尾。
+    private readonly Dictionary<string, long> _exeSeenOrder = new(StringComparer.OrdinalIgnoreCase);
+    private long _exeSeq;
+    private readonly List<DockEntry> _fadingOut = new();
+    // 多久没看到窗口就算应用退出（按时间，不按刷新次数）：700ms 足够跨过标题为空/改尺寸这类抖动，
+    // 又不会像"3 个刷新周期"那样随兜底轮询周期一起漂。
+    private const double MissingGraceMs = 700;
+    // 刚切完虚拟桌面：这一轮不做"等 700ms"的去抖，当前桌面上不存在的动态项立刻撤。
+    private bool _desktopSweep;
+    // 名额满被挤出去的 exe：它的窗口还在时不再抢名额回来（否则每轮来回挤，图标一直抖）。
+    private readonly HashSet<string> _evictedExe = new(StringComparer.OrdinalIgnoreCase);
     private bool _renderingHooked;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
@@ -74,6 +92,11 @@ public partial class DockWindow : Window
     private IntPtr _winEventHook;
     private IntPtr _alertHook;
     private Native.WinEventProc? _alertProc;
+    // 事件驱动刷新（应用开关/切换前台/最小化都会立刻触发一次，替代原来的 1.5s 轮询）
+    private IntPtr _appsHook;
+    private IntPtr _appsSystemHook;
+    private Native.WinEventProc? _appsProc;
+    private DispatcherTimer? _appsDebounce;
     private readonly Dictionary<IntPtr, double> _lastAlertAt = new();
     private Native.WinEventProc? _winEventProc;
     private bool _busyRestoring;
@@ -137,7 +160,11 @@ public partial class DockWindow : Window
         public bool Pinned;               // 用户固定（拖拽/右键/配置文件），应用退出后仍保留
         public bool IsLaunchpad;          // 启动台入口（固定在最左边，不参与拖拽/持久化）
         public bool IsTrash;              // 废纸篓（常驻最右边，不参与拖拽/持久化）
+        /// <summary>动态项"第一次出现"的序号：重排时按它排，应用回来还是原来的位置。</summary>
+        public long Order;
         public int MissingTicks;          // 连续多少次刷新没看到它的窗口（去抖用，避免轮询抖动就删图标）
+        /// <summary>"第一次没看到窗口"的时刻（ms，0=当前看得到）：按时间判退出，不按刷新次数。</summary>
+        public long MissingSinceMs;
         public bool Running => Windows.Count > 0;
     }
 
@@ -223,9 +250,18 @@ public partial class DockWindow : Window
 
         _refreshTimer.Tick += (_, _) => RefreshRunning();
         _refreshTimer.Start();
+        InstallAppsHook();
         InstallMinimizeHook();
         InstallMouseHook();
         StartFullScreenWatch();
+
+        // 虚拟桌面：Dock 自己（还有气泡、预览、贴上来的动画替身层）都得跟着当前桌面走，
+        // 否则切桌面之后它们全留在旧桌面上 —— 用户看到的就是"Dock 没了"。
+        VirtualDesktop.Register(this);
+        VirtualDesktop.RegisterSelf(_hwnd);
+        VirtualDesktop.DesktopChanged += OnVirtualDesktopChanged;
+        if (_tipWindow != null) VirtualDesktop.Register(_tipWindow);
+        if (_preview != null) VirtualDesktop.Register(_preview);
 
         // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来
         DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
@@ -272,6 +308,9 @@ public partial class DockWindow : Window
         _previewTrackTimer?.Stop();
         if (_winEventHook != IntPtr.Zero) Native.UnhookWinEvent(_winEventHook);
         if (_alertHook != IntPtr.Zero) Native.UnhookWinEvent(_alertHook);
+        if (_appsHook != IntPtr.Zero) Native.UnhookWinEvent(_appsHook);
+        if (_appsSystemHook != IntPtr.Zero) Native.UnhookWinEvent(_appsSystemHook);
+        _appsDebounce?.Stop();
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
         _hookDispatcher?.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Normal);
         UnregisterAppBar();
@@ -401,11 +440,17 @@ public partial class DockWindow : Window
         // Dock 就会浮到工作区底边（实测窗口 Top 从 1992 变成 1876），不贴屏幕底。
         var screenW = ScreenWidthDip;
         var screenH = ScreenHeightDip;
-        var newLeft = Math.Round((screenW - Width) / 2);
+        // 窗口不再按"当前图标总数"居中，而是按**固定区**居中：运行中应用增减时窗口往右长，
+        // 已经显示的固定图标原地不动（否则每多一个应用，整排就左右挪半个槽）。
+        var anchor = _anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW);
+        var newLeft = Math.Round((screenW - anchor) / 2 - SideRoom);
+        // 内容比固定区宽时窗口向右长，别让它右边缘出屏；左边缘也不能跑到屏幕外
+        newLeft = Math.Max(0, Math.Min(newLeft, Math.Max(0, Math.Round(screenW - Width))));
         var newTop = Math.Round(screenH - Height);
         if (Math.Abs(Top - newTop) > 0.5 || Math.Abs(Left - newLeft) > 0.5)
             RunLog.AppendFly($"dock: place left={Left:0}->{newLeft:0} top={Top:0}->{newTop:0} " +
-                             $"screenH={screenH:0.##} dpi={ScreenDpi:0.##} px={Native.GetSystemMetrics(Native.SM_CYSCREEN)}");
+                             $"anchor={anchor:0} w={Width:0} screenH={screenH:0.##} dpi={ScreenDpi:0.##} " +
+                             $"px={Native.GetSystemMetrics(Native.SM_CYSCREEN)}");
         Left = newLeft;
         Top = newTop;
     }
@@ -1012,14 +1057,48 @@ public partial class DockWindow : Window
 
     // ---------------- 应用条目 ----------------
 
-    /// <summary>为运行中的新应用腾位置：优先挤掉"未运行的固定项"，保证运行中的应用都能显示。</summary>
+    /// <summary>
+    /// 为运行中的新应用腾位置：只挤"最右边的运行中应用"，**绝不挤固定项** ——
+    /// 挤掉固定项会让整排固定图标左移一个槽，正是用户反馈的"切桌面/开关应用时图标乱跳"。
+    /// 挤掉的 exe 记进 _evictedExe：它的窗口还在时不反复来回（否则每轮都会"挤掉 ChatGPT 加进 notepad"
+    /// 地抖个不停，日志里就是一串 room full）。
+    /// </summary>
     private bool MakeRoom()
     {
         if (_entries.Count < MaxEntries) return true;
-        var victim = _entries.LastOrDefault(e => !e.Dynamic && !e.Running && !e.IsTrash && !e.IsLaunchpad);
+        var victim = _entries.LastOrDefault(e => e.Dynamic && !e.Pinned && !e.IsTrash && !e.IsLaunchpad);
         if (victim == null) return false;
+        if (!string.IsNullOrEmpty(victim.ExePath)) _evictedExe.Add(victim.ExePath!);
+        RunLog.AppendFly($"dock: room full, drop {victim.Name} (不挤固定项)");
         _entries.Remove(victim);
         return true;
+    }
+
+    /// <summary>给动态项分配"第一次出现"的序号（同一个 exe 永远用同一个序号）。</summary>
+    private long OrderFor(string exePath)
+    {
+        if (_exeSeenOrder.TryGetValue(exePath, out var seq)) return seq;
+        seq = ++_exeSeq;
+        _exeSeenOrder[exePath] = seq;
+        return seq;
+    }
+
+    /// <summary>
+    /// 动态项插到"固定区之后、废纸篓之前"，并按 Order 递增排好：
+    /// 应用退出再启动、切桌面来回都会回到原来的相对位置，不会一直往右挪。
+    /// </summary>
+    private void InsertDynamic(DockEntry entry)
+    {
+        var insertAt = _entries.Count;
+        for (var i = _entries.Count - 1; i >= 0; i--)
+        {
+            var e = _entries[i];
+            if (e.IsTrash) { insertAt = i; continue; }
+            if (!e.Dynamic) break;                        // 固定区结束，插入点就在这里
+            if (!e.Pinned && e.Order < entry.Order) break; // 已按序号排好
+            insertAt = i;
+        }
+        _entries.Insert(insertAt, entry);
     }
 
     private ImageSource? IconFor(string path)
@@ -1077,7 +1156,8 @@ public partial class DockWindow : Window
                 ExePath = first.ExePath,
                 LaunchTarget = first.ExePath,
                 Icon = IconFor(first.ExePath),
-                Dynamic = true
+                Dynamic = true,
+                Order = OrderFor(first.ExePath)
             };
             entry.Windows.AddRange(g);
             _entries.Add(entry);
@@ -1178,22 +1258,38 @@ public partial class DockWindow : Window
                 _entries.Where(x => !string.IsNullOrEmpty(x.ExePath)).Select(x => x.ExePath!),
                 StringComparer.OrdinalIgnoreCase);
 
+            var nowMs = _clock.Elapsed.TotalMilliseconds;
             foreach (var e in _entries)
             {
+                if (_fadingOut.Contains(e)) continue;      // 正在淡出的条目不再更新（等它消失后由回调删除）
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
-                // 去抖：窗口枚举本身有抖动（标题暂时为空、窗口正在改尺寸、虚拟桌面切换 cloaked、
-                // 应用切到托盘），漏一次就删条目会让图标"闪一下消失、再出现在别的位置"。
-                // 连续 3 个周期（≈4.5s）都看不到才认为应用真的退出了。
-                if (e.Running) e.MissingTicks = 0;
-                else e.MissingTicks++;
+                // 去抖：窗口枚举本身有抖动（标题暂时为空、窗口正在改尺寸、应用切到托盘），
+                // 漏一次就删条目会让图标"闪一下消失、再出现在别的位置"。
+                // 判多久没看到：按**时间**，不按刷新次数 —— 次数阈值会随轮询周期一起漂（4s 兜底 × 3 = 十几秒）。
+                if (e.Running)
+                {
+                    e.MissingTicks = 0;
+                    e.MissingSinceMs = 0;
+                }
+                else
+                {
+                    e.MissingTicks++;
+                    if (e.MissingSinceMs <= 0) e.MissingSinceMs = (long)nowMs;
+                }
+            }
+
+            // 名额满被挤掉的应用：窗口都没了才把"不再抢名额"的记号清掉（它以后重新开就该再出现）
+            if (_evictedExe.Count > 0)
+            {
+                var alive = new HashSet<string>(windows.Select(w => w.ExePath), StringComparer.OrdinalIgnoreCase);
+                _evictedExe.RemoveWhere(e => !alive.Contains(e));
             }
 
             // 启动弹跳：应用窗口出现就停；4 秒还没出来也停（避免无限跳）
             if (_launchBounceAt.Count > 0)
             {
-                var nowMs = _clock.Elapsed.TotalMilliseconds;
                 foreach (var kv in _launchBounceAt.ToList())
                 {
                     if (kv.Key.Running || nowMs - kv.Value > 4000)
@@ -1201,22 +1297,31 @@ public partial class DockWindow : Window
                 }
             }
 
-            var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath) && !_hiddenExe.Contains(w.ExePath))
+            var newGroups = windows.Where(w => !knownExe.Contains(w.ExePath) && !_hiddenExe.Contains(w.ExePath) &&
+                                               !_evictedExe.Contains(w.ExePath))
                 .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            var removed = _entries.Where(x => x.Dynamic && !x.Running && x.MissingTicks >= 3).ToList();
+            // 切虚拟桌面：当前桌面上看不到的动态项立刻撤（这不是抖动，是确定的事实），
+            // 不等 700ms 去抖 —— 用户要的是"切过去就已经是新桌面的样子"。
+            // Dock 自己还没搬过去也说明刚切过桌面，同样按"扫一遍"处理。
+            if (!VirtualDesktop.SelfOnCurrentDesktop()) _desktopSweep = true;
+            var sweep = _desktopSweep;
+            _desktopSweep = false;
+            var removed = _entries
+                .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !x.Running &&
+                            (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
+                .ToList();
+
+            // 运行小点：这一轮先按最新状态刷一遍（事件驱动后每轮都是"刚有变化"，不做无谓的整排重画）
+            foreach (var v in _visuals)
+                v.Dot.Visibility = v.Entry.Running ? Visibility.Visible : Visibility.Collapsed;
 
             if (newGroups.Count > 0 || removed.Count > 0)
             {
-                foreach (var r in removed)
-                {
-                    RunLog.AppendFly($"dock: entry -{r.Name} (未见窗口 {r.MissingTicks} 个周期)");
-                    _entries.Remove(r);
-                }
                 var added = new List<DockEntry>();
                 foreach (var g in newGroups)
                 {
-                    if (!MakeRoom()) break;
+                    if (_entries.Count >= MaxEntries && !MakeRoom()) break;
                     var first = g.First();
                     var entry = new DockEntry
                     {
@@ -1224,22 +1329,27 @@ public partial class DockWindow : Window
                         ExePath = first.ExePath,
                         LaunchTarget = first.ExePath,
                         Icon = _iconCache.TryGetValue(first.ExePath, out var icon) ? icon : null,
-                        Dynamic = true
+                        Dynamic = true,
+                        Order = OrderFor(first.ExePath)
                     };
                     entry.Windows.AddRange(g);
-                    _entries.Add(entry);
+                    // 按"第一次出现"的序号插到固定区之后：应用回来还是原来的槽位，不会一直往右挪
+                    InsertDynamic(entry);
                     added.Add(entry);
                 }
                 EnsureTrashLast();
                 RebuildVisuals();
                 LayoutVisuals();
                 // 应用第一次出现在 Dock：像 macOS 那样跳两下（ga 新启动）
-                foreach (var e in added) BounceEntry(e, 2);
+                foreach (var e in added)
+                {
+                    FadeInEntry(e);
+                    BounceEntry(e, 2);
+                }
+                // 退出的应用淡出后再删：整排不跟着平移，只让这一个变淡消失
+                foreach (var r in removed) FadeOutAndRemove(r);
                 return;
             }
-
-            foreach (var v in _visuals)
-                v.Dot.Visibility = v.Entry.Running ? Visibility.Visible : Visibility.Collapsed;
 
             // 安全网：某段动画中断会让那个窗口的系统过渡一直停在关闭状态，
             // 表现成"它以后最大化/还原没有动画、直接闪一下变"——不能让 Dock 留下这种影响。
@@ -1259,7 +1369,116 @@ public partial class DockWindow : Window
         }
     }
 
+    // ---------------- 事件驱动的运行状态刷新 ----------------
+    //
+    // 以前是 1.5s 轮询：应用开关、切虚拟桌面之后，图标和运行小点最多要 1.5 秒才跟上。
+    // 现在挂 WinEvent：顶层窗口创建/销毁/显示/隐藏 + 前台切换 + 最小化/还原都会立刻来一发，
+    // 150ms 内的事件合并成一次 RefreshRunning（应用启动时会连发好几个事件，不合并就是白扫好几次窗口）。
+    // 4s 的 _refreshTimer 保留为兜底（漏事件、缩略图预热、被 shell 挪走的位置校正）。
+
+    private void InstallAppsHook()
+    {
+        _appsProc = (_, _, hwnd, idObject, idChild, _, _) =>
+        {
+            if (hwnd == IntPtr.Zero) return;
+            if (idObject != 0 || idChild != 0) return;   // OBJID_WINDOW=0：只看顶层窗口本身
+            ScheduleAppsRefresh();
+        };
+        _appsHook = Native.SetWinEventHook(Native.EVENT_OBJECT_CREATE, Native.EVENT_OBJECT_HIDE,
+            IntPtr.Zero, _appsProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        _appsSystemHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_MINIMIZEEND,
+            IntPtr.Zero, _appsProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        RunLog.AppendFly($"apps: event hooks object=0x{_appsHook} system=0x{_appsSystemHook}");
+    }
+
+    private void ScheduleAppsRefresh()
+    {
+        if (_exiting) return;
+        if (_appsDebounce == null)
+        {
+            _appsDebounce = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(150)
+            };
+            _appsDebounce.Tick += (_, _) =>
+            {
+                _appsDebounce?.Stop();
+                if (_exiting) return;
+                RefreshRunning();
+            };
+        }
+        if (_appsDebounce.IsEnabled) return;   // 这个窗口期里已经排了一次：合并掉
+        _appsDebounce.Start();
+    }
+
     // ---------------- 视觉 ----------------
+
+    /// <summary>
+    /// 桌面切换了（Dock 已经被搬到新桌面）：立刻按新桌面重扫应用列表，不等 150ms 防抖、也不等兜底轮询。
+    /// 这一轮标记 _desktopSweep：当前桌面上不存在的动态图标直接撤掉，用户切过去看到的就是新桌面的样子。
+    /// </summary>
+    private void OnVirtualDesktopChanged()
+    {
+        if (_exiting || !IsLoaded) return;
+        _desktopSweep = true;
+        _ = Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_exiting) return;
+            RefreshRunning();
+            EnsureDockAtScreenBottom();
+        }), DispatcherPriority.Render);
+    }
+
+    /// <summary>新出现的动态图标淡入（整排不动，只有它自己从透明长出来）。</summary>
+    private void FadeInEntry(DockEntry entry)
+    {
+        var v = _visuals.FirstOrDefault(x => x.Entry == entry);
+        if (v == null) return;
+        v.Host.Opacity = 0;
+        var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        anim.Completed += (_, _) =>
+        {
+            v.Host.BeginAnimation(OpacityProperty, null);
+            v.Host.Opacity = 1;
+        };
+        v.Host.BeginAnimation(OpacityProperty, anim);
+    }
+
+    /// <summary>
+    /// 应用退出的动态图标：先淡出，动画结束才从这个槽位上撤掉（撤掉后右边的图标才补位）。
+    /// 以前的写法是"检测到就立刻删 + 立刻重建"，用户看到的是图标突然不见、整排一抖。
+    /// </summary>
+    private void FadeOutAndRemove(DockEntry entry)
+    {
+        if (_fadingOut.Contains(entry)) return;
+        _fadingOut.Add(entry);
+        var v = _visuals.FirstOrDefault(x => x.Entry == entry);
+        if (v == null)
+        {
+            _fadingOut.Remove(entry);
+            _entries.Remove(entry);
+            return;
+        }
+        v.Dot.Visibility = Visibility.Collapsed;
+        var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(160));
+        anim.Completed += (_, _) =>
+        {
+            // 动画 Completed 是在 WPF 渲染/动画时钟里回调的：这里直接重建视觉会撞上布局重入，
+            // 排到下一拍再删（16ms 的差别，肉眼看不出来）。
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _fadingOut.Remove(entry);
+                _entries.Remove(entry);
+                RunLog.AppendFly($"dock: entry -{entry.Name} (未见窗口 {entry.MissingTicks} 个周期，已淡出)");
+                RebuildVisuals();
+                LayoutVisuals();
+            }), DispatcherPriority.Background);
+        };
+        v.Host.BeginAnimation(OpacityProperty, anim);
+    }
 
     private void RebuildVisuals()
     {
@@ -1370,16 +1589,52 @@ public partial class DockWindow : Window
         }
     }
 
+    private bool _layingOut;
+    private bool _layoutAgain;
+
+    /// <summary>
+    /// 重入闸门：LayoutVisuals 里改 Width → WPF 同步进 MediaContext.Resize → 动画 Completed 回调
+    /// 又回来调 RebuildVisuals/LayoutVisuals，_visuals 会被清空重建，外层那个循环就 IndexOutOfRange 崩掉。
+    /// 现在重入时只登记一次"稍后再排"，绝不在半路改列表。
+    /// </summary>
     private void LayoutVisuals()
+    {
+        if (_layingOut)
+        {
+            _layoutAgain = true;
+            return;
+        }
+        _layingOut = true;
+        try
+        {
+            LayoutVisualsCore();
+        }
+        finally
+        {
+            _layingOut = false;
+        }
+        if (!_layoutAgain) return;
+        _layoutAgain = false;
+        LayoutVisuals();
+    }
+
+    private void LayoutVisualsCore()
     {
         EnsureMetrics(_entries.Count);
         var n = _visuals.Count;
         // 废纸篓和普通图标之间留一段空隙（macOS 也是分开的）；它永远在最后
         var trashIndex = TrashVisualIndex();
         var barWidth = Math.Max(120, n * _slot - _gap + BarPad * 2 + (trashIndex >= 0 ? TrashGap : 0));
+
+        // 固定区（启动台 + 固定应用 + 废纸篓）的宽度：窗口按它居中，运行中应用的增减只往右长。
+        // 这样"切桌面 / 开关应用"时固定图标一个像素都不动 —— 这就是"图标乱跳"的根因修复。
+        var fixedCount = _visuals.Count(v => !v.Entry.Dynamic);
+        var anchorWidth = Math.Max(120, fixedCount * _slot - _gap + BarPad * 2 + (trashIndex >= 0 ? TrashGap : 0));
+        _anchorBarWidth = anchorWidth;
+
         // 窗口 = 底座 + 左右各一段透明空间：放大时底座会像 macOS 那样向两侧撑开
         var side = SideRoom;
-        var newWidth = barWidth + side * 2;
+        var newWidth = Math.Max(barWidth, anchorWidth) + side * 2;
         if (Math.Abs(Width - newWidth) > 0.5)
         {
             Width = newWidth;
