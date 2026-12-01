@@ -80,9 +80,25 @@ public partial class App : Application
             return;
         }
 
-        // 自绘标题栏（HTCLIENT）窗口的最小化+还原 E2E：验证自定义按钮判定、拦截日志、还原落点
-        if (e.Args.Length >= 1 && e.Args[0] == "--test-caption")
+        // 多窗口预览 E2E：起 3 个资源管理器窗口 → 真实鼠标悬停 Dock 图标 → 预览弹出 → 点第 2 张卡切窗口
+        // → 最小化一个窗口（吸入图标）→ 再悬停看"已最小化"卡片 → 点它从图标还原
+        if (e.Args.Length >= 1 && e.Args[0] == "--test-preview")
         {
+            try
+            {
+                RunPreviewSelfTest();
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly("test-preview CRASH: " + ex);
+                Taskbar.EnsureVisible();
+                Shutdown(4);
+            }
+            return;
+        }
+
+        // 自绘标题栏（HTCLIENT）窗口的最小化+还原 E2E：验证自定义按钮判定、拦截日志、还原落点
+        if (e.Args.Length >= 1 && e.Args[0] == "--test-caption")        {
             try
             {
                 RunCaptionSelfTest(e.Args.Length >= 2 ? e.Args[1] : null);
@@ -593,6 +609,447 @@ public partial class App : Application
         guard.Start();
     }
 
+    /// <summary>
+    /// 多窗口预览 E2E（--test-preview）：
+    ///   1. 开 3 个资源管理器窗口 → Dock 上该应用图标带 3 个窗口；
+    ///   2. 真实鼠标移到图标上悬停 → 预览弹出，卡片数 = 窗口数（标题 + 缩略图，抓图存盘）；
+    ///   3. 点第 2 张卡 → 前台窗口必须是第 2 个窗口（不是第一个）；
+    ///   4. 最小化第 2 个窗口 → 走吸入动画收进图标（逐帧采样存盘），卡片变成"已最小化"；
+    ///   5. 点"已最小化"那张卡 → 窗口从图标里长回来并且在前台。
+    /// </summary>
+    private void RunPreviewSelfTest()
+    {
+        RunLog.AppendFly("test-preview: starting");
+        DockWindow.AllowInjectedForTest = true;
+        var win = new DockWindow();
+        MainWindow = win;
+        win.Show();
+
+        Native.GetCursorPos(out var savedCursor);
+
+        var folders = new[] { @"C:\Windows", @"D:\MacDock", @"C:\Users" };
+        var explorers = new List<Process>();
+        var shots = Path.Combine(RunLog.Dir, "preview-shots");
+
+        DispatcherTimer? step = null;
+        var phase = 0;
+        var hwndB = IntPtr.Zero;
+        var beforeB = Rect.Empty;
+        var frames = new List<(BitmapSource Shot, double Ms)>();
+        var frameClock = System.Diagnostics.Stopwatch.StartNew();
+        DispatcherTimer? frameSampler = null;
+        var hoverRetries = 0;
+        var thumbWaits = 0;
+        var maximizedProbe = false;
+        var clickedHwnd = IntPtr.Zero;   // 预览里点了哪张卡（后面所有判定都以它为准）
+        var clickedHwnd2 = IntPtr.Zero;  // 第二次点的是"已最小化"那张卡
+
+        void Next(string log)
+        {
+            RunLog.AppendFly("test-preview: " + log);
+            phase++;
+        }
+
+        List<AppWindow> ExplorerWindows() => RunningApps.Enumerate()
+            .Where(w => string.Equals(Path.GetFileName(w.ExePath), "explorer.exe", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        void Cleanup(string reason)
+        {
+            if (step != null) step.Stop();
+            frameSampler?.Stop();
+            foreach (var w in ExplorerWindows())
+            {
+                try { Native.PostMessageW(w.Hwnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero); } catch { }
+            }
+            foreach (var p in explorers)
+            {
+                try { p.Refresh(); if (!p.HasExited) p.CloseMainWindow(); } catch { }
+            }
+            Native.SendMouseMove(savedCursor.X, savedCursor.Y);
+            RunLog.AppendFly($"test-preview: finished ({reason}) at phase={phase}; shots -> {shots}");
+            Taskbar.EnsureVisible();
+            Shutdown(0);
+        }
+
+        var stepTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        step = stepTimer;
+        stepTimer.Tick += (_, _) =>
+        {
+            try
+            {
+                switch (phase)
+                {
+                    case 0:
+                        foreach (var f in folders)
+                        {
+                            if (!Directory.Exists(f)) continue;
+                            try
+                            {
+                                // /n 强制开新窗口：不加的话 Windows 11 资源管理器会把后面的文件夹开成第一个窗口的新标签页，
+                                // 自检就只拿到 1 个窗口（多窗口预览没法验证）
+                                var p = Process.Start(new ProcessStartInfo("explorer.exe", "/n," + f) { UseShellExecute = true });
+                                if (p != null) explorers.Add(p);
+                            }
+                            catch (Exception ex)
+                            {
+                                RunLog.AppendFly($"test-preview: launch {f} failed {ex.Message}");
+                            }
+                        }
+                        Next($"launched explorer windows={explorers.Count}");
+                        stepTimer.Interval = TimeSpan.FromSeconds(3);
+                        break;
+
+                    case 1:
+                    {
+                        var list = ExplorerWindows();
+                        RunLog.AppendFly("test-preview: explorer windows=" +
+                                         string.Join(" | ", list.Select(w => $"0x{w.Hwnd:X} \"{w.Title}\" min={w.Minimized}")));
+                        if (list.Count < 2)
+                        {
+                            // 刚起的资源管理器窗口要几秒才枚举得到（机器忙时更慢）：等它出来，别无脑中止
+                            if (hoverRetries < 10)
+                            {
+                                hoverRetries++;
+                                stepTimer.Interval = TimeSpan.FromSeconds(0.8);
+                                return;
+                            }
+                            RunLog.AppendFly("test-preview: 少于 2 个资源管理器窗口，无法验证多窗口预览，中止");
+                            Cleanup("abort-short");
+                            return;
+                        }
+                        var hwndA = list[0].Hwnd;
+                        hwndB = list[1].Hwnd;
+                        if (!maximizedProbe)
+                        {
+                            // 按新规则"开在屏幕上的窗口不进预览"，先把两个窗口最小化收进图标，
+                            // 预览里才应该出现这两张卡（其余还开着的窗口一张都不该有）。
+                            maximizedProbe = true;
+                            RunLog.AppendFly($"test-preview: 最小化 hwnd=0x{hwndA:X} / 0x{hwndB:X} 收进图标，" +
+                                             "验证预览只列最小化的窗口");
+                            Native.ShowWindow(hwndA, Native.SW_MINIMIZE);
+                            Native.ShowWindow(hwndB, Native.SW_MINIMIZE);
+                            stepTimer.Interval = TimeSpan.FromSeconds(2.2);   // 等 Dock 的 1.5s 刷新重新分组
+                            return;
+                        }
+                        var entryWins = win.EntryWindowsFor(hwndA);
+                        var icon = win.IconRectForWindow(hwndA);
+                        RunLog.AppendFly($"test-preview: dock entry windows={entryWins.Count} " +
+                                         string.Join(" | ", entryWins.Select(w => $"\"{w.Title}\"")));
+                        if (entryWins.Count < 2 || icon == null)
+                        {
+                            if (hoverRetries < 8)
+                            {
+                                // Dock 每 1.5s 刷新一次窗口枚举，刚起的窗口可能还没进 Dock：等它出现
+                                hoverRetries++;
+                                stepTimer.Interval = TimeSpan.FromSeconds(0.7);
+                                return;
+                            }
+                            RunLog.AppendFly($"test-preview: 无法验证（entryWindows={entryWins.Count} icon={icon != null}），中止");
+                            Cleanup("abort-noentry");
+                            return;
+                        }
+                        hoverRetries = 0;
+                        var cx = (int)(icon.Value.Left + icon.Value.Width / 2);
+                        var cy = (int)(icon.Value.Top + icon.Value.Height / 2);
+                        RunLog.AppendFly($"test-preview: hover icon at {cx},{cy} (rect {icon.Value.Left:0},{icon.Value.Top:0} " +
+                                         $"{icon.Value.Width:0}x{icon.Value.Height:0})");
+                        Native.SendMouseMove(cx, cy);
+                        Next("cursor moved onto dock icon");
+                        stepTimer.Interval = TimeSpan.FromSeconds(1.4);
+                        break;
+                    }
+
+                    case 2:
+                    {
+                        // 先等缩略图抓完（异步抓图 100~300ms），否则截到的是"只有标题"的中间态
+                        if (win.PreviewOpen && !win.PreviewThumbsReady && thumbWaits < 20)
+                        {
+                            thumbWaits++;
+                            stepTimer.Interval = TimeSpan.FromMilliseconds(120);
+                            return;
+                        }
+                        thumbWaits = 0;
+                        var open = win.PreviewOpen;
+                        var items = win.PreviewItems;
+                        RunLog.AppendFly("test-preview: diag " + win.HoverDiag());
+                        RunLog.AppendFly($"test-preview: PREVIEW open={open} cards={items?.Count ?? 0} " +
+                                         (items == null ? "" : string.Join(" | ", items.Select(i => $"\"{i.Title}\" min={i.Minimized}"))));
+                        var rect = win.PreviewWindowRectPx();
+                        if (rect != null)
+                        {
+                            RunLog.AppendFly($"test-preview: preview rect={rect.Value.Left:0},{rect.Value.Top:0} " +
+                                             $"{rect.Value.Width:0}x{rect.Value.Height:0}");
+                            SavePng(RunningApps.CaptureScreen(rect.Value), Path.Combine(shots, "01-preview-open.png"));
+                            // 连 Dock 一起抓一张（交付截图用：能同时看到图标和上方的预览卡片），
+                            // 裁到屏幕内，否则越界的部分会是一片黑
+                            var dock = win.DockWindowRectPx();
+                            if (dock != null)
+                            {
+                                var u = Rect.Intersect(Rect.Union(rect.Value, dock.Value), VirtualScreenPx());
+                                u.Inflate(30, 30);
+                                u = Rect.Intersect(u, VirtualScreenPx());
+                                SavePng(RunningApps.CaptureScreen(u), Path.Combine(shots, "00-preview-with-dock.png"));
+                            }
+                            SavePng(RunningApps.CaptureScreen(VirtualScreenPx()), Path.Combine(shots, "06-fullscreen-preview.png"));
+                        }
+                        // 新规则：前台那个窗口不该出现在预览里
+                        var fgNow = Native.GetForegroundWindow();
+                        var fgInCards = items != null && items.Any(i => i.Hwnd == fgNow);
+                        var allMinimized = items != null && items.Count > 0 && items.All(i => i.Minimized);
+                        RunLog.AppendFly($"test-preview: VERDICT previewOpen={(open ? "OK" : "FAIL")} cards={items?.Count ?? 0} " +
+                                         $"onlyMinimized={(allMinimized ? "OK" : "FAIL")} " +
+                                         $"noOpenWindow={(fgInCards ? "FAIL" : "OK")} fg=0x{fgNow:X}");
+                        if (!open || items == null || items.Count < 2)
+                        {
+                            if (hoverRetries < 2)
+                            {
+                                hoverRetries++;
+                                RunLog.AppendFly($"test-preview: 预览没弹出来，移开光标后重试第 {hoverRetries} 次");
+                                Native.SendMouseMove(200, 300);
+                                phase = 1;      // 回到"把光标移到图标上"这一步
+                                stepTimer.Interval = TimeSpan.FromSeconds(0.9);
+                                return;
+                            }
+                            RunLog.AppendFly("test-preview: 预览没弹出来，中止（后面的点击验证无从谈起）");
+                            Cleanup("abort-nopreview");
+                            return;
+                        }
+                        var card = win.PreviewCardRectPx(1);
+                        if (card == null)
+                        {
+                            RunLog.AppendFly("test-preview: 第 2 张卡片矩形拿不到，中止");
+                            Cleanup("abort-nocard");
+                            return;
+                        }
+                        var target = items[1];
+                        clickedHwnd = target.Hwnd;
+                        var tx = (int)(card.Value.Left + card.Value.Width / 2);
+                        var ty = (int)(card.Value.Top + card.Value.Height / 2);
+                        RunLog.AppendFly($"test-preview: click card#2 \"{target.Title}\" hwnd=0x{target.Hwnd:X} at {tx},{ty}");
+                        SendClickOffUiThread(tx, ty);
+                        Next("clicked card #2");
+                        stepTimer.Interval = TimeSpan.FromSeconds(1.6);
+                        break;
+                    }
+
+                    case 3:
+                    {
+                        var fg = Native.GetForegroundWindow();
+                        var want = clickedHwnd != IntPtr.Zero ? clickedHwnd : hwndB;
+                        RunLog.AppendFly($"test-preview: after card click fg=0x{fg:X} want=0x{want:X} previewOpen={win.PreviewOpen}");
+                        RunLog.AppendFly($"test-preview: VERDICT switchWindow={(fg == want ? "OK" : "FAIL")} " +
+                                         $"previewClosed={(!win.PreviewOpen ? "OK" : "FAIL")}");
+
+                        beforeB = RunningApps.VisibleRectPx(want) ?? Rect.Empty;
+                        frames.Clear();
+                        frameClock.Restart();
+                        if (beforeB != Rect.Empty)
+                        {
+                            var region = beforeB;
+                            frameSampler ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
+                            frameSampler.Tick += (_, _) =>
+                            {
+                                if (frames.Count >= 24) return;
+                                var f = RunningApps.CaptureScreen(region);
+                                if (f != null) frames.Add((f, frameClock.Elapsed.TotalMilliseconds));
+                            };
+                            frameSampler.Start();
+                        }
+                        // 走真实的最小化按钮：这才是用户"点最小化 → 收进 Dock 图标"的路径（拦截 + 吸入动画）。
+                        // 拿不到按钮位置（自绘标题栏之外的特殊窗口）才退化成系统最小化。
+                        if (TryMinButtonCenter(want, out var minX, out var minY))
+                        {
+                            RunLog.AppendFly($"test-preview: click minimize button at {minX},{minY} " +
+                                             $"window={beforeB.Left:0},{beforeB.Top:0} {beforeB.Width:0}x{beforeB.Height:0}");
+                            SendClickOffUiThread(minX, minY);
+                        }
+                        else
+                        {
+                            RunLog.AppendFly($"test-preview: no min button, fallback ShowWindow(SW_MINIMIZE) " +
+                                             $"window={beforeB.Left:0},{beforeB.Top:0} {beforeB.Width:0}x{beforeB.Height:0}");
+                            Native.ShowWindow(want, Native.SW_MINIMIZE);
+                        }
+                        hwndB = want;
+                        Next("clicked minimize button");
+                        stepTimer.Interval = TimeSpan.FromSeconds(1.6);
+                        break;
+                    }
+
+                    case 4:
+                    {
+                        frameSampler?.Stop();
+                        SaveFrameGrid(Path.Combine(shots, "02-minimize-frames.png"), frames);
+                        RunLog.AppendFly($"test-preview: minimize iconic={Native.IsIconic(hwndB)} frames={frames.Count}");
+                        RunLog.AppendFly($"test-preview: VERDICT minimizeToIcon={(Native.IsIconic(hwndB) ? "OK" : "FAIL")}");
+                        // 光标先离开，再回到图标上，重新走一遍悬停 → 预览
+                        Native.SendMouseMove(200, 300);
+                        Next("cursor moved away");
+                        stepTimer.Interval = TimeSpan.FromSeconds(0.7);
+                        break;
+                    }
+
+                    case 5:
+                    {
+                        var icon = win.IconRectForWindow(hwndB);
+                        if (icon == null)
+                        {
+                            RunLog.AppendFly("test-preview: 图标矩形拿不到，中止");
+                            Cleanup("abort-noicon2");
+                            return;
+                        }
+                        var cx = (int)(icon.Value.Left + icon.Value.Width / 2);
+                        var cy = (int)(icon.Value.Top + icon.Value.Height / 2);
+                        Native.SendMouseMove(cx, cy);
+                        Next($"hover icon again at {cx},{cy}");
+                        stepTimer.Interval = TimeSpan.FromSeconds(1.4);
+                        break;
+                    }
+
+                    case 6:
+                    {
+                        // 同样等缩略图到位再截图
+                        if (win.PreviewOpen && !win.PreviewThumbsReady && thumbWaits < 20)
+                        {
+                            thumbWaits++;
+                            stepTimer.Interval = TimeSpan.FromMilliseconds(120);
+                            return;
+                        }
+                        thumbWaits = 0;
+                        var items = win.PreviewItems;
+                        RunLog.AppendFly($"test-preview: PREVIEW after minimize open={win.PreviewOpen} " +
+                                         $"hwndB iconic={Native.IsIconic(hwndB)} cards=" +
+                                         (items == null ? "n/a" : string.Join(" | ", items.Select(i => $"\"{i.Title}\" min={i.Minimized}"))));
+                        var rect = win.PreviewWindowRectPx();
+                        if (rect != null)
+                        {
+                            SavePng(RunningApps.CaptureScreen(rect.Value), Path.Combine(shots, "03-preview-minimized.png"));
+                            var dock = win.DockWindowRectPx();
+                            if (dock != null)
+                            {
+                                var u = Rect.Intersect(Rect.Union(rect.Value, dock.Value), VirtualScreenPx());
+                                u.Inflate(30, 30);
+                                u = Rect.Intersect(u, VirtualScreenPx());
+                                SavePng(RunningApps.CaptureScreen(u), Path.Combine(shots, "05-preview-minimized-with-dock.png"));
+                            }
+                            SavePng(RunningApps.CaptureScreen(VirtualScreenPx()), Path.Combine(shots, "07-fullscreen-minimized.png"));
+                        }
+                        var idx = -1;
+                        if (items != null)
+                            for (var i = 0; i < items.Count; i++)
+                                if (items[i].Minimized) { idx = i; break; }
+                        RunLog.AppendFly($"test-preview: VERDICT minimizedCard={(idx >= 0 ? "OK" : "FAIL")} index={idx}");
+                        if (idx < 0)
+                        {
+                            Cleanup("abort-nominicard");
+                            return;
+                        }
+                        var card = win.PreviewCardRectPx(idx);
+                        if (card == null)
+                        {
+                            Cleanup("abort-nominrect");
+                            return;
+                        }
+                        clickedHwnd2 = items[idx].Hwnd;
+                        var cx = (int)(card.Value.Left + card.Value.Width / 2);
+                        var cy = (int)(card.Value.Top + card.Value.Height / 2);
+                        RunLog.AppendFly($"test-preview: click minimized card #{idx} at {cx},{cy}");
+                        SendClickOffUiThread(cx, cy);
+                        Next("clicked minimized card");
+                        stepTimer.Interval = TimeSpan.FromSeconds(2.2);
+                        break;
+                    }
+
+                    case 7:
+                    {
+                        // 第二次点的是"已最小化"那张卡：以它为准判定（它最小化前的矩形从历史可见矩形取）
+                        var target2 = clickedHwnd2 != IntPtr.Zero ? clickedHwnd2 : hwndB;
+                        var iconic = Native.IsIconic(target2);
+                        var fg = Native.GetForegroundWindow();
+                        var vis = RunningApps.VisibleRectPx(target2) ?? Rect.Empty;
+                        var expect = RunningApps.GetLastVisibleRect(target2, TimeSpan.FromMinutes(30));
+                        string posVerdict = "n/a";
+                        if (expect != null && vis != Rect.Empty)
+                        {
+                            var dx = Math.Abs((vis.Left + vis.Width / 2) - (expect.Value.Left + expect.Value.Width / 2));
+                            var dy = Math.Abs((vis.Top + vis.Height / 2) - (expect.Value.Top + expect.Value.Height / 2));
+                            posVerdict = dx <= 2 && dy <= 2 ? "OK" : "MISMATCH";
+                            RunLog.AppendFly($"test-preview: restore delta=({dx:0},{dy:0})");
+                        }
+                        RunLog.AppendFly($"test-preview: after restore hwnd=0x{target2:X} iconic={iconic} fg=0x{fg:X} " +
+                                         $"rect={vis.Left:0},{vis.Top:0} {vis.Width:0}x{vis.Height:0}");
+                        RunLog.AppendFly($"test-preview: VERDICT restoreFromCard={(iconic ? "FAIL" : "OK")} " +
+                                         $"foreground={(fg == target2 ? "OK" : "FAIL")} posDelta={posVerdict}");
+                        if (vis != Rect.Empty)
+                            SavePng(RunningApps.CaptureScreen(vis), Path.Combine(shots, "04-restored-window.png"));
+                        Next("verified restore from minimized card");
+                        Cleanup("done");
+                        break;
+                    }
+
+                    default:
+                        Cleanup("default");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly($"test-preview ERROR phase={phase}: {ex}");
+                Cleanup("exception");
+            }
+        };
+        stepTimer.Start();
+
+        var guard = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+        guard.Tick += (_, _) =>
+        {
+            guard.Stop();
+            RunLog.AppendFly($"test-preview: TIMEOUT at phase={phase}");
+            Cleanup("timeout");
+        };
+        guard.Start();
+    }
+
+    /// <summary>
+    /// 自检用：从**非 UI 线程**发合成点击。
+    /// SendInput 期间低级鼠标钩子会同步回调，钩子又把"要不要拦"调度回 UI 线程并最多等 200ms；
+    /// 如果 UI 线程正卡在 SendInput 里发点击，判定必然超时被放行 —— 自检就会看到"没走拦截路径"。
+    /// 所以这里只管把点击丢到线程池，不去等它（等的就是 UI 线程自己）。
+    /// </summary>
+    private static void SendClickOffUiThread(int x, int y)
+    {
+        Task.Run(() => Native.SendMouseClick(x, y));
+    }
+
+    /// <summary>虚拟屏幕（多屏包围盒）的物理像素矩形，抓图裁剪用。</summary>
+    private static Rect VirtualScreenPx()    {
+        var x = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+        var y = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+        var w = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
+        var h = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
+        return new Rect(x, y, w, h);
+    }
+
+    /// <summary>存一张 PNG（自检截图用）。</summary>
+    private static void SavePng(BitmapSource? shot, string path)
+    {
+        if (shot == null) return;
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(shot));
+            using var fs = File.Create(path);
+            enc.Save(fs);
+            RunLog.AppendFly($"test-preview: shot saved {path} {shot.PixelWidth}x{shot.PixelHeight}");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"test-preview: shot save failed {path} {ex.Message}");
+        }
+    }
+
     /// <summary>把抓到的帧拼成一张网格图（每格带时间戳），用来肉眼判断形变是否平滑、落点对不对。</summary>
     private static void SaveFrameGrid(string path, List<(BitmapSource Shot, double Ms)> frames)
     {
@@ -939,7 +1396,7 @@ public partial class App : Application
                         };
                         frameSampler.Start();
 
-                        Native.SendMouseClick(cx, cy);
+                        SendClickOffUiThread(cx, cy);
                         Next("clicked minimize (intercept path)");
                         step.Interval = TimeSpan.FromSeconds(2);
                         break;

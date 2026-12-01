@@ -10,6 +10,8 @@ internal static class Native
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
+    /// <summary>点它不会抢焦点：窗口预览卡片靠它做到"点卡片 = 直接激活目标窗口"。</summary>
+    public const int WS_EX_NOACTIVATE = 0x08000000;
 
     public const int SW_HIDE = 0;
     public const int SW_SHOWMINIMIZED = 2;
@@ -141,6 +143,20 @@ internal static class Native
             new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dx = nx, dy = ny, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE } } },
             new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } },
             new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTUP } } },
+        };
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    /// <summary>只把鼠标移到物理坐标 (x,y)（不点击）。自检里用它走真实的"悬停"路径。</summary>
+    public static uint SendMouseMove(int x, int y)
+    {
+        var w = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+        var h = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+        var nx = (int)(x * 65535.0 / (w - 1));
+        var ny = (int)(y * 65535.0 / (h - 1));
+        var inputs = new[]
+        {
+            new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dx = nx, dy = ny, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE } } },
         };
         return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }

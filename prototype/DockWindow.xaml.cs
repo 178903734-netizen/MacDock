@@ -96,6 +96,20 @@ public partial class DockWindow : Window
     private int _hitchCount;                 // 本秒内渲染帧间隔 >25ms 的次数（fps.log 里的 hitches）
     private System.Windows.Threading.Dispatcher? _hookDispatcher;   // 鼠标钩子所在线程的 Dispatcher
 
+    // ---- 多窗口预览（悬停图标弹出各窗口的标题 + 缩略图）----
+    private const double PreviewDelay = 0.28;        // 光标停在这个图标上多久才弹预览（秒）
+    private const double PreviewLeaveGrace = 0.22;   // 光标既不在图标也不在预览上多久后收起（秒，跨过中间缝隙）
+    private const int PreviewThumbWidth = 480;       // 缩略图宽（物理像素）：再大卡片里也看不清，白占内存
+    private const double PreviewThumbTtl = 6;        // 缩略图缓存有效期（秒）：反复扫过同一排图标不重复抓图
+    private readonly Dictionary<IntPtr, (BitmapSource Shot, double At)> _previewThumbCache = new();
+    private WindowPreviewWindow? _preview;
+    private DockEntry? _previewEntry;                // 正在为哪个图标显示预览
+    private DockEntry? _previewWantEntry;            // 悬停计时中的目标（停够 PreviewDelay 才真弹）
+    private double _previewWantSince;
+    private double? _hoverPin;                       // 光标进到预览里时把"放大钉在被悬停的图标上"的位置
+    private DispatcherTimer? _previewTrackTimer;
+    private double _previewOutsideSince;
+
     // ---- 拖拽排序 / 拖入添加 / 拖出移除 ----
     private const double DragOutDip = 56;      // 拖到条上方多高算"拖出 Dock"
     private const double DragStartDip = 6;     // 按下后移动多少 DIP 才算开始拖拽（区分点击）
@@ -189,6 +203,9 @@ public partial class DockWindow : Window
     {
         _tipWindow = new TipWindow();
         _tipWindow.Warmup();     // 首次 Show() 的建窗/建渲染面要几十毫秒，放到启动时做，别落在第一次悬停的动画里
+        _preview = new WindowPreviewWindow();
+        _preview.Warmup();
+        _preview.Chosen += OnPreviewChosen;
         FlyLayer.EnsureHost();   // 切片版兜底，预热避免首次卡顿
         EnsureDCompFly();        // DComp 替身层（主用）
         BuildFromScratch();
@@ -251,6 +268,8 @@ public partial class DockWindow : Window
         CompositionTarget.Rendering -= OnFrame;
         _renderingHooked = false;
         try { _tipWindow?.Close(); } catch { }
+        try { _preview?.Close(); } catch { }
+        _previewTrackTimer?.Stop();
         if (_winEventHook != IntPtr.Zero) Native.UnhookWinEvent(_winEventHook);
         if (_alertHook != IntPtr.Zero) Native.UnhookWinEvent(_alertHook);
         if (_llMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_llMouseHook);
@@ -1141,6 +1160,9 @@ public partial class DockWindow : Window
             {
                 if (allowSnapshot) RunningApps.RefreshForegroundSnapshot(exclude);
                 var list = RunningApps.Enumerate(exclude);
+                // 空闲时每轮给一个可见窗口预存缩略图：之后它被最小化，悬停预览手里就有张真画面
+                if (allowSnapshot)
+                    RunningApps.RefreshLiveThumbs(list.Where(w => !w.Minimized).Select(w => w.Hwnd).ToList());
                 var missing = list.Select(w => w.ExePath)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Where(p => !cached.Contains(p))
@@ -2082,7 +2104,7 @@ public partial class DockWindow : Window
             // EnsureFrames() 刚把 _lastRender 设成"现在"，下一帧回调往往只差 1ms 就撞上限帧，
             // 此时 _movingNow 还是 false、_tipWant/_tipName 都还是空 —— 用旧值判断会把渲染循环
             // 在波浪开始之前就摘掉（动画再也不动）。所以只要光标还在 Dock 里、或气泡有活、或还在动，就留着。
-            if (_mouseX == null && !_movingNow && _tipName == null && !_tipPending)
+            if (_mouseX == null && _hoverPin == null && !_movingNow && _tipName == null && !_tipPending)
             {
                 CompositionTarget.Rendering -= OnFrame;
                 _renderingHooked = false;
@@ -2119,10 +2141,13 @@ public partial class DockWindow : Window
         }
 
         // ---- 光标 + 放大量 ----
-        var inside = _mouseX.HasValue;
+        // 光标进到窗口预览里时 _mouseX 已经为 null（Dock 收不到 MouseMove），但图标要像 macOS 那样
+        // 保持放大态，所以用 _hoverPin 顶替光标位置。
+        var cursor = _mouseX ?? _hoverPin;
+        var inside = cursor.HasValue;
         if (inside)
         {
-            var mx = _mouseX!.Value;
+            var mx = cursor!.Value;
             if (!_hoverActive)
             {
                 _cursorX = mx;          // 刚进入：直接对准光标，别从上次离开的位置"滑"过来
@@ -2150,7 +2175,7 @@ public partial class DockWindow : Window
             _hover = inside ? 1.0 : 0.0;    // 吸附到端点：静止时必须是精确的 1.0 倍 / 0px
             _hoverVel = 0;
         }
-        var cursorSettled = !inside || Math.Abs(_mouseX!.Value - _cursorX) < 0.05;
+        var cursorSettled = !inside || Math.Abs(cursor!.Value - _cursorX) < 0.05;
 
         var wrote = false;
         var moving = false;
@@ -2179,10 +2204,11 @@ public partial class DockWindow : Window
         // 气泡是独立的分层窗口，每移动/改字一次就要重绘一次。只在光标停稳、波浪收敛后才切换，
         // 扫过一排图标时不去折腾它（以前每掠过一个图标间隙就 Hide()+Show() 一次，一路扫过去就是一串卡顿）。
         UpdateTip(now);
+        UpdatePreview(now);
         _tipPending = _mouseX.HasValue && _tipWant != _tipName;
         if (_tipName != null && !moving) PositionTip();
 
-        if (!moving && _tipName == null && !_tipPending)
+        if (!moving && _tipName == null && !_tipPending && _previewEntry == null)
         {
             CompositionTarget.Rendering -= OnFrame;
             _renderingHooked = false;
@@ -2235,6 +2261,7 @@ public partial class DockWindow : Window
     private void OnMouseMove(object sender, MouseEventArgs e)
     {
         var p = e.GetPosition(Bar);
+        _hoverPin = null;    // 光标回到 Dock 上：放大重新跟随真实光标
 
         if (_dragArmed && !_dragging)
         {
@@ -2283,7 +2310,9 @@ public partial class DockWindow : Window
         if (_mouseX == null) return;     // 离开 Dock 由 OnMouseLeave 处理
         var mx = _mouseX.Value;
         var idx = HitIndex(mx, loose: true);
-        var want = idx >= 0 ? _visuals[idx].Entry.Name : null;
+        // 多窗口应用由"窗口预览"接管：不再显示名称气泡，否则气泡会先闪一下再被预览顶掉
+        var hovered = idx >= 0 ? _visuals[idx].Entry : null;
+        var want = hovered != null && !IsPreviewCandidate(hovered) ? hovered.Name : null;
 
         // 光标离开上次采样点超过 3px，或目标换了 → 重新计时（"停稳"的定义）
         if (double.IsNaN(_tipProbeX) || Math.Abs(mx - _tipProbeX) > 3 || want != _tipWant)
@@ -2315,6 +2344,11 @@ public partial class DockWindow : Window
 
     private void OnMouseLeave(object sender, MouseEventArgs e)
     {
+        // "假离开"：应用启动/退出会让 Dock 重建图标（IconCanvas 清空重加），鼠标下的元素被换掉，
+        // WPF 就发一次 MouseLeave——但光标其实还停在 Dock 上。以前这里直接把 _mouseX 清空，
+        // 于是鼠标不动的这段时间里放大、气泡、多窗口预览全都不会再出现（要晃一下鼠标才恢复）。
+        if (!_dragging && TryRecoverHoverFromCursor()) { EnsureFrames(); return; }
+
         _mouseX = null;
         _tipName = null;
         _tipWant = null;
@@ -2323,6 +2357,31 @@ public partial class DockWindow : Window
         _lastTipX = _lastTipY = -9999;
         _tipWindow?.HideTip();
         EnsureFrames();     // 放大量要在后续帧里缓缓回落到 0
+    }
+
+    /// <summary>
+    /// 光标真的还在 Dock 条上吗？在的话把 _mouseX 按真实光标位置恢复（离开事件的"假离开"就靠它区分）。
+    /// 只认"落在条的高度范围内且横向在窗口内"，光标进到预览卡片里（条上方）不算。
+    /// </summary>
+    private bool TryRecoverHoverFromCursor()
+    {
+        try
+        {
+            if (!Native.GetCursorPos(out var pt)) return false;
+            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            if (dpi <= 0) dpi = 1;
+            var xDip = pt.X / dpi;
+            var yDip = pt.Y / dpi;
+            var barTop = Top + Height - BarBottomMargin - BarHeight;
+            if (yDip < barTop || yDip > Top + Height) return false;
+            if (xDip < Left || xDip > Left + Width) return false;
+            _mouseX = xDip - Left;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <param name="loose">true=按"整个槽位"判定（图标 + 两侧各半个间隙），用于气泡：光标掠过缝隙时仍算在邻近图标上。
@@ -2363,6 +2422,331 @@ public partial class DockWindow : Window
         _tipWindow.ShowTip(v.Entry.Name, centerX, iconTop - 6);
     }
 
+    // ---------------- 多窗口预览（悬停图标 → 各窗口标题 + 缩略图） ----------------
+    //
+    // 交互（对齐 macOS）：
+    //   · 光标停在一个"有 ≥2 个窗口"的图标上 0.28s → 图标上方弹出卡片条，每张 = 一个窗口（标题 + 实时缩略图）；
+    //   · 光标移到卡片上时 Dock 收不到 MouseMove，靠跟踪定时器看全局光标位置，同时把图标钉在放大态；
+    //   · 点某张卡 → 该窗口置前（最小化的走"从图标里长回来"的还原动画）；
+    //   · 光标离开图标和预览超过 0.22s → 收起。
+
+    /// <summary>
+    /// 这个图标该不该弹窗口预览：有"最小化的窗口"才弹——开在屏幕上的窗口都不算（它们不进预览），
+    /// 所以一个应用哪怕有 3 个窗口、只要全都开着，悬停就只弹名称气泡。
+    /// </summary>
+    private bool IsPreviewCandidate(DockEntry entry) =>
+        !entry.IsTrash && !entry.IsLaunchpad && entry.Windows.Any(w => Native.IsIconic(w.Hwnd));
+
+    /// <summary>每帧调用：悬停计时 + 该收该弹。真正的收起判定在跟踪定时器里（光标可能已经不在 Dock 上）。</summary>
+    private void UpdatePreview(double now)
+    {
+        if (_mouseX == null) return;    // 光标已离开 Dock：预览的收放交给跟踪定时器
+        if (_dragging || _busyRestoring || _busyMinAnim || _animLayerBusy)
+        {
+            if (_previewEntry != null || _previewWantEntry != null)
+            {
+                _previewWantEntry = null;
+                HidePreview();
+            }
+            return;
+        }
+
+        var idx = HitIndex(_mouseX.Value);
+        var entry = idx >= 0 ? _visuals[idx].Entry : null;
+        if (entry == null || !IsPreviewCandidate(entry))
+        {
+            _previewWantEntry = null;
+            if (_previewEntry != null) HidePreview();
+            return;
+        }
+
+        if (ReferenceEquals(_previewEntry, entry)) return;   // 这个图标的预览已经开着
+        if (_previewEntry != null) HidePreview();            // 换到别的图标：先收旧的
+
+        if (!ReferenceEquals(_previewWantEntry, entry))
+        {
+            _previewWantEntry = entry;
+            _previewWantSince = now;
+        }
+
+        // 和名称气泡同一个判据：波浪到 95%、平滑光标追上真实光标，才算"停稳"
+        var waveBusy = Math.Abs(1 - _hover) > 0.05 || Math.Abs(_mouseX.Value - _cursorX) > 1.0;
+        if (now - _previewWantSince < PreviewDelay || waveBusy) return;
+        ShowPreviewFor(entry);
+    }
+
+    private void ShowPreviewFor(DockEntry entry)
+    {
+        if (_preview == null) return;
+        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
+        if (v == null) return;
+
+        // 只把"没开在屏幕上"的窗口放进预览（用户 12-01 明确要求）：
+        // 已经打开的窗口——不管是不是前台，只要还在屏幕上都算"已经打开"，一律不进预览；
+        // 两个窗口都打开着，预览里就是空的（这时候只弹名称气泡）。预览只收最小化的窗口。
+        var items = new List<PreviewItem>();
+        var skipped = 0;
+        for (var i = 0; i < entry.Windows.Count && items.Count < 8; i++)
+        {
+            var w = entry.Windows[i];
+            if (w.Hwnd == IntPtr.Zero) continue;
+            // 最小化状态用即时查询：entry.Windows 每 1.5s 才刷新一次，刚最小化/还原的窗口
+            // 用缓存值会让卡片状态标错（实测：刚吸入图标就悬停，卡片还是旧状态）
+            var minimized = Native.IsIconic(w.Hwnd);
+            if (!minimized)
+            {
+                skipped++;
+                continue;
+            }
+            var title = string.IsNullOrWhiteSpace(w.Title) ? $"{entry.Name}（窗口 {items.Count + 1}）" : w.Title;
+            items.Add(new PreviewItem { Hwnd = w.Hwnd, Title = title, Minimized = minimized });
+        }
+        if (items.Count < 1) return;
+
+        // 名称气泡让位（它的"位置没变就不动"去重也要重置，否则下次回到同一处出不来）
+        _tipName = null;
+        _tipWant = null;
+        _tipPending = false;
+        _tipWindow?.HideTip();
+        _lastTipX = _lastTipY = -9999;
+
+        var barTop = Height - BarBottomMargin - BarHeight;
+        var centerX = Left + v.BaseCenter + v.CurOffset;
+        var iconBottom = Top + barTop + v.CurTop + _iconSize;
+        var iconTop = iconBottom - _iconSize * Math.Max(1.0, v.CurScale);
+
+        _previewEntry = entry;
+        _previewOutsideSince = 0;
+        // 光标马上要移到预览上（Dock 收不到 MouseMove）：把放大钉在这个图标上
+        _hoverPin = v.BaseCenter;
+        _preview.ShowPreview(items, entry.Icon, centerX, iconTop - 8, MonitorRectDip());
+        RunLog.AppendFly($"preview: show {entry.Name} cards={items.Count} " +
+                         $"total={entry.Windows.Count} skipOpen={skipped} " +
+                         $"anchor={centerX:0},{iconTop - 8:0} at={_preview.Left:0},{_preview.Top:0}");
+        StartPreviewTracking();
+        CapturePreviewThumbs(entry, items);
+    }
+
+    /// <summary>缩略图在后台并行抓（PrintWindow 一个窗口 100~300ms，串联 3 个窗口要 1 秒，太慢）。</summary>
+    private void CapturePreviewThumbs(DockEntry entry, List<PreviewItem> items)
+    {
+        var targets = items.Select(i => (i.Hwnd, i.Minimized)).ToList();
+        var now = _clock.Elapsed.TotalSeconds;
+
+        // 6 秒内抓过的画面直接用：反复扫过同一排图标不该每次都重新抓一遍
+        var cached = new Dictionary<int, BitmapSource>();
+        for (var i = 0; i < targets.Count; i++)
+        {
+            if (_previewThumbCache.TryGetValue(targets[i].Hwnd, out var c) && now - c.At < PreviewThumbTtl)
+                cached[i] = c.Shot;
+        }
+        if (cached.Count > 0)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_preview == null || !_preview.IsOpen || !ReferenceEquals(_previewEntry, entry)) return;
+                foreach (var kv in cached) _preview.SetThumb(kv.Key, kv.Value);
+            }));
+        }
+
+        var todo = Enumerable.Range(0, targets.Count).Where(i => !cached.ContainsKey(i)).ToList();
+        if (todo.Count == 0) return;
+
+        var hwnds = targets.Select(t => t.Hwnd).ToList();
+        var mins = targets.Select(t => t.Minimized).ToList();
+        Task.Run(() =>
+        {
+            var shots = new (int Index, BitmapSource Shot)[todo.Count];
+            Parallel.For(0, todo.Count, k =>
+            {
+                var i = todo[k];
+                try
+                {
+                    BitmapSource? shot = null;
+                    // 最小化窗口系统不合成，现抓基本是小条/黑图：先用窗口还看得见时存下的画面
+                    // （最小化动画快照 + 预存缩略图，新的在前），逐张挑第一张"有内容"的。
+                    // "白板/黑板帧"只在预览这一侧过滤，动画替身画面不能用这条判据。
+                    foreach (var stored in RunningApps.GetStoredShots(hwnds[i], TimeSpan.FromMinutes(30)))
+                    {
+                        if (RunningApps.IsUnusableShot(stored)) continue;
+                        shot = stored;
+                        break;
+                    }
+                    // 没有存图再现抓（Capture 已按还原尺寸建位图）。重试给 DWM 时间把内容画上去。
+                    for (var attempt = 0; shot == null && attempt < 4; attempt++)
+                    {
+                        if (attempt > 0) Thread.Sleep(attempt == 1 ? 90 : 220);
+                        var live = RunningApps.Capture(hwnds[i]);
+                        if (live != null && !RunningApps.IsUnusableShot(live)) shot = live;
+                    }
+                    if (shot == null)
+                    {
+                        RunLog.AppendFly($"preview: thumb failed hwnd={hwnds[i]} minimized={mins[i]} (keep placeholder)");
+                        return;
+                    }
+                    var scaled = RunningApps.Downscale(shot, PreviewThumbWidth) ?? shot;
+                    shots[k] = (i, scaled);
+                }
+                catch
+                {
+                    // 单个窗口抓图失败 → 这张卡保留应用图标占位
+                }
+            });
+            var got = shots.Where(s => s.Shot != null).ToList();
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                foreach (var (index, shot) in got)
+                    _previewThumbCache[hwnds[index]] = (shot, _clock.Elapsed.TotalSeconds);
+                PruneThumbCache();
+                // 抓完时预览可能已经收起/换成别的应用：只补还给同一个应用
+                if (_preview == null || !_preview.IsOpen || !ReferenceEquals(_previewEntry, entry)) return;
+                foreach (var (index, shot) in got) _preview.SetThumb(index, shot);
+                RunLog.AppendFly($"preview: thumbs {entry.Name} ready={got.Count}/{targets.Count} " +
+                                 $"cached={cached.Count}");
+            }));
+        });
+    }
+
+    private void PruneThumbCache()
+    {
+        if (_previewThumbCache.Count <= 32) return;
+        var now = _clock.Elapsed.TotalSeconds;
+        foreach (var key in _previewThumbCache.Where(kv => now - kv.Value.At > PreviewThumbTtl)
+                     .Select(kv => kv.Key).ToList())
+            _previewThumbCache.Remove(key);
+        if (_previewThumbCache.Count <= 32) return;
+        foreach (var key in _previewThumbCache.OrderBy(kv => kv.Value.At).Take(_previewThumbCache.Count - 32)
+                     .Select(kv => kv.Key).ToList())
+            _previewThumbCache.Remove(key);
+    }
+
+    private static BitmapSource? DownscaleShot(BitmapSource shot, int targetWidth)
+    {
+        try
+        {
+            if (shot.PixelWidth <= targetWidth) return shot;
+            var scale = (double)targetWidth / shot.PixelWidth;
+            var tb = new TransformedBitmap(shot, new ScaleTransform(scale, scale));
+            tb.Freeze();
+            return tb;
+        }
+        catch
+        {
+            return shot;
+        }
+    }
+
+    /// <summary>图标所在显示器的整块矩形（DIP）：预览窗口不能跑到屏幕外。</summary>
+    private Rect MonitorRectDip()
+    {
+        try
+        {
+            var mon = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
+            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+            if (Native.GetMonitorInfoW(mon, ref info))
+            {
+                var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+                if (dpi <= 0) dpi = 1;
+                var r = info.rcMonitor;
+                return new Rect(r.Left / dpi, r.Top / dpi, r.Width / dpi, r.Height / dpi);
+            }
+        }
+        catch
+        {
+            // 拿不到显示器信息就用主屏工作区兜底
+        }
+        var wa = SystemParameters.WorkArea;
+        return new Rect(wa.Left, wa.Top, wa.Width, wa.Height);
+    }
+
+    private void StartPreviewTracking()
+    {
+        if (_previewTrackTimer == null)
+        {
+            _previewTrackTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(55),
+            };
+            _previewTrackTimer.Tick += (_, _) => TrackPreviewOpen();
+        }
+        _previewTrackTimer.Start();
+    }
+
+    /// <summary>
+    /// 预览开着时的收放判定：光标在图标上或在卡片上就留着，两处都不在且超过宽限期才收。
+    /// 用全局光标 + 物理像素矩形，避开"Dock 和预览窗口 DPI 可能不同"的换算错误。
+    /// </summary>
+    private void TrackPreviewOpen()
+    {
+        if (_preview == null || !_preview.IsOpen || _previewEntry == null)
+        {
+            _previewTrackTimer?.Stop();
+            return;
+        }
+        var entry = _previewEntry;
+        if (!_entries.Contains(entry) || !IsPreviewCandidate(entry))
+        {
+            HidePreview();      // 窗口被关掉/应用退出：预览内容已经不对了
+            return;
+        }
+        if (!Native.GetCursorPos(out var pt)) return;
+
+        var inside = _preview.ContainsScreenPx(new Point(pt.X, pt.Y));
+        if (!inside && _hwnd != IntPtr.Zero && Native.GetWindowRect(_hwnd, out var wr))
+            inside = pt.X >= wr.Left && pt.X <= wr.Right && pt.Y >= wr.Top && pt.Y <= wr.Bottom;
+        if (inside)
+        {
+            _previewOutsideSince = 0;
+            return;
+        }
+
+        var now = _clock.Elapsed.TotalSeconds;
+        if (_previewOutsideSince <= 0)
+        {
+            _previewOutsideSince = now;
+            return;
+        }
+        if (now - _previewOutsideSince >= PreviewLeaveGrace) HidePreview();
+    }
+
+    private void HidePreview()
+    {
+        var had = _previewEntry != null || (_preview?.IsOpen ?? false);
+        _previewEntry = null;
+        _previewWantEntry = null;
+        _hoverPin = null;
+        _previewOutsideSince = 0;
+        _previewTrackTimer?.Stop();
+        try { _preview?.HidePreview(); } catch { }
+        if (!had) return;
+        EnsureFrames();     // 图标要缓缓落回原大小
+    }
+
+    /// <summary>点了预览里的某张卡片：激活那个窗口（最小化的走"从图标里长回来"）。</summary>
+    private void OnPreviewChosen(PreviewItem item)
+    {
+        var entry = _previewEntry;
+        HidePreview();
+        if (entry == null) return;
+        var win = entry.Windows.FirstOrDefault(w => w.Hwnd == item.Hwnd);
+        RunLog.AppendFly($"preview: click {entry.Name} hwnd={item.Hwnd} title=\"{item.Title}\" " +
+                         $"minimized={item.Minimized} found={win != null}");
+        if (win == null) return;
+        try
+        {
+            ClearAppBadge(entry);
+            AppOpenedByUser?.Invoke(entry.ExePath, win.Hwnd);
+        }
+        catch
+        {
+            // 角标/通知联动失败不影响切换窗口
+        }
+        if (win.Minimized && !_busyRestoring && !_busyMinAnim && !_animLayerBusy)
+            AnimateRestore(entry, win);
+        else
+            RunningApps.Activate(win.Hwnd);
+    }
+
     private void OnMouseUp(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton != MouseButton.Left) return;
@@ -2381,6 +2765,7 @@ public partial class DockWindow : Window
         var idx = HitIndex(e.GetPosition(Bar).X);
         if (idx < 0) return;
         e.Handled = true;
+        if (_previewEntry != null) HidePreview();     // 直接点图标：收起预览，按"打开应用"处理
         // 点击是唯一会让 Dock 直接执行外部动作的入口，这里兜住所有异常：
         // 单个动作失败只写日志，绝不能让桌面上的任务栏被"顺手恢复"（表现为 Dock 突然消失）。
         try
@@ -3322,10 +3707,24 @@ public partial class DockWindow : Window
             // 以前这里拿 `entry.Icon`（256px 应用图标）当整块纹理拉伸成窗口 ——
             // 用户描述"最大化时出现一个图标变大"就是它：图标被放成窗口大小，糊成一坨。
             // 现在用"窗口形状的暗色占位"，形态仍然从 Dock 图标长出来，但不会被看成"图标放大"。
-            shot = BuildPlaceholderShot(fallbackTarget.Value);
-            targetPx = fallbackTarget.Value;
-            fallbackAnim = true;
-            source = $"fallback:{reason}";
+            // 没有动画快照时别再直接上深色占位块 —— 那就是用户看到的"点图标出来时闪一下"（占位块长开 → 真窗口浮现）。
+            // 预存缩略图（窗口还看得见时存的画面，最小化/还原都可复用）有就用它，图像是真的，观感差别只在清晰度。
+            var stored = RunningApps.GetStoredShots(window.Hwnd, TimeSpan.FromMinutes(30))
+                                     .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
+            if (stored != null)
+            {
+                shot = stored;
+                targetPx = fallbackTarget.Value;
+                fallbackAnim = false;        // 有真画面就按正常时长播，不用那段"快速糊过去"的短动画
+                source = $"fallback:{reason}+storedThumb";
+            }
+            else
+            {
+                shot = BuildPlaceholderShot(fallbackTarget.Value);
+                targetPx = fallbackTarget.Value;
+                fallbackAnim = true;
+                source = $"fallback:{reason}";
+            }
         }
 
         if (iconPx == null)
@@ -3877,6 +4276,60 @@ public partial class DockWindow : Window
         if (entry != null && window != null) AnimateRestore(entry, window);
     }
 
+    /// <summary>自检用：某个窗口所属应用在 Dock 上的全部窗口（顺序 = 枚举顺序 = 预览卡片顺序）。</summary>
+    internal List<AppWindow> EntryWindowsFor(IntPtr hwnd)
+    {
+        var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+        return entry?.Windows.ToList() ?? new List<AppWindow>();
+    }
+
+    /// <summary>自检用：应用（按窗口句柄定位）的 Dock 图标屏幕矩形（物理像素）。</summary>
+    internal Rect? IconRectForEntry(IntPtr hwnd) => IconRectForWindow(hwnd);
+
+    internal bool PreviewOpen => _preview?.IsOpen == true;
+
+    /// <summary>自检用：当前预览里的卡片数据（没开预览就是 null）。</summary>
+    internal IReadOnlyList<PreviewItem>? PreviewItems => _preview?.IsOpen == true ? _preview.Items : null;
+
+    /// <summary>自检用：第 index 张卡片在屏幕上的矩形（物理像素）。</summary>
+    internal Rect? PreviewCardRectPx(int index) => _preview?.CardRectPx(index);
+
+    /// <summary>自检用：预览里的缩略图是否全都到位了。</summary>
+    internal bool PreviewThumbsReady => _preview?.ThumbsReady == true;
+
+    /// <summary>自检用：预览窗口的屏幕矩形（物理像素）。</summary>
+    internal Rect? PreviewWindowRectPx()
+    {
+        if (_preview == null || !_preview.IsOpen || _preview.Hwnd == IntPtr.Zero) return null;
+        if (!Native.GetWindowRect(_preview.Hwnd, out var r)) return null;
+        return new Rect(r.Left, r.Top, r.Width, r.Height);
+    }
+
+    /// <summary>自检用：Dock 主窗口的屏幕矩形（物理像素）。</summary>
+    internal Rect? DockWindowRectPx()
+    {
+        if (_hwnd == IntPtr.Zero) return null;
+        if (!Native.GetWindowRect(_hwnd, out var r)) return null;
+        return new Rect(r.Left, r.Top, r.Width, r.Height);
+    }
+
+    /// <summary>自检用：光标模拟能否直接落到预览卡片上（不依赖真实鼠标轨迹）。</summary>
+    internal void TestHidePreview() => HidePreview();
+
+    /// <summary>自检用：悬停/预览状态快照（排查"为什么没弹预览"时要能看到内部状态）。</summary>
+    internal string HoverDiag()
+    {
+        var idx = _mouseX.HasValue ? HitIndex(_mouseX.Value) : -1;
+        var entry = idx >= 0 ? _visuals[idx].Entry : null;
+        Native.GetCursorPos(out var pt);
+        return $"cursor={pt.X},{pt.Y} mouseX={(_mouseX?.ToString("0.0") ?? "null")} hover={_hover:0.00} hit={idx} " +
+               $"entry={(entry?.Name ?? "null")} windows={(entry?.Windows.Count ?? 0)} " +
+               $"candidate={(entry != null && IsPreviewCandidate(entry))} " +
+               $"want={(_previewWantEntry?.Name ?? "null")} since={(_previewWantSince <= 0 ? 0 : _clock.Elapsed.TotalSeconds - _previewWantSince):0.00} " +
+               $"rendering={_renderingHooked} busy={(_busyRestoring || _busyMinAnim || _animLayerBusy)} " +
+               $"previewWin={((_preview?.IsOpen ?? false) ? "open" : "closed")}";
+    }
+
     // ---------------- 最小化 / 还原 / 最大化动画 ----------------
     //
     // 三条路径统一遵守同一个顺序，这是"只有一次动画、落点不跳、过程不黑屏"的关键：
@@ -3913,6 +4366,7 @@ public partial class DockWindow : Window
     // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
     private Rect _claimRectPx;   // 认领时窗口的屏幕矩形（up 时用它判断窗口有没有被拖动）
+    private bool _claimFreshArmed;   // 本次认领已经用"新抓图"预盖过了（预盖用的旧图不能再盖回去）
 
     // 启动/退出序列：任务栏截图替身 + Dock 滑动
     private TaskbarGhostWindow? _taskbarGhost;
@@ -4058,7 +4512,24 @@ public partial class DockWindow : Window
         // 还原侧用"最后可见矩形 + 图标"的 fallback 动画兜底。
         var iconic = Native.IsIconic(hwnd);
         RunLog.AppendFly($"fly: skip event-path minimize hwnd={hwnd} iconic={iconic} (system animation only)");
-        if (iconic) return;
+        if (iconic)
+        {
+            // 这条路径以前什么都不存，之后点图标还原就"没有画面"，只能播占位块（= 闪一下）。
+            // 现在把 3 秒内刚抓过的前台画面补存成快照（矩形和最后一次可见矩形对得上才用，避免存错落点）。
+            var fresh = RunningApps.GetFreshForeground(hwnd, TimeSpan.FromSeconds(3));
+            var lastVis = RunningApps.GetLastVisibleRect(hwnd, TimeSpan.FromMinutes(30));
+            if (fresh != null &&
+                (lastVis == null ||
+                 (Math.Abs(fresh.Value.RectPx.Left - lastVis.Value.Left) <= 6 &&
+                  Math.Abs(fresh.Value.RectPx.Top - lastVis.Value.Top) <= 6 &&
+                  Math.Abs(fresh.Value.RectPx.Width - lastVis.Value.Width) <= 6 &&
+                  Math.Abs(fresh.Value.RectPx.Height - lastVis.Value.Height) <= 6)))
+            {
+                RunningApps.StoreSnapshotIfAbsent(hwnd, fresh.Value.Shot, fresh.Value.RectPx);
+                RunLog.AppendFly($"fly: event-path minimize stores recent foreground shot hwnd={hwnd}");
+            }
+            return;
+        }
 
         Task.Run(() =>
         {
@@ -4113,6 +4584,19 @@ public partial class DockWindow : Window
         DisableTransitions(root);   // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去
         RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
 
+        _claimFreshArmed = false;
+
+        // 先用"刚刚的前台抓图"把替身预盖上：新抓图要 100~200ms（大窗口更久），而点击到窗口被系统最小化
+        // 往往只有 ~100ms，来不及盖就是用户看到的"闪一下"。窗口内容 3 秒内基本没变、矩形也对得上就可以先盖，
+        // 新抓图到了再换成它。矩形对不上（窗口刚被挪过/缩放过）就不用，宁可不预盖也不盖错位置。
+        var recent = RunningApps.GetFreshForeground(root, TimeSpan.FromSeconds(3));
+        if (recent != null &&
+            Math.Abs(recent.Value.RectPx.Left - r.Left) <= 4 && Math.Abs(recent.Value.RectPx.Top - r.Top) <= 4 &&
+            Math.Abs(recent.Value.RectPx.Width - r.Width) <= 4 && Math.Abs(recent.Value.RectPx.Height - r.Height) <= 4)
+        {
+            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(recent), token, stale: true);
+        }
+
         WarmClaimTexture(root, prep, token);
 
         _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
@@ -4149,7 +4633,8 @@ public partial class DockWindow : Window
     /// 抓图完成后：先把纹理传进替身层，再把替身"预盖"到窗口上（画面和窗口一模一样，看不出区别）。
     /// 这样 0x16 到来时窗口外壳已经消失也无所谓——替身早就盖住了，看不到中间那一下闪。
     /// </summary>
-    private void WarmClaimTexture(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?> prep, object token)
+    private void WarmClaimTexture(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?> prep, object token,
+        bool stale = false)
     {
         _ = prep.ContinueWith(t =>
         {
@@ -4157,6 +4642,8 @@ public partial class DockWindow : Window
             var (shot, rectPx) = t.Result.Value;
 
             // 纹理上传最贵，先在后台线程做（SetTexture 内部有锁）；0x16 时 PrepareFly 遇到同一张图会跳过
+            // 预盖用的旧图：新抓图已经到位就不再上传，免得旧图的上传晚到、盖掉新图
+            if (stale && _claimFreshArmed) return;
             try { _dcompFly?.SetTexture(shot); }
             catch (Exception ex) { RunLog.AppendFly("minhook: claim warm failed " + ex.Message); }
 
@@ -4166,6 +4653,8 @@ public partial class DockWindow : Window
                 var c = _pendingClaim;
                 if (c == null || c.Value.Hwnd != hwnd) return;
                 if (_animLayerBusy || _busyMinAnim || _busyRestoring) return;
+                if (stale && _claimFreshArmed) return;     // 新抓图已经盖上了，旧图别再盖回去
+                if (!stale) _claimFreshArmed = true;
 
                 var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
                 var iconPx = entry != null ? IconScreenRectPx(entry) : null;
@@ -4174,7 +4663,7 @@ public partial class DockWindow : Window
                 if (!PrepareFly(shot, rectPx, iconPx.Value, 1f, out var fromRel, out var iconRel, out var layer)) return;
                 layer!.PresentStatic(fromRel);
                 _claimLayerShown = (hwnd, fromRel, iconRel);
-                RunLog.AppendFly($"minhook: claim layer armed hwnd={hwnd}");
+                RunLog.AppendFly($"minhook: claim layer armed hwnd={hwnd}{(stale ? " (recent-foreground, fresh shot pending)" : "")}");
             });
         }, TaskScheduler.Default);
     }
@@ -4386,6 +4875,10 @@ public partial class DockWindow : Window
             {
                 // lParam 只在回调期间有效：先把结构拷出来，再跨线程用
                 var data = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                // 自检模式留痕：能区分"钩子根本没收到这次点击"和"收到了但判定成不用拦"
+                if (AllowInjectedForTest && msg == Native.WM_LBUTTONDOWN)
+                    RunLog.AppendFly($"minhook: lldown at={data.pt.X},{data.pt.Y} " +
+                                     $"injected={(data.flags & Native.LLMHF_INJECTED) != 0}");
                 var swallow = false;
                 try
                 {
@@ -4426,9 +4919,21 @@ public partial class DockWindow : Window
     {
         // 快速命中检查（钩子里必须极快返回）：从点下位置拿根窗口，向它发 WM_NCHITTEST
         var hwnd = Native.WindowFromPoint(new Native.POINT { X = x, Y = y });
+        var root = hwnd == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hwnd, Native.GA_ROOT);
+        if (AllowInjectedForTest)
+            RunLog.AppendFly($"minhook: lldown chain at={x},{y} hwnd={hwnd} root={root} self={_hwnd} " +
+                             $"vis={(root != IntPtr.Zero && Native.IsWindowVisible(root))} " +
+                             $"iconic={(root != IntPtr.Zero && Native.IsIconic(root))}");
         if (hwnd == IntPtr.Zero) return false;
-        var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
         if (root == IntPtr.Zero || root == _hwnd) return false;
+        // Dock 自己的窗口（名称气泡、窗口预览卡片…）不参与最小化拦截：
+        // 预览卡片是独立窗口，右上角也会被判成"标题栏按钮区"，会把点卡片误吞掉。
+        Native.GetWindowThreadProcessId(root, out var rootPid);
+        if (rootPid == (uint)Environment.ProcessId)
+        {
+            RunLog.AppendFly($"minhook: skip own window hwnd={root} at={x},{y}");
+            return false;
+        }
         if (!Native.IsWindowVisible(root) || Native.IsIconic(root)) return false;
 
         // 超时/失败时 hit 保持 0，会被当成"不在按钮上"静默放行——这里记一笔，方便区分"没点到"和"窗口卡了"
@@ -4441,6 +4946,8 @@ public partial class DockWindow : Window
         }
 
         var ht = (int)hit;
+        if (AllowInjectedForTest)
+            RunLog.AppendFly($"minhook: lldown probe root={root} ht={ht} at={x},{y}");
         var isMinButton = ht == Native.HTMINBUTTON;   // 最大化按钮(HTMAXBUTTON)不拦：交回系统动画
         var customCaption = false;
         if (!isMinButton && (ht == Native.HTCLIENT || ht == Native.HTCAPTION))
