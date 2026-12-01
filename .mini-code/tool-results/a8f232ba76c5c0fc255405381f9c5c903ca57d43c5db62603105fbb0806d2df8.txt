@@ -1,7 +1,0 @@
-<tool_output>
-hwnd=0 visible=False enabled=False
-after SW_SHOW(5) visible=False
-after SW_SHOWNORMAL(1) visible=False
-after SW_RESTORE(9) visible=False
-after SW_SHOWNOACTIVATE(4) visible=False
-</tool_output>

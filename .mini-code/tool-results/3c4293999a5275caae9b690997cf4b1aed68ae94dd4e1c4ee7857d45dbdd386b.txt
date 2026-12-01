@@ -1,8 +1,0 @@
-<tool_output>
-hwnd=0 visible=False
-
-   Id MainWindowTitle StartTime          
-   -- --------------- ---------          
-12736                 2026/11/29 18:38:30
-31724                 2026/11/29 18:19:08
-</tool_output>

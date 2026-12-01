@@ -1,5 +1,0 @@
-<tool_output>
-ok
-105:    private double _contentScale = 1;                   // 降采样倍数：swapchain 像素 / 目标区域像素
-465:                _contentScale = scale;
-</tool_output>

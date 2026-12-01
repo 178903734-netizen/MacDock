@@ -1,4 +1,0 @@
-<tool_output>
-taskbarVisible=False
-dockProcs=0
-</tool_output>

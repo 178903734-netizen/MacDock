@@ -1,9 +1,0 @@
-<tool_output>
-total 28
-drwxr-xr-x 1 23764 197609     0 Nov 29 21:15 .
-drwxr-xr-x 1 23764 197609     0 Nov 29 21:15 ..
--rw-r--r-- 1 23764 197609 23384 Nov 29 21:15 f00.png
-21:15:59.060 restore: afterHide luma=250.8 rect=1023x707
-21:16:00.531 test-minimize: final iconic=False rect=1002,175 1023x707 delta=(0,0)
-21:16:00.531 test-minimize: finished at phase=9
-</tool_output>

@@ -1,6 +1,0 @@
-<tool_output>
-docks=2
-notepads=0
-probes=1
-taskbarVisible=False
-</tool_output>

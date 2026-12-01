@@ -1,7 +1,0 @@
-<tool_output>
-Id ProcessName     
-   -- -----------     
-12316 MacDockPrototype
-27992 MacDockPrototype
-taskbarVisible=False
-</tool_output>

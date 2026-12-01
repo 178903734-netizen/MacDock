@@ -1,7 +1,0 @@
-<tool_output>
-fps=40.6 costMs=0.4 dtMaxMs=59.6 at=20:39:46
-fps=52.4 costMs=0.0 dtMaxMs=60.0 at=20:39:47
-fps=48.8 costMs=0.1 dtMaxMs=60.0 at=20:39:48
-taskbarVisible=False
-procs=1
-</tool_output>

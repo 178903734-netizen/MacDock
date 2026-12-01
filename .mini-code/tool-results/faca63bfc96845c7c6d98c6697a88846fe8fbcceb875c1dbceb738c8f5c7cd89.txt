@@ -1,4 +1,0 @@
-<tool_output>
-lnk -> D:\MacDock\release\win-x64\MacDockPrototype.exe
-docks=1 notepad=0
-</tool_output>

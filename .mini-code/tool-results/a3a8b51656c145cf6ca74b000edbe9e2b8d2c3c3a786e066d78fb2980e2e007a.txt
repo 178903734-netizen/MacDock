@@ -1,6 +1,0 @@
-<tool_output>
-hwnd=461642     pid=30348  HT=1   ok=1 rect=1328,415 1365x1240 proc=Weixin class=Qt51514QWindowIcon title=΢��
-hwnd=131800     pid=9512   HT=1   ok=1 rect=0,0 3840x2160 proc=TextInputHost class=Windows.UI.Core.CoreWindow title=Microsoft Text Input Application
---- HT=1(HTCLIENT) 的窗口就是自绘标题栏候�?---
-总候选数(HT=1): 2
-</tool_output>

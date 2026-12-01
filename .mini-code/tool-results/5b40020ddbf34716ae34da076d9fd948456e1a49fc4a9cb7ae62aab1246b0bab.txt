@@ -1,6 +1,0 @@
-<tool_output>
-1 normal    showCmd=1 flags=0 rcNormal=991,175 1045x718 | ExtFrame=1002,175 1023x707 | iconic=False zoomed=False
-2 maximized showCmd=3 flags=2 rcNormal=991,175 1045x718 | ExtFrame=0,0 3840x2090 | iconic=False zoomed=True
-3 max->min  showCmd=2 flags=2 rcNormal=991,175 1045x718 | ExtFrame=-31989,-32000 254x45 | iconic=True zoomed=False
-killed
-</tool_output>

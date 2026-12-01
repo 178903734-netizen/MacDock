@@ -1,5 +1,0 @@
-<tool_output>
-notepads=0
-docks=0
-840 fly.log
-</tool_output>

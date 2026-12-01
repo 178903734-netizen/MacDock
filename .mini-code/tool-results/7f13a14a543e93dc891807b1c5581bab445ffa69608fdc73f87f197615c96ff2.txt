@@ -1,7 +1,0 @@
-<tool_output>
-fps=53.7 costMs=0.0 dtMaxMs=36.8 at=18:47:59
-fps=54.0 costMs=0.0 dtMaxMs=59.9 at=18:48:00
-fps=52.5 costMs=0.0 dtMaxMs=50.2 at=18:48:03
-fps=50.0 costMs=0.0 dtMaxMs=49.2 at=18:48:08
-docks=1 notepad=0
-</tool_output>

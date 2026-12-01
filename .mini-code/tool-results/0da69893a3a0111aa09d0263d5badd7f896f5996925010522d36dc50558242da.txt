@@ -1,5 +1,0 @@
-<tool_output>
-docks=0
-D:\MacDock\prototype\DCompFlyLayer.cs(452,49): warning CS8625: 无法将 null 字面量转换为非 null 的引用类型。 [D:\MacDock\prototype\MacDockPrototype.csproj]
-D:\MacDock\prototype\FlyLayer.cs(205,19): warning CS8602: 解引用可能出现空引用。 [D:\MacDock\prototype\MacDockPrototype.csproj]
-</tool_output>

@@ -1,9 +1,0 @@
-<tool_output>
-f00.png
-f01.png
-f02.png
-f03.png
-f04.png
-21:17:40.389 test-minimize: final iconic=False rect=1002,175 1023x707 delta=(0,0)
-21:17:40.389 test-minimize: finished at phase=9
-</tool_output>

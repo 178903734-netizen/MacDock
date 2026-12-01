@@ -1,6 +1,0 @@
-<tool_output>
-docks=0
-notepads=0
-docks after relaunch=2
-taskbarVisible=False
-</tool_output>
