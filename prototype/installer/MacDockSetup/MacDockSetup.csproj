@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MacDockSetup</AssemblyName>
+    <RootNamespace>MacDockSetup</RootNamespace>
+    <ApplicationIcon>..\..\assets\MacDock.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Company>MacDock</Company>
+    <Product>MacDock 安装程序</Product>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- 框架依赖 + 单文件：payload 已经内嵌在资源里，这里只把自己打成一个 exe -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- payload.zip 由 build-installer.ps1 生成：MacDock 主程序全部文件 -->
+    <EmbeddedResource Include="payload\payload.zip" LogicalName="payload.zip" Condition="Exists('payload\payload.zip')" />
+    <!-- 卸载程序也一起带走，装到安装目录里给"添加或删除程序"用 -->
+    <EmbeddedResource Include="payload\MacDockUninstall.exe" LogicalName="MacDockUninstall.exe"
+                      Condition="Exists('payload\MacDockUninstall.exe')" />
+  </ItemGroup>
+
+</Project>

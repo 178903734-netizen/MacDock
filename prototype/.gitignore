@@ -1,0 +1,12 @@
+.mini-code/
+.mini-code-backups/
+bin/
+obj/
+publish/
+publish-claim/
+publish-claim-next/
+shots/
+_shots/
+*.cer
+*.pfx
+*.zip

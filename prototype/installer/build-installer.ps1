@@ -1,0 +1,52 @@
+﻿# MacDock 打包脚本：主程序 → payload.zip → 卸载程序 → setup.exe
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1
+#
+# 产物：installer\dist\MacDock-Setup-1.0.0.exe（双击即可安装）
+# 说明：框架依赖（需要 .NET 8 桌面运行时），装出来约 28 MB，启动快，不需要每次开机自解压。
+
+$ErrorActionPreference = 'Stop'
+
+$root      = Split-Path -Parent $PSScriptRoot          # D:\MacDock\prototype（仓库根）
+$protoDir  = $root
+$stageDir  = Join-Path $PSScriptRoot 'stage'
+$appDir    = Join-Path $stageDir 'app'
+$uninstDir = Join-Path $stageDir 'uninstall'
+$setupDir  = Join-Path $stageDir 'setup'
+$payload   = Join-Path $PSScriptRoot 'MacDockSetup\payload'
+$distDir   = Join-Path $PSScriptRoot 'dist'
+$version   = '1.0.0'
+
+Write-Host '== 1/5 编译并发布 MacDock 主程序 =='
+if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force }
+dotnet publish (Join-Path $protoDir 'MacDockPrototype.csproj') -c Release -r win-x64 --self-contained false -o $appDir
+if ($LASTEXITCODE -ne 0) { throw '主程序编译失败' }
+
+# 调试符号不进安装包
+Get-ChildItem $appDir -Filter *.pdb -Recurse | Remove-Item -Force
+
+Write-Host '== 2/5 打包 payload.zip =='
+if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
+New-Item -ItemType Directory -Path $payload -Force | Out-Null
+$zip = Join-Path $payload 'payload.zip'
+if (Test-Path $zip) { Remove-Item $zip -Force }
+Compress-Archive -Path (Join-Path $appDir '*') -DestinationPath $zip -CompressionLevel Optimal
+$zipMB = [Math]::Round((Get-Item $zip).Length / 1MB, 1)
+Write-Host "   payload.zip = $zipMB MB"
+
+Write-Host '== 3/5 编译卸载程序 =='
+if (Test-Path $uninstDir) { Remove-Item $uninstDir -Recurse -Force }
+dotnet publish (Join-Path $PSScriptRoot 'MacDockUninstall\MacDockUninstall.csproj') -c Release -o $uninstDir
+if ($LASTEXITCODE -ne 0) { throw '卸载程序编译失败' }
+Copy-Item (Join-Path $uninstDir 'MacDockUninstall.exe') (Join-Path $payload 'MacDockUninstall.exe') -Force
+
+Write-Host '== 4/5 编译 setup.exe（内嵌 payload）=='
+if (Test-Path $setupDir) { Remove-Item $setupDir -Recurse -Force }
+dotnet publish (Join-Path $PSScriptRoot 'MacDockSetup\MacDockSetup.csproj') -c Release -o $setupDir
+if ($LASTEXITCODE -ne 0) { throw '安装程序编译失败' }
+
+Write-Host '== 5/5 输出到 dist =='
+New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+$out = Join-Path $distDir ("MacDock-Setup-$version.exe")
+Copy-Item (Join-Path $setupDir 'MacDockSetup.exe') $out -Force
+$mb = [Math]::Round((Get-Item $out).Length / 1MB, 1)
+Write-Host "完成：$out （$mb MB）"

@@ -1,0 +1,313 @@
+using System.Diagnostics;
+using System.IO;
+using Drawing = System.Drawing;
+using WinForms = System.Windows.Forms;
+
+namespace MacDockSetup;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        var silent = args.Any(a => a.Equals("--silent", StringComparison.OrdinalIgnoreCase) ||
+                                   a.Equals("/S", StringComparison.OrdinalIgnoreCase) ||
+                                   a.Equals("/silent", StringComparison.OrdinalIgnoreCase));
+
+        if (silent)
+        {
+            // 无人值守安装：默认位置、默认选项（开机自启 + 桌面/开始菜单快捷方式），装完不启动
+            try
+            {
+                Installer.Run(new Installer.Options());
+                return 0;
+            }
+            catch
+            {
+                return 1;
+            }
+        }
+
+        WinForms.Application.EnableVisualStyles();
+        WinForms.Application.SetCompatibleTextRenderingDefault(false);
+        WinForms.Application.Run(new SetupForm());
+        return 0;
+    }
+}
+
+internal sealed class SetupForm : WinForms.Form
+{
+    private readonly WinForms.TextBox _dirBox;
+    private readonly WinForms.CheckBox _chkAutoStart;
+    private readonly WinForms.CheckBox _chkDesktop;
+    private readonly WinForms.CheckBox _chkStartMenu;
+    private readonly WinForms.CheckBox _chkLaunch;
+    private readonly WinForms.ProgressBar _bar;
+    private readonly WinForms.Label _status;
+    private readonly WinForms.Button _btnInstall;
+    private readonly WinForms.Button _btnClose;
+    private readonly WinForms.TextBox _log;
+
+    private bool _busy;
+    private bool _installed;
+
+    public SetupForm()
+    {
+        Text = "MacDock 安装程序";
+        FormBorderStyle = WinForms.FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = WinForms.FormStartPosition.CenterScreen;
+        ClientSize = new Drawing.Size(560, 470);
+        BackColor = Drawing.Color.FromArgb(0xF7, 0xF7, 0xFA);
+        Font = new Drawing.Font("Microsoft YaHei UI", 9F);
+        Icon = TryLoadIcon();
+
+        var icon = new WinForms.PictureBox
+        {
+            Location = new Drawing.Point(20, 18),
+            Size = new Drawing.Size(48, 48),
+            SizeMode = WinForms.PictureBoxSizeMode.Zoom,
+            Image = Icon?.ToBitmap(),
+        };
+        Controls.Add(icon);
+
+        Controls.Add(new WinForms.Label
+        {
+            Text = "MacDock Desktop",
+            Location = new Drawing.Point(80, 18),
+            AutoSize = true,
+            Font = new Drawing.Font("Microsoft YaHei UI", 15F, Drawing.FontStyle.Bold),
+        });
+        Controls.Add(new WinForms.Label
+        {
+            Text = "macOS 风格 Dock · 含设置中心（Dock 背景 / 透明度 / 图标大小 / 开机自启）",
+            Location = new Drawing.Point(82, 50),
+            AutoSize = true,
+            ForeColor = Drawing.Color.FromArgb(0x66, 0x66, 0x70),
+        });
+
+        Controls.Add(new WinForms.Label
+        {
+            Text = "安装位置",
+            Location = new Drawing.Point(20, 84),
+            AutoSize = true,
+        });
+
+        _dirBox = new WinForms.TextBox
+        {
+            Location = new Drawing.Point(20, 108),
+            Width = 440,
+            Text = InstallInfo.DefaultInstallDir,
+        };
+        Controls.Add(_dirBox);
+
+        var browse = new WinForms.Button
+        {
+            Text = "浏览…",
+            Location = new Drawing.Point(468, 107),
+            Size = new Drawing.Size(72, 26),
+            FlatStyle = WinForms.FlatStyle.System,
+        };
+        browse.Click += OnBrowse;
+        Controls.Add(browse);
+
+        _chkAutoStart = NewCheck("开机自动启动（推荐）", 148);
+        _chkAutoStart.Checked = true;
+        _chkDesktop = NewCheck("在桌面创建快捷方式", 174);
+        _chkDesktop.Checked = true;
+        _chkStartMenu = NewCheck("创建开始菜单快捷方式", 200);
+        _chkStartMenu.Checked = true;
+        _chkLaunch = NewCheck("安装完成后立即启动 MacDock", 226);
+        _chkLaunch.Checked = true;
+
+        _bar = new WinForms.ProgressBar
+        {
+            Location = new Drawing.Point(20, 264),
+            Size = new Drawing.Size(520, 8),
+            Style = WinForms.ProgressBarStyle.Continuous,
+            Maximum = 100,
+        };
+        Controls.Add(_bar);
+
+        _status = new WinForms.Label
+        {
+            Text = "点「安装」开始",
+            Location = new Drawing.Point(20, 280),
+            AutoSize = true,
+            ForeColor = Drawing.Color.FromArgb(0x44, 0x44, 0x4C),
+        };
+        Controls.Add(_status);
+
+        _log = new WinForms.TextBox
+        {
+            Location = new Drawing.Point(20, 304),
+            Size = new Drawing.Size(520, 106),
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = WinForms.ScrollBars.Vertical,
+            BackColor = Drawing.Color.White,
+            BorderStyle = WinForms.BorderStyle.FixedSingle,
+            Font = new Drawing.Font("Consolas", 8.5F),
+        };
+        Controls.Add(_log);
+
+        _btnInstall = new WinForms.Button
+        {
+            Text = "安装",
+            Location = new Drawing.Point(348, 420),
+            Size = new Drawing.Size(104, 32),
+            FlatStyle = WinForms.FlatStyle.Flat,
+            BackColor = Drawing.Color.FromArgb(0x0A, 0x84, 0xFF),
+            ForeColor = Drawing.Color.White,
+        };
+        _btnInstall.FlatAppearance.BorderSize = 0;
+        _btnInstall.Click += OnInstall;
+        Controls.Add(_btnInstall);
+
+        _btnClose = new WinForms.Button
+        {
+            Text = "取消",
+            Location = new Drawing.Point(460, 420),
+            Size = new Drawing.Size(80, 32),
+            FlatStyle = WinForms.FlatStyle.System,
+        };
+        _btnClose.Click += (_, _) => Close();
+        Controls.Add(_btnClose);
+
+        Log("无需管理员权限：文件装到当前用户的 LocalAppData，快捷方式和开机自启都在 HKCU。");
+        if (!Installer.DesktopRuntimePresent())
+        {
+            Log("警告：没有检测到 .NET 8 桌面运行时，MacDock 装完可能起不来。");
+            Log("下载：https://dotnet.microsoft.com/download/dotnet/8.0 （Desktop Runtime x64）");
+        }
+    }
+
+    private WinForms.CheckBox NewCheck(string text, int y)
+    {
+        var c = new WinForms.CheckBox { Text = text, Location = new Drawing.Point(22, y), AutoSize = true };
+        Controls.Add(c);
+        return c;
+    }
+
+    private static Drawing.Icon? TryLoadIcon()
+    {
+        try { return Drawing.Icon.ExtractAssociatedIcon(WinForms.Application.ExecutablePath); }
+        catch { return null; }
+    }
+
+    private void OnBrowse(object? sender, EventArgs e)
+    {
+        using var dlg = new WinForms.FolderBrowserDialog
+        {
+            Description = "选择安装位置",
+            SelectedPath = Directory.Exists(_dirBox.Text) ? _dirBox.Text : InstallInfo.DefaultInstallDir,
+            UseDescriptionForTitle = true,
+        };
+        if (dlg.ShowDialog(this) == WinForms.DialogResult.OK) _dirBox.Text = dlg.SelectedPath;
+    }
+
+    private void Log(string line) => _log.AppendText(line + Environment.NewLine);
+
+    private void SetStatus(string text, int percent)
+    {
+        _status.Text = text;
+        _bar.Value = Math.Clamp(percent, 0, 100);
+        _status.Refresh();
+    }
+
+    // ---------------- 安装 ----------------
+
+    private async void OnInstall(object? sender, EventArgs e)
+    {
+        if (_busy) return;
+
+        if (_installed)
+        {
+            Close();
+            return;
+        }
+
+        var dir = _dirBox.Text.Trim();
+        if (dir.Length == 0)
+        {
+            WinForms.MessageBox.Show(this, "请先选一个安装位置。", "MacDock", WinForms.MessageBoxButtons.OK,
+                WinForms.MessageBoxIcon.Warning);
+            return;
+        }
+
+        // 已经在跑的话必须关掉：单实例锁会让新装的程序静默退出，用户会以为装失败
+        if (Installer.IsRunning(out var runningPath))
+        {
+            var ans = WinForms.MessageBox.Show(this,
+                "检测到 MacDock 正在运行" +
+                (string.IsNullOrEmpty(runningPath) ? "" : "（" + runningPath + "）") +
+                "。\n\n安装程序需要先关闭它（关闭时会自动恢复 Windows 任务栏）。是否继续？",
+                "MacDock 安装程序", WinForms.MessageBoxButtons.YesNo, WinForms.MessageBoxIcon.Question);
+            if (ans != WinForms.DialogResult.Yes) return;
+        }
+
+        _busy = true;
+        _btnInstall.Enabled = false;
+        _btnClose.Enabled = false;
+        _dirBox.Enabled = false;
+        foreach (var c in new[] { _chkAutoStart, _chkDesktop, _chkStartMenu, _chkLaunch }) c.Enabled = false;
+
+        var opt = new Installer.Options
+        {
+            Dir = dir,
+            AutoStart = _chkAutoStart.Checked,
+            DesktopShortcut = _chkDesktop.Checked,
+            StartMenuShortcut = _chkStartMenu.Checked,
+        };
+
+        try
+        {
+            await Task.Run(() => Installer.Run(opt, Log, (text, percent) => Ui(() => SetStatus(text, percent))));
+            _installed = true;
+            _btnInstall.Enabled = true;
+            _btnInstall.Text = "完成";
+            _btnClose.Text = "关闭";
+            _btnClose.Enabled = true;
+            SetStatus("安装完成", 100);
+            Log("—— 安装完成 ——");
+        }
+        catch (Exception ex)
+        {
+            _busy = false;
+            _btnInstall.Enabled = true;
+            _btnClose.Enabled = true;
+            SetStatus("安装失败：" + ex.Message, 0);
+            Log("错误：" + ex);
+            WinForms.MessageBox.Show(this, "安装失败：" + ex.Message, "MacDock 安装程序",
+                WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Error);
+            return;
+        }
+
+        _busy = false;
+
+        if (_chkLaunch.Checked)
+        {
+            var exe = Path.Combine(dir, InstallInfo.ExeName);
+            if (File.Exists(exe))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir });
+                    Log("已启动 MacDock。");
+                }
+                catch (Exception ex)
+                {
+                    Log("启动失败：" + ex.Message);
+                }
+            }
+        }
+    }
+
+    private void Ui(Action action)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) BeginInvoke(action);
+        else action();
+    }
+}

@@ -1,0 +1,121 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace MacDockPrototype;
+
+/// <summary>
+/// 设置中心持久化（%LOCALAPPDATA%\MacDockPrototype\settings.json）。
+/// 和 DockConfig（固定项）分开放：设置是"外观/开关"，固定项是"用户数据"，
+/// 重置外观不该把 Dock 上的图标一起清空。
+/// 任何一处改完调用 Apply()（= Save + 广播 Changed），Dock 窗口和顶栏会立刻响应。
+/// </summary>
+internal sealed class AppSettings
+{
+    // ---- 外观 ----
+    /// <summary>底座背景：dark / light / graphite / image（自定义图片）。</summary>
+    public string BarStyle { get; set; } = "dark";
+    /// <summary>自定义背景图片的绝对路径（选图时复制到设置目录，原图删了也不影响）。</summary>
+    public string BarImage { get; set; } = "";
+    /// <summary>自定义图片上的暗化遮罩 0..0.85，保证图标和放大气泡在亮图上还看得清。</summary>
+    public double BarImageDim { get; set; } = 0.35;
+    /// <summary>底座整体不透明度 0.55..1。</summary>
+    public double BarOpacity { get; set; } = 1.0;
+
+    // ---- 行为 ----
+    /// <summary>
+    /// 图标大小倍率（1.0 = 48 DIP 基准）。三档按"实际 DIP"定：
+    /// 小 0.67≈32（等于旧版本被条宽上限压出来的样子，用户熟悉的尺寸）/ 中 0.83≈40 / 大 1.0≈48。
+    /// 详见 SettingsWindow 里三个 Tag。
+    /// </summary>
+    public double IconScale { get; set; } = 0.83;
+    /// <summary>悬停放大强度 0..1；0 = 关闭放大。</summary>
+    public double Magnify { get; set; } = 1.0;
+    /// <summary>开机自动启动（写入 HKCU\...\Run，见 AutoStart）。</summary>
+    public bool AutoStart { get; set; } = true;
+
+    public static string DataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "MacDockPrototype");
+
+    public static string SettingsPath => Path.Combine(DataDir, "settings.json");
+
+    public static string BackgroundDir => Path.Combine(DataDir, "backgrounds");
+
+    /// <summary>当前生效的设置（启动时 Load 一次，之后由设置中心改）。</summary>
+    public static AppSettings Current { get; private set; } = new();
+
+    /// <summary>设置变化广播：Dock 窗口用来实时重画底座/图标。</summary>
+    public static event Action? Changed;
+
+    public static void Load()
+    {
+        try
+        {
+            if (File.Exists(SettingsPath))
+            {
+                var cfg = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath));
+                if (cfg != null)
+                {
+                    Current = cfg;
+                    Current.Clamp();
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // 配置损坏就回到默认值，不要因为读不到设置而启动失败
+        }
+        Current = new AppSettings();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllText(SettingsPath,
+                JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // 写盘失败不影响本次运行
+        }
+    }
+
+    /// <summary>保存并让所有窗口立刻应用。</summary>
+    public void Apply()
+    {
+        Clamp();
+        Save();
+        try { Changed?.Invoke(); } catch { /* 订阅者异常不能影响设置本身 */ }
+    }
+
+    /// <summary>恢复默认值（外观 + 开关），但不碰 Dock 固定项。</summary>
+    public void ResetToDefault()
+    {
+        BarStyle = "dark";
+        BarImage = "";
+        BarImageDim = 0.35;
+        BarOpacity = 1.0;
+        IconScale = 0.83;
+        Magnify = 1.0;
+        // AutoStart 保留用户选择，避免"恢复外观"把开机启动悄悄关掉
+        Apply();
+    }
+
+    /// <summary>防止手改 JSON 写出越界值把 Dock 画歪。</summary>
+    private void Clamp()
+    {
+        if (BarStyle is not ("dark" or "light" or "graphite" or "image")) BarStyle = "dark";
+        BarImageDim = Math.Clamp(BarImageDim, 0, 0.85);
+        BarOpacity = Math.Clamp(BarOpacity, 0.55, 1.0);
+        IconScale = Math.Clamp(IconScale, 0.6, 1.1);
+        Magnify = Math.Clamp(Magnify, 0, 1);
+    }
+
+    /// <summary>自定义背景图是否可用（文件被删就走回预设色，不能画成空底座）。不写进 json。</summary>
+    [JsonIgnore]
+    public bool HasImage => BarStyle == "image" && !string.IsNullOrWhiteSpace(BarImage) && File.Exists(BarImage);
+}
