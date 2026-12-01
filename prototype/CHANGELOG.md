@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-01（改用 DWM 缩略图取"最后一帧"：吸入/还原不再黑一下、不闪）
+
+### 根因
+- 最小化窗口不再重绘，`PrintWindow` 抓目标窗口只能得到黑帧/一条空标题栏（Dock 启动前就最小化的窗口尤其如此），
+  于是还原动画手里没有画面 → 播深色占位块 → 用户看到的"点开时动画刚开始是黑的/闪一下"。
+- 自绘标题栏窗口最小化时新抓图要 100~300ms，而点击到窗口消失只有约 100ms，来不及盖也是一处闪。
+
+### 变更
+- 新增 `RunningApps.CaptureViaDwm(hwnd, targetWidth)`：建一个**屏幕外的不透明小宿主窗口**，把目标窗口的
+  DWM 缩略图挂上去（`DwmRegisterThumbnail` + `DwmUpdateThumbnailProperties`），
+  `DwmFlush()` 后用 `PrintWindow(PW_RENDERFULLCONTENT)` 把宿主自己拷成位图。
+  读的是系统保留的合成帧：**最小化窗口也有画面**、尺寸正确（实测最小化记事本 `dwmSize=1052x796`）、几毫秒出图，
+  且宿主在屏幕外也能拿到内容（实测 `PrintWindow(offscreen host)` 均值 242/标准差 45，不是黑块）。
+- 接入三处：① `AnimateRestore` 没快照时**首选 DWM**（再退预存缩略图、最后才占位块）；② 事件路径最小化时用 DWM
+  补存快照（以后还原就有真画面）；③ 预览缩略图对最小化窗口优先用 DWM。
+
+### 实测
+- `--test-minimize`：`fly: event-path minimize stored DWM shot` → 之后还原日志变成
+  `restore: entry=notepad ... shot=1280x969 source=fallback:noSnapshot+dwm`（以前是 `shot=240x142` 占位块）；
+  `after restore lumaMin=232.1 blackFrame=no`、`after event-path minimize lumaMin=232.7 blackFrame=no`、落点 `delta=(0,0)`。
+- `--test-preview`：`thumbs ready=3/3`、无 `thumb failed`；`previewOpen/onlyMinimized/noOpenWindow/switchWindow/
+  minimizeToIcon/minimizedCard/restoreFromCard` 全 OK。
+- `dotnet build` 0 error。
+
+### 未验证 / 已知限制
+- 只测了记事本（Win11 自带）。Chrome/Electron 这类 GPU 合成窗口没实测（机制相同，任务栏预览也走它）。
+- "`PrintWindow` 自己的宿主窗口会带出 DWM 缩略图"这个行为依赖 Windows 版本；挂不上就自动回落到原有快照/缩略图/图标占位。
+- 每次取图会短暂建/销毁一个屏幕外宿主窗口（几毫秒），未在多屏/高缩放下压测。
+
 ## 2026-12-01（自绘标题栏窗口最小化"闪一下"：用刚拍的前台画面提前盖替身）
 
 ### 根因

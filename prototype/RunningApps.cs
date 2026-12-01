@@ -371,6 +371,10 @@ internal static class RunningApps
         }
 
         var wr = WindowRectPx(hwnd);
+        // 非前台窗口的 PrintWindow 图常带透明孔洞（未绘制区域 RGB=0,A=0），贴到不透明的替身层上就是一圈黑边。
+        // DWM 那条路是"宿主黑底 + 缩略图铺满"，整张不透明、尺寸也准，所以优先用它；失败再退回 PrintWindow。
+        var dwm = CaptureViaDwm(hwnd, 1600);
+        if (dwm != null && wr != null && IsUsableRect(wr.Value)) return (dwm, wr.Value);
         var captured = Capture(hwnd);
         if (captured != null && wr != null && IsUsableRect(wr.Value)) return (captured, wr.Value);
         return null;
@@ -405,8 +409,11 @@ internal static class RunningApps
 
             // 最近一次前台抓图单独留一份（只留 1 张）：上面的 Snapshots 对"播过最小化动画"的窗口不再更新，
             // 而自绘标题栏窗口最小化时要拿"刚刚的画面"提前盖替身，不能用很久以前的动画快照。
-            lock (SnapshotLock)
-                _lastForeground = (fg, state.Value.Shot, state.Value.RectPx, DateTime.UtcNow);
+            if (KeepLastForeground)
+            {
+                lock (SnapshotLock)
+                    _lastForeground = (fg, state.Value.Shot, state.Value.RectPx, DateTime.UtcNow);
+            }
 
             lock (SnapshotLock)
             {
@@ -495,6 +502,19 @@ internal static class RunningApps
             return (entry.Shot, entry.RectPx);
         }
     }
+
+    /// <summary>
+    /// 实验开关（2026-12-01）：预存缩略图轮询。关掉后预览只能靠 DWM / 动画快照取图。
+    /// 用户反馈"偶尔点最小化没反应"，先停这套 PrintWindow 观察；确认没问题再删代码。
+    /// </summary>
+    public static readonly bool EnableLiveThumbPolling = false;
+
+    /// <summary>
+    /// 实验开关（2026-12-01）：是否保留"最近一次前台抓图"。它的唯一用途是给认领式最小化"预盖"替身，
+    /// 而预盖会先把窗口盖住，万一这次点击最后不是最小化，窗口会僵在那里一会儿（= 点了没反应）。
+    /// 现在最小化取图已经走 DWM（几十毫秒），不预盖也来得及，所以先停掉。
+    /// </summary>
+    private static readonly bool KeepLastForeground = false;
 
     private static (IntPtr Hwnd, BitmapSource Shot, Rect RectPx, DateTime At)? _lastForeground;
 
@@ -714,6 +734,167 @@ internal static class RunningApps
         // 白底窗口被判死会让动画退回深色占位块 —— 表现就是"最小化时出现黑边/黑块"（已踩过）。
         // "白板帧"的过滤只放在预览缩略图那一侧（DockWindow.CapturePreviewThumbs 调 IsUnusableShot）。
         if (result != null && IsMostlyBlack(result)) return null;
+        return result;
+    }
+
+    /// <summary>
+    /// 用 DWM 缩略图取"窗口最后一帧"的位图：屏幕外建一个小宿主窗口 → 把目标窗口的缩略图挂上去 →
+    /// PrintWindow 这个宿主窗口自己，把系统合成出来的画面拷成位图。
+    /// 为什么不用 PrintWindow 直接抓目标窗口：最小化窗口不再重绘（拿到的常是黑帧/小条），
+    /// 自绘标题栏的大窗口又要 100~300ms（"吸入时闪一下"的一个来源）。
+    /// DWM 这条路读的是系统保留的合成帧：最小化窗口也有画面、几毫秒出图，尺寸还能由我们自己定
+    /// （预览要 480 宽就建 480 宽的宿主，比抓 4K 再缩更快更清楚）。
+    /// 失败返回 null，调用方继续走原有兜底。
+    /// </summary>
+    public static BitmapSource? CaptureViaDwm(IntPtr hwnd, int targetWidth)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        var w = Math.Max(64, Math.Min(2560, targetWidth));
+        IntPtr host = IntPtr.Zero, thumb = IntPtr.Zero;
+        try
+        {
+            // 必须是"不透明"的普通窗口（分层窗口上 DWM 贴不了缩略图），先建小尺寸再按源比例调大小
+            host = Native.CreateWindowExW(Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE,
+                "Static", "", Native.WS_POPUP | Native.SS_BLACKRECT,
+                -4000, -4000, 8, 8, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (host == IntPtr.Zero) return null;
+            Native.ShowWindow(host, Native.SW_SHOWNA);     // 要在"显示"状态 DWM 才会往上合成（屏幕外没关系）
+
+            if (IndirectRegister(host, hwnd, out thumb) != 0) return null;
+            if (Native.DwmQueryThumbnailSourceSize(thumb, out var src) != 0 || src.cx <= 0 || src.cy <= 0) return null;
+
+            // 宿主比例必须和源窗口一致，否则缩略图只能按比例塞进去，四周留一圈黑（= 用户看到的"黑边"）
+            var h = (int)Math.Round((double)w * src.cy / src.cx);
+            h = Math.Max(32, Math.Min(2560, h));
+            Native.SetWindowPos(host, IntPtr.Zero, -4000, -4000, w, h,
+                Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+
+            var props = new Native.DWM_THUMBNAIL_PROPERTIES
+            {
+                dwFlags = Native.DWM_TNP_RECTDESTINATION | Native.DWM_TNP_VISIBLE | Native.DWM_TNP_OPACITY,
+                opacity = 255,
+                fVisible = true,
+                rcDestination = new Native.RECT { Left = 0, Top = 0, Right = w, Bottom = h },
+            };
+            if (Native.DwmUpdateThumbnailProperties(thumb, ref props) != 0) return null;
+
+            // 刚建好/刚改过尺寸的宿主，DWM 有时只合成了一部分：拷出来四周是一圈黑底（黑边），
+            // 或者整张还是空的黑底。这里先等两帧，再按"外圈一圈全黑 + 中间有内容"判残帧并重试。
+            Native.DwmFlush();
+            Thread.Sleep(12);
+            Native.DwmFlush();
+
+            var shot = PrintHostWindow(host, w, h);
+            for (var attempt = 0; attempt < 2 && (shot == null || HasBlackEdgeFrame(shot)); attempt++)
+            {
+                if (shot != null)
+                    RunLog.AppendFly($"dwm: black-edge frame hwnd={hwnd} {shot.PixelWidth}x{shot.PixelHeight} attempt={attempt + 1}");
+                Thread.Sleep(attempt == 0 ? 30 : 60);
+                Native.DwmFlush();
+                var retry = PrintHostWindow(host, w, h);
+                if (retry != null) shot = retry;
+            }
+            return shot;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (thumb != IntPtr.Zero) Native.DwmUnregisterThumbnail(thumb);
+                if (host != IntPtr.Zero) Native.DestroyWindow(host);
+            }
+            catch
+            {
+                // 清理失败不影响调用方
+            }
+        }
+    }
+
+    private static int IndirectRegister(IntPtr host, IntPtr src, out IntPtr thumb) =>
+        Native.DwmRegisterThumbnail(host, src, out thumb);
+
+    /// <summary>
+    /// 这一帧是不是"只合成了一半"的残帧：外圈 2px 一圈几乎全黑、而中间有内容。
+    /// 黑底宿主（SS_BLACKRECT）在缩略图还没完全铺上去时拷出来就是这种图，
+    /// 直接拿去当还原动画的画面 → 窗口四周一圈黑边。
+    /// 正常深色界面（终端、暗色主题）也可能边缘偏暗，所以只在"中间明显有内容"时才判成残帧，
+    /// 且调用方只重试有限次数、失败也接受最后一张，不会因此丢掉真画面。
+    /// </summary>
+    public static bool HasBlackEdgeFrame(BitmapSource shot)
+    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var px = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(px, stride, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w < 16 || h < 16) return false;
+
+            int edgeDark = 0, edgeTotal = 0;
+            void Count(int x, int y)
+            {
+                var i = y * stride + x * 4;
+                edgeTotal++;
+                if (px[i] < 16 && px[i + 1] < 16 && px[i + 2] < 16) edgeDark++;
+            }
+            for (var ring = 0; ring < 2; ring++)
+            {
+                for (var x = 0; x < w; x++) { Count(x, ring); Count(x, h - 1 - ring); }
+                for (var y = 0; y < h; y++) { Count(ring, y); Count(w - 1 - ring, y); }
+            }
+
+            long sum = 0; var n = 0;
+            for (var y = h / 4; y < h * 3 / 4; y += 3)
+                for (var x = w / 4; x < w * 3 / 4; x += 3)
+                {
+                    var i = y * stride + x * 4;
+                    sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
+                    n++;
+                }
+            var centerMean = n == 0 ? 0 : (double)sum / n;
+            var edgeDarkRatio = edgeTotal == 0 ? 0 : (double)edgeDark / edgeTotal;
+            return edgeDarkRatio > 0.85 && centerMean > 30;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>把宿主窗口自己打印成位图（PW_RENDERFULLCONTENT 才会带上 DWM 贴上去的缩略图）。</summary>
+    private static BitmapSource? PrintHostWindow(IntPtr host, int w, int h)
+    {
+        var screenDc = Native.GetDC(IntPtr.Zero);
+        var memDc = Native.CreateCompatibleDC(screenDc);
+        var bmp = Native.CreateCompatibleBitmap(screenDc, w, h);
+        var old = Native.SelectObject(memDc, bmp);
+        BitmapSource? result = null;
+        try
+        {
+            if (Native.PrintWindow(host, memDc, Native.PW_RENDERFULLCONTENT))
+            {
+                result = Imaging.CreateBitmapSourceFromHBitmap(bmp, IntPtr.Zero, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                result.Freeze();
+                if (IsUnusableShot(result)) result = null;   // 全黑/纯色 = 没合成上
+            }
+        }
+        catch
+        {
+            result = null;
+        }
+        finally
+        {
+            Native.SelectObject(memDc, old);
+            Native.DeleteObject(bmp);
+            Native.DeleteDC(memDc);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+        }
         return result;
     }
 

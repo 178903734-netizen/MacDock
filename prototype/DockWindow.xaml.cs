@@ -1160,8 +1160,10 @@ public partial class DockWindow : Window
             {
                 if (allowSnapshot) RunningApps.RefreshForegroundSnapshot(exclude);
                 var list = RunningApps.Enumerate(exclude);
-                // 空闲时每轮给一个可见窗口预存缩略图：之后它被最小化，悬停预览手里就有张真画面
-                if (allowSnapshot)
+                // 空闲时每轮给一个可见窗口预存缩略图：之后它被最小化，悬停预览手里就有张真画面。
+                // 2026-12-01 先停掉观察：用户反馈"偶尔点最小化没反应"，这套 PrintWindow 会打断目标窗口的消息循环，
+                // 而且取图已经改走 DWM（CaptureViaDwm），它不是必需品。确认无副作用后再删代码。
+                if (allowSnapshot && RunningApps.EnableLiveThumbPolling)
                     RunningApps.RefreshLiveThumbs(list.Where(w => !w.Minimized).Select(w => w.Hwnd).ToList());
                 var missing = list.Select(w => w.ExePath)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -2566,7 +2568,15 @@ public partial class DockWindow : Window
                     // 最小化窗口系统不合成，现抓基本是小条/黑图：先用窗口还看得见时存下的画面
                     // （最小化动画快照 + 预存缩略图，新的在前），逐张挑第一张"有内容"的。
                     // "白板/黑板帧"只在预览这一侧过滤，动画替身画面不能用这条判据。
-                    foreach (var stored in RunningApps.GetStoredShots(hwnds[i], TimeSpan.FromMinutes(30)))
+                    if (mins[i])
+                    {
+                        // 最小化窗口优先 DWM 现取：系统那份画面最准，也不用等"最小化动画的快照"
+                        var dwm = RunningApps.CaptureViaDwm(hwnds[i], PreviewThumbWidth);
+                        if (dwm != null) shot = dwm;
+                    }
+                    foreach (var stored in shot != null
+                                 ? new List<BitmapSource>()
+                                 : RunningApps.GetStoredShots(hwnds[i], TimeSpan.FromMinutes(30)))
                     {
                         if (RunningApps.IsUnusableShot(stored)) continue;
                         shot = stored;
@@ -3709,9 +3719,20 @@ public partial class DockWindow : Window
             // 现在用"窗口形状的暗色占位"，形态仍然从 Dock 图标长出来，但不会被看成"图标放大"。
             // 没有动画快照时别再直接上深色占位块 —— 那就是用户看到的"点图标出来时闪一下"（占位块长开 → 真窗口浮现）。
             // 预存缩略图（窗口还看得见时存的画面，最小化/还原都可复用）有就用它，图像是真的，观感差别只在清晰度。
-            var stored = RunningApps.GetStoredShots(window.Hwnd, TimeSpan.FromMinutes(30))
-                                     .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
-            if (stored != null)
+            // 首选 DWM 现取：系统保留着这个窗口的最后一帧（最小化也有），几毫秒出图，尺寸正确、内容最新
+            var dwmShot = RunningApps.CaptureViaDwm(window.Hwnd, 1280);
+            var stored = dwmShot == null
+                ? RunningApps.GetStoredShots(window.Hwnd, TimeSpan.FromMinutes(30))
+                    .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh))
+                : null;
+            if (dwmShot != null)
+            {
+                shot = dwmShot;
+                targetPx = fallbackTarget.Value;
+                fallbackAnim = false;
+                source = $"fallback:{reason}+dwm";
+            }
+            else if (stored != null)
             {
                 shot = stored;
                 targetPx = fallbackTarget.Value;
@@ -4348,7 +4369,7 @@ public partial class DockWindow : Window
     private IntPtr _lastMinHwnd;
     private double _lastMinAt = -1e9;
     private readonly HashSet<IntPtr> _selfMinimizing = new();
-    private (IntPtr Hwnd, int DownX, int DownY, Task<(BitmapSource Shot, Rect RectPx)?>? Prep)? _pendingMinClick;
+    private (IntPtr Hwnd, int DownX, int DownY, Task<(BitmapSource Shot, Rect RectPx)?>? Prep, long At)? _pendingMinClick;
 
     // 认领式最小化：点标题栏右侧但没被认成"最小化按钮"时，先抓图 + 临时关掉该窗口的系统过渡；
     // 若随后 ClaimWindowMs 内这个窗口真的最小化了（EVENT_SYSTEM_MINIMIZESTART），就说明这一下
@@ -4515,7 +4536,26 @@ public partial class DockWindow : Window
         if (iconic)
         {
             // 这条路径以前什么都不存，之后点图标还原就"没有画面"，只能播占位块（= 闪一下）。
-            // 现在把 3 秒内刚抓过的前台画面补存成快照（矩形和最后一次可见矩形对得上才用，避免存错落点）。
+            // 首选：用 DWM 现取一张（系统保留的最后一帧，最小化后也拿得到），配上正确的落点存成快照。
+            var dwmRect = RunningApps.GetLastVisibleRect(hwnd, TimeSpan.FromMinutes(30)) ?? RestoreTargetPx(hwnd);
+            if (dwmRect != null)
+            {
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        var dwmShot = RunningApps.CaptureViaDwm(hwnd, 1280);
+                        if (dwmShot == null) return;
+                        RunningApps.StoreSnapshotIfAbsent(hwnd, dwmShot, dwmRect.Value);
+                        RunLog.AppendFly($"fly: event-path minimize stored DWM shot hwnd={hwnd}");
+                    }
+                    catch
+                    {
+                        // 存快照失败不影响最小化本身
+                    }
+                });
+            }
+            // 次选：3 秒内刚抓过的前台画面（矩形和最后一次可见矩形对得上才用，避免存错落点）。
             var fresh = RunningApps.GetFreshForeground(hwnd, TimeSpan.FromSeconds(3));
             var lastVis = RunningApps.GetLastVisibleRect(hwnd, TimeSpan.FromMinutes(30));
             if (fresh != null &&
@@ -4673,7 +4713,12 @@ public partial class DockWindow : Window
     {
         if (!BeginMinAnim(hwnd))
         {
+            // 这一下点击已经被我们吞掉了（down+up 都没交给系统），所以动作必须自己补上：
+            // 以前这里直接 return，窗口就既不最小化、动画也不播 —— 用户看到的就是"点了没反应，再点一次才行"。
+            // 起不来的原因通常正忙（上一段动画还没收尾）或同一窗口 900ms 内重复点击。
             EnableTransitions(hwnd);
+            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
+            RunLog.AppendFly($"minhook: anim busy -> minimize without animation hwnd={hwnd}");
             return;
         }
 
@@ -5003,7 +5048,8 @@ public partial class DockWindow : Window
         // down 就开始后台抓"画面 + 矩形"：up 时手里已经有料，动画不用等准备（否则窗口会先呆一下）。
         // 前台窗口用屏幕抓（最忠实）；非前台窗口用 PrintWindow（屏幕抓会抓到压在它上面的别的程序）。
         var screenShot = Native.GetForegroundWindow() == root;
-        _pendingMinClick = (root, x, y, Task.Run(() => RunningApps.CaptureWindow(root, screenShot)));
+        _pendingMinClick = (root, x, y, Task.Run(() => RunningApps.CaptureWindow(root, screenShot)),
+            (long)_clock.Elapsed.TotalMilliseconds);
         RunLog.AppendFly($"minhook: down on {(customCaption ? "custom-min-button" : "HTMINBUTTON")} " +
                          $"hwnd={root} ht={ht} at={x},{y} foreground={screenShot}");
         return true;
@@ -5080,6 +5126,14 @@ public partial class DockWindow : Window
 
         var min = _pendingMinClick;
         if (min == null) return false;
+
+        // 残留的按下记录（比如这次 up 因为动画正忙被跳过）不能再触发最小化，否则会误最小化别的窗口
+        if (_clock.Elapsed.TotalMilliseconds - min.Value.At > 1200)
+        {
+            _pendingMinClick = null;
+            RunLog.AppendFly($"minhook: drop stale pending minimize hwnd={min.Value.Hwnd}");
+            return false;
+        }
 
         // up 和 down 要在同一个按钮上（约 20px 内），否则当普通点击放行
         if (Math.Abs(x - min.Value.DownX) > 20 || Math.Abs(y - min.Value.DownY) > 20)
