@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="MacDock 设置中心"
-        Width="620" Height="700"
+        Width="900" Height="620"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -45,7 +45,7 @@
 
         <Style x:Key="Card" TargetType="Border">
             <Setter Property="Background" Value="{StaticResource CardBg}" />
-            <Setter Property="CornerRadius" Value="11" />
+            <Setter Property="CornerRadius" Value="12" />
             <Setter Property="Padding" Value="16,14" />
             <Setter Property="Margin" Value="0,0,0,14" />
         </Style>
@@ -55,6 +55,50 @@
             <Setter Property="Foreground" Value="{StaticResource W65}" />
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+
+        <Style x:Key="Divider" TargetType="Border">
+            <Setter Property="Height" Value="1" />
+            <Setter Property="Background" Value="#14FFFFFF" />
+            <Setter Property="Margin" Value="0,12,0,12" />
+        </Style>
+
+        <!-- ===== 左侧导航项 ===== -->
+        <Style x:Key="NavItem" TargetType="RadioButton">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Foreground" Value="{StaticResource W65}" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Margin" Value="0,1,0,1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" CornerRadius="9" Background="Transparent" Padding="11,8">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="3" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="Bar" Width="3" Height="14" CornerRadius="1.5"
+                                        Background="Transparent" VerticalAlignment="Center" />
+                                <ContentPresenter Grid.Column="1" Margin="11,0,0,0"
+                                                  VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource HoverBg}" />
+                                <Setter Property="Foreground" Value="{StaticResource W90}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2EFFFFFF" />
+                                <Setter TargetName="Bar" Property="Background" Value="{StaticResource Accent}" />
+                                <Setter Property="Foreground" Value="{StaticResource W90}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- ===== 细滑块 ===== -->
@@ -166,6 +210,9 @@
                                 <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right" />
                                 <Setter TargetName="Knob" Property="Margin" Value="0,0,2,0" />
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.4" />
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -201,7 +248,7 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" CornerRadius="8" Background="{StaticResource Accent}" Padding="16,7">
+                        <Border x:Name="Bd" CornerRadius="8" Background="{StaticResource Accent}" Padding="18,7">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <ControlTemplate.Triggers>
@@ -238,232 +285,435 @@
     </Window.Resources>
 
     <!-- 外层留 16：阴影画在窗口内，分层窗口不会把它裁掉 -->
-    <Border Margin="16" CornerRadius="16"
+    <Border x:Name="Shell" Margin="16" CornerRadius="18"
             BorderBrush="#30FFFFFF" BorderThickness="1"
             RenderTransformOrigin="0.5,0.5">
-        <Border.Background>
-            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                <GradientStop Color="#F72E2E36" Offset="0" />
-                <GradientStop Color="#F2212128" Offset="1" />
-            </LinearGradientBrush>
-        </Border.Background>
         <Border.Effect>
-            <DropShadowEffect BlurRadius="36" ShadowDepth="10" Direction="270" Opacity="0.5" Color="Black" />
+            <DropShadowEffect BlurRadius="38" ShadowDepth="12" Direction="270" Opacity="0.5" Color="Black" />
         </Border.Effect>
 
+        <!-- ===== 毛玻璃底板：桌面模糊图（代码里填 Viewbox）+ 深色染色 + 顶部高光 ===== -->
         <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
-            </Grid.RowDefinitions>
+            <Border CornerRadius="18" Background="#F31E1E26" />
+            <Border x:Name="GlassHost" CornerRadius="18">
+                <Border.Background>
+                    <ImageBrush x:Name="GlassBrush" Stretch="Fill" />
+                </Border.Background>
+            </Border>
+            <Border CornerRadius="18">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#C92B2B33" Offset="0" />
+                        <GradientStop Color="#DA1C1C23" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.Background>
+            </Border>
+            <Border CornerRadius="18,18,0,0" Height="140" VerticalAlignment="Top" IsHitTestVisible="False">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#1FFFFFFF" Offset="0" />
+                        <GradientStop Color="#00FFFFFF" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.Background>
+            </Border>
 
-            <!-- ===== 标题栏 ===== -->
-            <Grid x:Name="TitleBar" Margin="20,16,14,10" Background="Transparent">
+            <!-- ===== 内容：左导航 / 右内容 双栏 ===== -->
+            <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="214" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <Border Width="42" Height="42" CornerRadius="10" Background="#26FFFFFF" Padding="4">
-                    <Image x:Name="AppIcon" Stretch="Uniform" />
+                <!-- 左栏：分组导航 -->
+                <Border Grid.Column="0" Background="#12FFFFFF" CornerRadius="18,0,0,18">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <Grid x:Name="TitleBar" Margin="18,18,14,16" Background="Transparent">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Width="34" Height="34" CornerRadius="9" Background="#26FFFFFF" Padding="3">
+                                <Image x:Name="AppIcon" Stretch="Uniform" />
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="MacDock" FontSize="14" FontWeight="SemiBold"
+                                           Foreground="{StaticResource W90}" />
+                                <TextBlock x:Name="VersionText" Text="版本" FontSize="10.5"
+                                           Foreground="{StaticResource W45}" Margin="0,2,0,0" />
+                            </StackPanel>
+                        </Grid>
+
+                        <StackPanel Grid.Row="1" Margin="10,0,10,0">
+                            <TextBlock Text="设置" FontSize="10.5" Foreground="{StaticResource W45}"
+                                       Margin="11,0,0,6" />
+                            <RadioButton x:Name="NavAppearance" Style="{StaticResource NavItem}" GroupName="Nav"
+                                         Content="外观" IsChecked="True" Checked="OnNavChecked" Tag="appearance" />
+                            <RadioButton x:Name="NavTopBar" Style="{StaticResource NavItem}" GroupName="Nav"
+                                         Content="顶栏" Checked="OnNavChecked" Tag="topbar" />
+                            <RadioButton x:Name="NavSystem" Style="{StaticResource NavItem}" GroupName="Nav"
+                                         Content="系统" Checked="OnNavChecked" Tag="system" />
+                            <RadioButton x:Name="NavAbout" Style="{StaticResource NavItem}" GroupName="Nav"
+                                         Content="关于" Checked="OnNavChecked" Tag="about" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="2" Margin="18,0,18,18">
+                            <Button x:Name="QuitButton" Style="{StaticResource GhostButton}" Content="退出 MacDock"
+                                    HorizontalAlignment="Stretch" Click="OnQuitClick" />
+                        </StackPanel>
+                    </Grid>
                 </Border>
 
-                <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="MacDock 设置中心" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource W90}" />
-                    <TextBlock x:Name="VersionText" Text="版本" FontSize="11" Foreground="{StaticResource W45}"
-                               Margin="0,3,0,0" />
-                </StackPanel>
+                <Border Grid.Column="0" Width="1" HorizontalAlignment="Right" Background="#1AFFFFFF" />
 
-                <Button Grid.Column="2" Style="{StaticResource CloseGlyph}" Click="OnCloseClick"
-                        VerticalAlignment="Top" ToolTip="关闭（Esc）" />
-            </Grid>
+                <!-- 右栏：内容 + 状态行 -->
+                <Grid Grid.Column="1" Margin="26,18,22,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
 
-            <!-- ===== 内容 ===== -->
-            <ScrollViewer x:Name="ContentScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled" Focusable="False"
-                          Padding="20,0,20,0">
-                <StackPanel>
-
-                    <!-- Dock 背景 -->
-                    <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 背景" />
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource RowLabel}" Text="背景样式" />
-                                    <TextBlock Style="{StaticResource RowHint}" Text="深色是默认；自定义图片会存到设置目录，原图移动也不影响" />
-                                </StackPanel>
-                            </Grid>
-
-                            <UniformGrid Columns="4" Margin="0,12,0,0">
-                                <RadioButton x:Name="StyleDark" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                             Content="深色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="dark" />
-                                <RadioButton x:Name="StyleLight" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                             Content="浅色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="light" />
-                                <RadioButton x:Name="StyleGraphite" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                             Content="石墨" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="graphite" />
-                                <RadioButton x:Name="StyleImage" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                             Content="图片" Checked="OnStyleChecked" Tag="image" />
-                            </UniformGrid>
-
-                            <!-- 自定义图片 -->
-                            <StackPanel x:Name="ImagePanel" Margin="0,14,0,0" Visibility="Collapsed">
-                                <Border x:Name="ImagePreview" Height="74" CornerRadius="9" Background="#1FFFFFFF"
-                                        BorderBrush="#1FFFFFFF" BorderThickness="1">
-                                    <Grid>
-                                        <TextBlock x:Name="ImageEmptyHint" Text="还没有选图片" FontSize="12"
-                                                   Foreground="{StaticResource W45}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Grid>
-                                </Border>
-                                <Grid Margin="0,10,0,0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <Button x:Name="PickImageButton" Style="{StaticResource GhostButton}"
-                                            Content="选择图片…" Click="OnPickImageClick" />
-                                    <Button x:Name="ClearImageButton" Grid.Column="1" Style="{StaticResource GhostButton}"
-                                            Content="清除" Margin="8,0,0,0" Click="OnClearImageClick" />
-                                </Grid>
-
-                                <Grid Margin="0,14,0,0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Style="{StaticResource RowLabel}" Text="图片暗化" />
-                                    <TextBlock x:Name="DimValueText" Grid.Column="1" Style="{StaticResource ValueText}" Text="35%" />
-                                </Grid>
-                                <Slider x:Name="DimSlider" Style="{StaticResource MacSlider}" Minimum="0" Maximum="0.85"
-                                        SmallChange="0.05" LargeChange="0.1" ValueChanged="OnDimChanged" />
-                                <TextBlock Style="{StaticResource RowHint}" Text="图片太亮时把图标压暗一点，放大气泡才看得清" />
-                            </StackPanel>
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="SectionTitleText" Text="外观" FontSize="16" FontWeight="SemiBold"
+                                       Foreground="{StaticResource W90}" />
+                            <TextBlock x:Name="SectionSubText" Text="Dock 的样式、大小和悬停效果"
+                                       FontSize="11.5" Foreground="{StaticResource W45}" Margin="0,4,0,0" />
                         </StackPanel>
-                    </Border>
+                        <Button Grid.Column="1" Style="{StaticResource CloseGlyph}" Click="OnCloseClick"
+                                VerticalAlignment="Top" ToolTip="关闭（Esc）" />
+                    </Grid>
 
-                    <!-- Dock 透明度 -->
-                    <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 外观" />
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Style="{StaticResource RowLabel}" Text="不透明度" />
-                                <TextBlock x:Name="OpacityValueText" Grid.Column="1" Style="{StaticResource ValueText}" Text="100%" />
-                            </Grid>
-                            <Slider x:Name="OpacitySlider" Style="{StaticResource MacSlider}" Minimum="0.55" Maximum="1"
-                                    SmallChange="0.05" LargeChange="0.1" ValueChanged="OnOpacityChanged"
-                                    Margin="0,6,0,0" />
-                            <TextBlock Style="{StaticResource RowHint}" Text="调低后桌面能透上来，越接近 0 越透明" />
+                    <ScrollViewer x:Name="ContentScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                                  Padding="0,0,6,0">
+                        <Grid>
 
-                            <Grid Margin="0,16,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Style="{StaticResource RowLabel}" Text="图标大小" />
-                                <Border Grid.Column="1" Style="{StaticResource SegmentBox}">
-                                    <StackPanel Orientation="Horizontal">
-                                        <RadioButton x:Name="IconSmall" GroupName="IconSize" Style="{StaticResource Segment}"
-                                                     Content="小" Tag="0.67" Checked="OnIconSizeChecked" />
-                                        <RadioButton x:Name="IconMid" GroupName="IconSize" Style="{StaticResource Segment}"
-                                                     Content="中" Tag="0.83" Checked="OnIconSizeChecked" />
-                                        <RadioButton x:Name="IconLarge" GroupName="IconSize" Style="{StaticResource Segment}"
-                                                     Content="大" Tag="1.0" Checked="OnIconSizeChecked" />
+                            <!-- ========== 外观 ========== -->
+                            <StackPanel x:Name="PanelAppearance">
+                                <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 背景" />
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource RowLabel}" Text="背景样式" />
+                                        <TextBlock Style="{StaticResource RowHint}"
+                                                   Text="深色是默认；自定义图片会存到设置目录，原图移动也不影响" />
+
+                                        <UniformGrid Columns="4" Margin="0,12,0,0">
+                                            <RadioButton x:Name="StyleDark" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                         Content="深色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="dark" />
+                                            <RadioButton x:Name="StyleLight" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                         Content="浅色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="light" />
+                                            <RadioButton x:Name="StyleGraphite" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                         Content="石墨" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="graphite" />
+                                            <RadioButton x:Name="StyleImage" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                         Content="图片" Checked="OnStyleChecked" Tag="image" />
+                                        </UniformGrid>
+
+                                        <StackPanel x:Name="ImagePanel" Margin="0,14,0,0" Visibility="Collapsed">
+                                            <Border x:Name="ImagePreview" Height="74" CornerRadius="9" Background="#1FFFFFFF"
+                                                    BorderBrush="#1FFFFFFF" BorderThickness="1">
+                                                <Grid>
+                                                    <TextBlock x:Name="ImageEmptyHint" Text="还没有选图片" FontSize="12"
+                                                               Foreground="{StaticResource W45}"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Grid>
+                                            </Border>
+                                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                                <Button x:Name="PickImageButton" Style="{StaticResource GhostButton}"
+                                                        Content="选择图片…" Click="OnPickImageClick" />
+                                                <Button x:Name="ClearImageButton" Style="{StaticResource GhostButton}"
+                                                        Content="清除" Margin="8,0,0,0" Click="OnClearImageClick" />
+                                            </StackPanel>
+
+                                            <Grid Margin="0,14,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="图片暗化" />
+                                                <TextBlock x:Name="DimValueText" Grid.Column="1" Style="{StaticResource ValueText}" Text="35%" />
+                                            </Grid>
+                                            <Slider x:Name="DimSlider" Style="{StaticResource MacSlider}" Minimum="0" Maximum="0.85"
+                                                    SmallChange="0.05" LargeChange="0.1" ValueChanged="OnDimChanged" />
+                                            <TextBlock Style="{StaticResource RowHint}" Text="图片太亮时把图标压暗一点，放大气泡才看得清" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
-                            </Grid>
 
-                            <Grid Margin="0,16,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource RowLabel}" Text="悬停放大" />
-                                    <TextBlock Style="{StaticResource RowHint}" Text="鼠标移上去时图标鼓起来的效果强度" />
-                                </StackPanel>
-                                <Border Grid.Column="1" Style="{StaticResource SegmentBox}">
-                                    <StackPanel Orientation="Horizontal">
-                                        <RadioButton x:Name="MagOff" GroupName="Magnify" Style="{StaticResource Segment}"
-                                                     Content="关" Tag="0" Checked="OnMagnifyChecked" />
-                                        <RadioButton x:Name="MagMid" GroupName="Magnify" Style="{StaticResource Segment}"
-                                                     Content="中" Tag="0.6" Checked="OnMagnifyChecked" />
-                                        <RadioButton x:Name="MagFull" GroupName="Magnify" Style="{StaticResource Segment}"
-                                                     Content="强" Tag="1" Checked="OnMagnifyChecked" />
+                                <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 外观" />
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="不透明度" />
+                                            <TextBlock x:Name="OpacityValueText" Grid.Column="1" Style="{StaticResource ValueText}" Text="100%" />
+                                        </Grid>
+                                        <Slider x:Name="OpacitySlider" Style="{StaticResource MacSlider}" Minimum="0.55" Maximum="1"
+                                                SmallChange="0.05" LargeChange="0.1" ValueChanged="OnOpacityChanged"
+                                                Margin="0,6,0,0" />
+                                        <TextBlock Style="{StaticResource RowHint}" Text="调低后桌面能透上来，越接近 0 越透明" />
+
+                                        <Grid Margin="0,16,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="图标大小" />
+                                            <Border Grid.Column="1" Style="{StaticResource SegmentBox}">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="IconSmall" GroupName="IconSize" Style="{StaticResource Segment}"
+                                                                 Content="小" Tag="0.67" Checked="OnIconSizeChecked" />
+                                                    <RadioButton x:Name="IconMid" GroupName="IconSize" Style="{StaticResource Segment}"
+                                                                 Content="中" Tag="0.83" Checked="OnIconSizeChecked" />
+                                                    <RadioButton x:Name="IconLarge" GroupName="IconSize" Style="{StaticResource Segment}"
+                                                                 Content="大" Tag="1.0" Checked="OnIconSizeChecked" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Grid>
+
+                                        <Grid Margin="0,16,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="悬停放大" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="鼠标移上去时图标鼓起来的效果强度" />
+                                            </StackPanel>
+                                            <Border Grid.Column="1" Style="{StaticResource SegmentBox}">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="MagOff" GroupName="Magnify" Style="{StaticResource Segment}"
+                                                                 Content="关" Tag="0" Checked="OnMagnifyChecked" />
+                                                    <RadioButton x:Name="MagMid" GroupName="Magnify" Style="{StaticResource Segment}"
+                                                                 Content="中" Tag="0.6" Checked="OnMagnifyChecked" />
+                                                    <RadioButton x:Name="MagFull" GroupName="Magnify" Style="{StaticResource Segment}"
+                                                                 Content="强" Tag="1" Checked="OnMagnifyChecked" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
-                            </Grid>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- 系统 -->
-                    <TextBlock Style="{StaticResource SectionTitle}" Text="系统" />
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Margin="0,0,12,0">
-                                    <TextBlock Style="{StaticResource RowLabel}" Text="开机自动启动" />
-                                    <TextBlock Style="{StaticResource RowHint}" Text="登录 Windows 后自动拉起 Dock（可在注册表 Run 项里看到）" />
-                                </StackPanel>
-                                <ToggleButton x:Name="AutoStartSwitch" Grid.Column="1" Style="{StaticResource Switch}"
-                                              VerticalAlignment="Center" Click="OnAutoStartClick" />
-                            </Grid>
-
-                            <Border Height="1" Background="#14FFFFFF" Margin="0,14,0,14" />
-
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Margin="0,0,12,0">
-                                    <TextBlock Style="{StaticResource RowLabel}" Text="隐藏 Windows 任务栏" />
-                                    <TextBlock Style="{StaticResource RowHint}" Text="和 Dock 右键菜单里的开关是同一个状态" />
-                                </StackPanel>
-                                <ToggleButton x:Name="TaskbarSwitch" Grid.Column="1" Style="{StaticResource Switch}"
-                                              VerticalAlignment="Center" Click="OnTaskbarClick" />
-                            </Grid>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- 关于 -->
-                    <TextBlock Style="{StaticResource SectionTitle}" Text="关于" />
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,18">
-                        <StackPanel>
-                            <TextBlock x:Name="AboutText" Style="{StaticResource RowHint}" Text="" />
-                            <TextBlock x:Name="ConfigPathText" Style="{StaticResource RowHint}" Text="" Margin="0,8,0,0" />
-                            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                                <Button x:Name="ResetButton" Style="{StaticResource GhostButton}" Content="恢复默认外观"
-                                        Click="OnResetClick" />
-                                <Button x:Name="QuitButton" Style="{StaticResource GhostButton}" Content="退出 MacDock"
-                                        Margin="8,0,0,0" Click="OnQuitClick" />
                             </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </ScrollViewer>
 
-            <!-- ===== 底栏 ===== -->
-            <Grid Grid.Row="2" Margin="20,0,20,16">
-                <TextBlock x:Name="StatusText" FontSize="11.5" Foreground="{StaticResource W45}"
-                           VerticalAlignment="Center" TextWrapping="Wrap" />
-                <Button Style="{StaticResource PrimaryButton}" Content="完成" HorizontalAlignment="Right"
-                        Click="OnCloseClick" />
+                            <!-- ========== 顶栏 ========== -->
+                            <StackPanel x:Name="PanelTopBar" Visibility="Collapsed">
+                                <TextBlock Style="{StaticResource SectionTitle}" Text="顶栏显示哪些图标" />
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource RowHint}" Margin="0,0,0,4"
+                                                   Text="勾掉哪个，顶栏上立刻就不显示它（只影响顶栏，不影响 Dock 和右键菜单）。" />
+
+                                        <Grid Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="后台应用" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="顶栏那排后台应用小图标（点图标直接打开对应应用）" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarApps" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="apps" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="桌面总览" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="点开显示所有虚拟桌面布局的总览界面" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarOverview" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="overview" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="输入法" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="中/英切换时变化的输入法图标" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarIme" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="ime" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="WiFi" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="无线网络状态图标" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarWifi" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="wifi" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="蓝牙" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="蓝牙状态图标" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarBt" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="bt" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="声音" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="音量图标（点开是音量滑块）" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarVol" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="vol" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="任务栏开关" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="点一下在 Dock 栏和 Windows 原生任务栏之间切换" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarTaskbar" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="taskbar" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="控制中心" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="两组药丸图标，点开是控制中心" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarCc" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="cc" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="日期与时间" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="顶栏最右边的时间，点开是通知中心" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarClock" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Tag="clock" Click="OnBarItemToggle" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- ========== 系统 ========== -->
+                            <StackPanel x:Name="PanelSystem" Visibility="Collapsed">
+                                <TextBlock Style="{StaticResource SectionTitle}" Text="系统" />
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="开机自动启动" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="登录 Windows 后自动拉起 Dock（可在注册表 Run 项里看到）" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="AutoStartSwitch" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Click="OnAutoStartClick" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="隐藏 Windows 任务栏" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="和 Dock 右键菜单里的开关是同一个状态" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="TaskbarSwitch" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Click="OnTaskbarClick" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- ========== 关于 ========== -->
+                            <StackPanel x:Name="PanelAbout" Visibility="Collapsed">
+                                <TextBlock Style="{StaticResource SectionTitle}" Text="关于" />
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock x:Name="AboutText" Style="{StaticResource RowHint}" Text="" />
+                                        <TextBlock x:Name="ConfigPathText" Style="{StaticResource RowHint}" Text="" Margin="0,8,0,0" />
+                                        <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                            <Button x:Name="ResetButton" Style="{StaticResource GhostButton}" Content="恢复默认外观"
+                                                    Click="OnResetClick" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                        </Grid>
+                    </ScrollViewer>
+
+                    <!-- 状态行 + 完成 -->
+                    <Grid Grid.Row="2" Margin="0,10,0,16">
+                        <TextBlock x:Name="StatusText" FontSize="11.5" Foreground="{StaticResource W45}"
+                                   VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,90,0" />
+                        <Button Style="{StaticResource PrimaryButton}" Content="完成" HorizontalAlignment="Right"
+                                Click="OnCloseClick" />
+                    </Grid>
+                </Grid>
             </Grid>
         </Grid>
     </Border>

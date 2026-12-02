@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -9,9 +10,13 @@ using System.Windows.Threading;
 namespace MacDockPrototype;
 
 /// <summary>
-/// 设置中心：顶栏通知中心右上角齿轮、系统托盘图标都能打开它（同一个单例窗口）。
-/// 所有改动立刻 AppSettings.Apply() → 广播 → Dock 窗口当场重画，不需要重启。
-/// 关掉再打开、重启程序，值都从 settings.json 读回来。
+/// 设置中心：顶栏通知中心右上角齿轮、系统托盘图标、Dock 右键「打开设置」都能打开它（同一个单例窗口）。
+/// 所有改动立刻 AppSettings.Apply() → 广播 → Dock 窗口和顶栏当场重画，不需要重启。
+///
+/// 布局：左右双栏（左边分组导航，右边内容），毛玻璃底板。
+/// 通透感的做法和顶栏面板/启动台同一条路（见 <see cref="GlassCapture"/> 的注释：
+/// 分层窗口拿不到 DWM 系统模糊），区别是这里拖窗口只平移底图的取景框（Viewbox），
+/// 不重新抓屏 —— 否则拖动过程中会把自己的界面也抓进去，越拖越糊。
 /// </summary>
 public partial class SettingsWindow : Window
 {
@@ -21,6 +26,11 @@ public partial class SettingsWindow : Window
     private readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(160) };
 
     private bool _loading;      // 把设置灌进控件时不要触发"用户改了设置"
+
+    /// <summary>打开设置时抓的一张全屏模糊图：整窗毛玻璃底板就是它的一段取景。</summary>
+    private ImageSource? _deskBlur;
+    private double _dpi = 1;
+    private string _section = "appearance";
 
     /// <summary>打开（或激活已有的）设置中心。</summary>
     internal static void ShowCenter()
@@ -53,7 +63,7 @@ public partial class SettingsWindow : Window
         _loading = true;
         InitializeComponent();
 
-        // 面板里的滚动条用顶栏同款细滚动条（系统默认的又宽又亮，和深色玻璃不搭）
+        // 面板里的滚动条用顶栏同款细滚动条（系统默认的又宽又不留情面和深色玻璃不搭）
         try { Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = MenuBarWindow.ThinScrollBarStyle(); }
         catch { /* 拿不到样式就用默认的 */ }
 
@@ -72,6 +82,70 @@ public partial class SettingsWindow : Window
 
         LoadAppIcon();
         LoadSettingsIntoUi();
+
+        // 毛玻璃底板：窗口还没显示，这时抓屏抓到的就是它身后真正的桌面/窗口
+        CaptureBackdrop();
+        Loaded += (_, _) =>
+        {
+            UpdateGlass();
+            ShowSection(_section);
+            // 自检：左侧导航和顶栏开关的屏幕坐标（自动化脚本按坐标点）
+            Dispatcher.BeginInvoke(new Action(LogLayout), DispatcherPriority.ApplicationIdle);
+        };
+        LocationChanged += (_, _) => UpdateGlass();
+        SizeChanged += (_, _) => UpdateGlass();
+    }
+
+    // ---------------- 毛玻璃 ----------------
+
+    /// <summary>
+    /// 把整个屏幕抓成一张 1/6 的模糊图。窗口显示后用它的一个子矩形当底板：
+    /// 拖动窗口只改 Viewbox，不重新抓屏（重抓会把自己玻璃上的画面一起拍进去）。
+    /// </summary>
+    private void CaptureBackdrop()
+    {
+        try
+        {
+            _dpi = GlassCapture.DpiScale(this);
+            var w = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXSCREEN));
+            var h = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYSCREEN));
+            _deskBlur = GlassCapture.CaptureBlurred(0, 0, w, h);
+            RunLog.AppendFly($"settings: glass backdrop {(_deskBlur != null ? "ok" : "none")} {w}x{h} [{GlassCapture.LastStages}]");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("settings: glass backdrop failed " + ex.Message);
+        }
+    }
+
+    /// <summary>按窗口当前在屏幕上的位置，设置模糊底图的取景框（Viewbox 用相对坐标）。</summary>
+    private void UpdateGlass()
+    {
+        if (_deskBlur == null) return;
+        try
+        {
+            var screenW = (double)Math.Max(1, Native.GetSystemMetrics(Native.SM_CXSCREEN));
+            var screenH = (double)Math.Max(1, Native.GetSystemMetrics(Native.SM_CYSCREEN));
+            // Shell 外面留了 16 的投影边，玻璃只覆盖里面那块
+            const double pad = 16;
+            var leftPx = (Left + pad) * _dpi;
+            var topPx = (Top + pad) * _dpi;
+            var wPx = Math.Max(1, (ActualWidth > pad * 2 ? ActualWidth - pad * 2 : Width - pad * 2) * _dpi);
+            var hPx = Math.Max(1, (ActualHeight > pad * 2 ? ActualHeight - pad * 2 : Height - pad * 2) * _dpi);
+
+            var vx = leftPx / screenW;
+            var vy = topPx / screenH;
+            var vw = wPx / screenW;
+            var vh = hPx / screenH;
+
+            GlassBrush.ViewboxUnits = BrushMappingMode.RelativeToBoundingBox;
+            GlassBrush.ImageSource = _deskBlur;
+            GlassBrush.Viewbox = new Rect(vx, vy, Math.Min(1, Math.Max(0.01, vw)), Math.Min(1, Math.Max(0.01, vh)));
+        }
+        catch
+        {
+            // 取景算不出来就保持上一次的，玻璃底图不会突然变黑
+        }
     }
 
     // ---------------- 外观 ----------------
@@ -94,6 +168,82 @@ public partial class SettingsWindow : Window
         catch
         {
             // 图标拿不到不影响功能
+        }
+    }
+
+    // ---------------- 分组导航 ----------------
+
+    /// <summary>自检用：窗口、左侧导航、顶栏开关的中心点（物理像素）写进日志，自动化脚本按它点。</summary>
+    private void LogLayout()
+    {
+        try
+        {
+            var parts = new List<string>
+            {
+                $"window={(int)(Left * _dpi)},{(int)(Top * _dpi)},{(int)(ActualWidth * _dpi)},{(int)(ActualHeight * _dpi)}",
+                $"navAppearance={CenterPx(NavAppearance)}",
+                $"navTopBar={CenterPx(NavTopBar)}",
+                $"navSystem={CenterPx(NavSystem)}",
+                $"navAbout={CenterPx(NavAbout)}",
+                $"barApps={CenterPx(BarApps)}",
+                $"barOverview={CenterPx(BarOverview)}",
+                $"barIme={CenterPx(BarIme)}",
+                $"barWifi={CenterPx(BarWifi)}",
+                $"barClock={CenterPx(BarClock)}",
+            };
+            RunLog.AppendFly("settings: layout " + string.Join(" ", parts));
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("settings: layout log failed " + ex.Message);
+        }
+    }
+
+    private static string CenterPx(FrameworkElement el)
+    {
+        try
+        {
+            var p = el.PointToScreen(new Point(el.ActualWidth / 2, el.ActualHeight / 2));
+            return $"{(int)Math.Round(p.X)},{(int)Math.Round(p.Y)}";
+        }
+        catch
+        {
+            return "0,0";
+        }
+    }
+    private void OnNavChecked(object sender, RoutedEventArgs e)
+    {
+        if (sender is not RadioButton rb || rb.Tag is not string tag) return;
+        ShowSection(tag);
+    }
+
+    private void ShowSection(string section)
+    {
+        _section = section;
+        PanelAppearance.Visibility = section == "appearance" ? Visibility.Visible : Visibility.Collapsed;
+        PanelTopBar.Visibility = section == "topbar" ? Visibility.Visible : Visibility.Collapsed;
+        PanelSystem.Visibility = section == "system" ? Visibility.Visible : Visibility.Collapsed;
+        PanelAbout.Visibility = section == "about" ? Visibility.Visible : Visibility.Collapsed;
+        ContentScroll.ScrollToTop();
+
+        switch (section)
+        {
+            case "topbar":
+                SectionTitleText.Text = "顶栏";
+                SectionSubText.Text = "选择顶栏上显示哪些图标，勾掉立刻生效";
+                break;
+            case "system":
+                SectionTitleText.Text = "系统";
+                SectionSubText.Text = "开机启动和 Windows 任务栏";
+                break;
+            case "about":
+                SectionTitleText.Text = "关于";
+                SectionSubText.Text = "版本、配置文件位置和恢复默认";
+                break;
+            default:
+                SectionTitleText.Text = "外观";
+                SectionSubText.Text = "Dock 的样式、大小和悬停效果";
+                break;
         }
     }
 
@@ -130,8 +280,21 @@ public partial class SettingsWindow : Window
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
 
+            // 顶栏各项显隐
+            BarApps.IsChecked = s.BarShown("apps");
+            BarOverview.IsChecked = s.BarShown("overview");
+            BarIme.IsChecked = s.BarShown("ime");
+            BarWifi.IsChecked = s.BarShown("wifi");
+            BarBt.IsChecked = s.BarShown("bt");
+            BarVol.IsChecked = s.BarShown("vol");
+            BarTaskbar.IsChecked = s.BarShown("taskbar");
+            BarCc.IsChecked = s.BarShown("cc");
+            BarClock.IsChecked = s.BarShown("clock");
+            // 任务栏开关只有 Dock 在跑时才有意义（单独 --menubar 预览时顶栏本来就不显示它）
+            BarTaskbar.IsEnabled = DockWindow.Current != null;
+
             var v = typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
-            VersionText.Text = "版本 " + v + " · 设置改完立刻生效";
+            VersionText.Text = "版本 " + v;
             AboutText.Text = "MacDock —— Windows 上的 macOS 风格 Dock。"
                              + "所有设置存在本机，不上传任何数据。";
             ConfigPathText.Text = "配置文件：" + AppSettings.SettingsPath;
@@ -194,6 +357,19 @@ public partial class SettingsWindow : Window
     }
 
     // ---------------- 事件 ----------------
+
+    /// <summary>顶栏某一项显隐：勾掉马上广播，顶栏那条当场重排。</summary>
+    private void OnBarItemToggle(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not ToggleButton tb || tb.Tag is not string key) return;
+        var shown = tb.IsChecked == true;
+        AppSettings.Current.SetBarShown(key, shown);
+        Touch(true);
+        var label = AppSettings.BarKeys.FirstOrDefault(k => k.Key == key).Label;
+        StatusText.Text = string.IsNullOrEmpty(label)
+            ? (shown ? "顶栏已显示该项" : "顶栏已隐藏该项")
+            : (shown ? $"顶栏已显示「{label}」" : $"顶栏已隐藏「{label}」");
+    }
 
     private void OnStyleChecked(object sender, RoutedEventArgs e)
     {
@@ -370,7 +546,7 @@ public partial class SettingsWindow : Window
     {
         AppSettings.Current.ResetToDefault();
         LoadSettingsIntoUi();
-        StatusText.Text = "外观已恢复默认（开机自启保持你原来的选择）";
+        StatusText.Text = "外观已恢复默认（顶栏图标恢复全部显示，开机自启保持你原来的选择）";
     }
 
     private void OnQuitClick(object sender, RoutedEventArgs e)

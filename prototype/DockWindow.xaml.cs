@@ -70,8 +70,11 @@ public partial class DockWindow : Window
     private const double MissingGraceMs = 700;
     // 刚切完虚拟桌面：这一轮不做"等 700ms"的去抖，当前桌面上不存在的动态项立刻撤。
     private bool _desktopSweep;
-    // 正处于"切桌面瞬时提交"中：新增/删除都不走淡入淡出。
+    // 正值"切桌面瞬时提交"中：新增/删除都不走淡入淡出。
     private bool _desktopSwitchInstant;
+    // 切桌面后的"瞬时窗口期"（ms）：这段时间内所有刷新都按一次性替换处理，避免出现
+    // "图标一个个淡入"的重新加载观感（用户 12-02 反馈切回来时看到图标重新出现）。
+    private double _instantUntilMs;
     // 刷新进行中被要求"瞬时刷新一次"：这一轮结束后补上。
     private bool _pendingInstantRefresh;
     // 名额满被挤出去的 exe：它的窗口还在时不再抢名额回来（否则每轮来回挤，图标一直抖）。
@@ -192,6 +195,8 @@ public partial class DockWindow : Window
         public Border? Badge;
         public TextBlock? BadgeText;
         public ScaleTransform? BadgeScale;
+        /// <summary>图标控件本体：图标晚到时就地换 Source（不重建整排，避免"图标重新出现"的跳动）。</summary>
+        public Image? Glyph;
     }
 
     /// <summary>废纸篓的可见部件：盖子（可绕左侧铰链转开）+ 桶身（可挤压）+ 投放涟漪。</summary>
@@ -209,7 +214,11 @@ public partial class DockWindow : Window
     {
         InitializeComponent();
         _fpsMark = 0;
-        SourceInitialized += (_, _) => _hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        SourceInitialized += (_, _) =>
+        {
+            _hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            Native.MakeToolWindow(_hwnd);       // 任务视图/Alt+Tab 里不再出现"MacDock Prototype"这张卡
+        };
         Loaded += OnLoaded;
         Closed += OnClosed;
 
@@ -263,7 +272,12 @@ public partial class DockWindow : Window
         // Dock 被 cloak 就说明用户切走了；此刻它还在旧桌面、用户看不见，正好"先算后搬"。
         VirtualDesktop.RegisterSelf(_hwnd);
         VirtualDesktop.SelfCloaked += OnVirtualDesktopCloaked;
+        // Dock 现在不属于任何虚拟桌面（全桌面可见），自己不会被 cloak —— 切桌面的信号来自别的应用的
+        // cloak 事件 + 注册表当前桌面变化，收到就立刻把列表换成新桌面的。
+        VirtualDesktop.DesktopSwitched += OnExternalDesktopSwitch;
         VirtualDesktop.BeforeFollow = _ => ApplyDesktopSwitchAsync();
+        // 搬完之后再确认一次列表：万一 BeforeFollow 超时（先搬后算），这里立刻把列表纠成新桌面的
+        VirtualDesktop.Followed += OnFollowedDesktop;
         // 气泡/预览/动画替身层是低频窗口：改成"要显示前 EnsureOnCurrentDesktop"，不必每次切桌面都搬。
         if (_tipWindow != null) VirtualDesktop.Register(_tipWindow);
         if (_preview != null) VirtualDesktop.Register(_preview);
@@ -305,6 +319,7 @@ public partial class DockWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         VirtualDesktop.SelfCloaked -= OnVirtualDesktopCloaked;
+        VirtualDesktop.DesktopSwitched -= OnExternalDesktopSwitch;
         VirtualDesktop.BeforeFollow = null;
         _refreshTimer.Stop();
         _fullScreenTimer?.Stop();
@@ -1192,6 +1207,34 @@ public partial class DockWindow : Window
         warm.Tick += async (_, _) =>
         {
             warm.Stop();
+            // 图标预热（虚拟桌面）：把所有桌面上应用的图标先提取好。
+            // 不预热的话，第一次切到某个桌面时要在"先算后搬"里现提取图标（几十毫秒一个），
+            // 必然超过限时 → 退化成先搬后算 → 用户又能看到图标跳动。
+            // known 在 UI 线程取好再交给工作线程（_iconCache 不是线程安全的）。
+            var known = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    // known 在 UI 线程取好再传进来（_iconCache 不是线程安全的）
+                    var warmIcons = new Dictionary<string, ImageSource?>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var exe in RunningApps.AllWindowExes(_hwnd))
+                    {
+                        if (known.Contains(exe)) continue;
+                        warmIcons[exe] = Shortcuts.IconForPath(exe);
+                    }
+                    if (warmIcons.Count > 0)
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            foreach (var kv in warmIcons) _iconCache[kv.Key] = kv.Value;
+                            RunLog.AppendFly($"apps: 图标预热 {warmIcons.Count} 个（所有桌面）");
+                        }));
+                }
+                catch
+                {
+                    // 预热失败不影响切桌面：那一轮只是慢一点
+                }
+            });
             try
             {
                 // AppsFolder 枚举一次要 300ms+：先在后台把缓存填好，回到 UI 线程时
@@ -1252,7 +1295,8 @@ public partial class DockWindow : Window
             var allowSnapshot = _mouseX == null && _hover < 0.001 && !_movingNow
                                 && !_animLayerBusy && !_busyMinAnim && !_busyRestoring;
             var cached = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
-            var (windows, icons) = await Task.Run(() =>
+            var sw = Stopwatch.StartNew();
+            var windows = await Task.Run(() =>
             {
                 if (allowSnapshot) RunningApps.RefreshForegroundSnapshot(exclude);
                 var list = RunningApps.Enumerate(exclude);
@@ -1261,14 +1305,18 @@ public partial class DockWindow : Window
                 // 而且取图已经改走 DWM（CaptureViaDwm），它不是必需品。确认无副作用后再删代码。
                 if (allowSnapshot && RunningApps.EnableLiveThumbPolling)
                     RunningApps.RefreshLiveThumbs(list.Where(w => !w.Minimized).Select(w => w.Hwnd).ToList());
-                var missing = list.Select(w => w.ExePath)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Where(p => !cached.Contains(p))
-                    .ToDictionary(p => p, Shortcuts.IconForPath, StringComparer.OrdinalIgnoreCase);
-                return (list, missing);
+                return list;
             });
+            if (instant) RunLog.AppendFly($"dock: 切桌面扫描 {sw.ElapsedMilliseconds}ms（{windows.Count} 窗口）");
 
-            foreach (var kv in icons) _iconCache[kv.Key] = kv.Value;
+            // 图标一律"先提交、后台补"：提取一个图标要几十上百毫秒，18 个就是 4 秒
+            // （实测切桌面 4325ms 就是这么来的）。这里只登记缺图标的 exe，提交完再后台补，
+            // 补好后就地换 Image.Source —— 不重建整排，图标不会"重新出现"。
+            var missingExes = windows.Select(w => w.ExePath)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(p => !cached.Contains(p))
+                .ToList();
+            if (missingExes.Count > 0) _ = FillIconsAsync(missingExes);
 
             var knownExe = new HashSet<string>(
                 _entries.Where(x => !string.IsNullOrEmpty(x.ExePath)).Select(x => x.ExePath!),
@@ -1277,7 +1325,7 @@ public partial class DockWindow : Window
             var nowMs = _clock.Elapsed.TotalMilliseconds;
             foreach (var e in _entries)
             {
-                if (_fadingOut.Contains(e)) continue;      // 正在淡出的条目不再更新（等它消失后由回调删除）
+                if (_fadingOut.Contains(e) || _pendingRemove.Contains(e)) continue;   // 正在淡出/待删：不再更新
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -1321,12 +1369,24 @@ public partial class DockWindow : Window
             // 不等 700ms 去抖 —— 用户要的是"切过去就已经是新桌面的样子"。
             // Dock 自己还没搬过去也说明刚切过桌面，同样按"扫一遍"处理。
             if (!VirtualDesktop.SelfOnCurrentDesktop()) _desktopSweep = true;
-            var sweep = _desktopSweep || instant || _desktopSwitchInstant;
+            // 切桌面后的 800ms 窗口期里，连"补扫"也按一次性替换处理：
+            // 否则补扫发现的新图标会走淡入，观感就是"切回来时图标重新加载"。
+            var instantNow = instant || _desktopSwitchInstant || nowMs < _instantUntilMs;
+            var sweep = _desktopSweep || instantNow;
             _desktopSweep = false;
             var removed = _entries
-                .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !x.Running &&
-                            (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
+                .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !_pendingRemove.Contains(x) &&
+                            !x.Running && (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
                 .ToList();
+
+            // 空结果保护：切桌面那一轮如果枚举出 0 个窗口、而 Dock 上还有动态图标，说明"还没结算完"
+            // （DWM 尚未解除新桌面窗口的遮蔽）。这时提交会把 Dock 清空，然后得等下一轮才补回来 ——
+            // 实测就是这样"第一次快、后面变空又变慢"。宁可这次不提交，等 uncloak 事件带来的下一次刷新。
+            if (instantNow && windows.Count == 0 && _entries.Any(e => e.Dynamic))
+            {
+                RunLog.AppendFly("dock: 切桌面枚举为空（遮蔽未解除），跳过这次提交");
+                return;
+            }
 
             // 运行小点：这一轮先按最新状态刷一遍（事件驱动后每轮都是"刚有变化"，不做无谓的整排重画）
             foreach (var v in _visuals)
@@ -1356,9 +1416,10 @@ public partial class DockWindow : Window
                 EnsureTrashLast();
                 RebuildVisuals();
                 LayoutVisuals();
-                if (instant)
+                // 切桌面这一轮（不管是不是 instant 调用）一律"一次性替换"：
+                // 逐条淡出会让每个图标各触发一次重建，用户看到的是"图标一个一个变少"。
+                if (instantNow)
                 {
-                    // 切桌面：一次性提交，不淡入不淡出也不弹跳 —— 用户看到的第一帧就是新桌面
                     foreach (var r in removed) _entries.Remove(r);
                     if (_entries.Count != _visuals.Count) { RebuildVisuals(); LayoutVisuals(); }
                     RunLog.AppendFly($"dock: 切桌面瞬时提交 +{added.Count} -{removed.Count}");
@@ -1444,6 +1505,70 @@ public partial class DockWindow : Window
 
     // ---------------- 视觉 ----------------
 
+    private readonly HashSet<string> _iconFilling = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 后台补齐缺失图标：提取完合并进 _iconCache，然后【就地】换掉已显示图标的 Image.Source。
+    /// 不重建整排 —— 重建会让图标"重新出现"，切桌面时尤其明显。
+    /// </summary>
+    private async Task FillIconsAsync(List<string> exes)
+    {
+        List<string> todo;
+        lock (_iconFilling)
+        {
+            todo = exes.Where(e => !_iconFilling.Contains(e)).ToList();
+            foreach (var e in todo) _iconFilling.Add(e);
+        }
+        if (todo.Count == 0) return;
+
+        Dictionary<string, ImageSource?> got = null!;
+        try
+        {
+            got = await Task.Run(() =>
+            {
+                var map = new Dictionary<string, ImageSource?>(StringComparer.OrdinalIgnoreCase);
+                foreach (var exe in todo)
+                {
+                    try { map[exe] = Shortcuts.IconForPath(exe); } catch { map[exe] = null; }
+                }
+                return map;
+            });
+        }
+        catch
+        {
+            // 提取失败就别留占位，下次再试
+        }
+        finally
+        {
+            lock (_iconFilling) foreach (var e in todo) _iconFilling.Remove(e);
+        }
+        if (got == null) return;
+
+        foreach (var kv in got) if (kv.Value != null) _iconCache[kv.Key] = kv.Value;
+
+        foreach (var v in _visuals)
+        {
+            if (v.Glyph == null || v.Glyph.Source != null) continue;
+            if (string.IsNullOrEmpty(v.Entry.ExePath)) continue;
+            if (!_iconCache.TryGetValue(v.Entry.ExePath!, out var late) || late == null) continue;
+            v.Entry.Icon = late;
+            v.Glyph.Source = PrepareIcon(late);
+        }
+    }
+
+    /// <summary>
+    /// 用户切了虚拟桌面（信号来自其它应用的 cloak 事件 + 注册表当前桌面变化）。
+    /// Dock 现在全桌面可见、不需要搬，只要把列表立刻换成新桌面的 —— 且不带淡入淡出。
+    /// </summary>
+    private void OnExternalDesktopSwitch()
+    {
+        if (_exiting || !IsLoaded) return;
+        _desktopSweep = true;
+        _desktopSwitchInstant = true;
+        _instantUntilMs = _clock.Elapsed.TotalMilliseconds + 800;
+        _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()), DispatcherPriority.Send);
+    }
+
     /// <summary>
     /// Dock 被 DWM cloak = 用户切走了桌面（EVENT_OBJECT_CLOAKED 0x8017，实测在切换瞬间到达）。
     /// 此刻 Dock 还在旧桌面、用户看不见，正好"先算后搬"：先把新桌面的列表无动画提交，
@@ -1454,6 +1579,9 @@ public partial class DockWindow : Window
         if (_exiting || !IsLoaded) return;
         _desktopSweep = true;
         _desktopSwitchInstant = true;
+        // 切桌面后 800ms 内：所有刷新都按"一次性替换"处理（含 follow-up 的补扫），
+        // 否则补扫时新增的图标会走淡入，观感就是"图标重新加载"。
+        _instantUntilMs = _clock.Elapsed.TotalMilliseconds + 800;
         _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()),
             DispatcherPriority.Send);
     }
@@ -1477,7 +1605,21 @@ public partial class DockWindow : Window
         finally
         {
             _desktopSwitchInstant = false;
+            // instant 提交时故意跳过了图标提取：这里补一轮普通刷新把图标填上（160ms 后，
+            // 那时 Dock 已经在新桌面上，更新图标不会引起整排移动）
+            ScheduleAppsRefresh();
         }
+    }
+
+    /// <summary>
+    /// 窗口已经搬到新桌面之后：再确认一次列表。
+    /// 万一 BeforeFollow 超时（先搬后算），这里立刻把列表纠成新桌面的，把"看到旧图标"的时间压到最短；
+    /// 正常路径下这次扫描是幂等的，不会产生视觉变化。
+    /// </summary>
+    private void OnFollowedDesktop(Guid target)
+    {
+        if (_exiting || !IsLoaded) return;
+        _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()), DispatcherPriority.Send);
     }
 
     /// <summary>新出现的动态图标淡入（整排不动，只有它自己从透明长出来）。</summary>
@@ -1499,8 +1641,9 @@ public partial class DockWindow : Window
     }
 
     /// <summary>
-    /// 应用退出的动态图标：先淡出，动画结束才从这个槽位上撤掉（撤掉后右边的图标才补位）。
-    /// 以前的写法是"检测到就立刻删 + 立刻重建"，用户看到的是图标突然不见、整排一抖。
+    /// 应用退出的动态图标：先淡出，动画结束才从这个槽位上撤掉。
+    /// 多个同时退出的（切桌面就是一批）会合并成一次重建 —— 逐个重建会让用户看到
+    /// "图标一个一个变少"，而不是"一批一起消失"。
     /// </summary>
     private void FadeOutAndRemove(DockEntry entry)
     {
@@ -1517,18 +1660,43 @@ public partial class DockWindow : Window
         var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(160));
         anim.Completed += (_, _) =>
         {
-            // 动画 Completed 是在 WPF 渲染/动画时钟里回调的：这里直接重建视觉会撞上布局重入，
-            // 排到下一拍再删（16ms 的差别，肉眼看不出来）。
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                _fadingOut.Remove(entry);
-                _entries.Remove(entry);
-                RunLog.AppendFly($"dock: entry -{entry.Name} (未见窗口 {entry.MissingTicks} 个周期，已淡出)");
-                RebuildVisuals();
-                LayoutVisuals();
-            }), DispatcherPriority.Background);
+            _fadingOut.Remove(entry);
+            _pendingRemove.Add(entry);
+            // 排到同一拍统一处理：这一批淡出完的图标一次性消失
+            FlushPendingRemoves();
         };
         v.Host.BeginAnimation(OpacityProperty, anim);
+    }
+
+    private DispatcherTimer? _removeSweep;
+    private readonly List<DockEntry> _pendingRemove = new();
+
+    private void FlushPendingRemoves()
+    {
+        if (_removeSweep == null)
+        {
+            _removeSweep = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(60)
+            };
+            _removeSweep.Tick += (_, _) =>
+            {
+                _removeSweep!.Stop();
+                ApplyPendingRemoves();
+            };
+        }
+        if (!_removeSweep.IsEnabled) _removeSweep.Start();
+    }
+
+    private void ApplyPendingRemoves()
+    {
+        if (_pendingRemove.Count == 0) return;
+        var names = string.Join("/", _pendingRemove.Select(e => e.Name));
+        foreach (var e in _pendingRemove) _entries.Remove(e);
+        _pendingRemove.Clear();
+        RunLog.AppendFly($"dock: -(批量淡出) {names}");
+        RebuildVisuals();
+        LayoutVisuals();
     }
 
     private void RebuildVisuals()
@@ -1636,6 +1804,7 @@ public partial class DockWindow : Window
                 Badge = badge,
                 BadgeText = badgeText,
                 BadgeScale = badgeScale,
+                Glyph = icon,
             });
         }
     }
@@ -3327,14 +3496,6 @@ public partial class DockWindow : Window
 
         menu.Items.Add(new MenuItem { Header = entry.Name, IsEnabled = false });
 
-        var action = new MenuItem { Header = entry.Running ? "退出应用" : "打开" };
-        action.Click += (_, _) =>
-        {
-            if (entry.Running) QuitApp(entry);
-            else ActivateEntry(entry);
-        };
-        menu.Items.Add(action);
-
         // 固定 / 取消固定（固定项会写进 dock.json，重启后仍按这个顺序显示）
         var pin = new MenuItem { Header = entry.Pinned ? "从 Dock 移除" : "固定到 Dock" };
         pin.Click += (_, _) =>
@@ -3354,13 +3515,14 @@ public partial class DockWindow : Window
         };
         menu.Items.Add(pin);
 
-        var taskbar = new MenuItem { Header = Taskbar.IsVisible() ? "隐藏任务栏" : "显示任务栏" };
-        taskbar.Click += (_, _) =>
+        // 打开 / 退出放在最底部（用户要求）：这是对"这个应用"最重的动作，和 macOS 一致
+        var action = new MenuItem { Header = entry.Running ? "退出应用" : "打开" };
+        action.Click += (_, _) =>
         {
-            Taskbar.SetVisible(!Taskbar.IsVisible());
-            taskbar.Header = Taskbar.IsVisible() ? "隐藏任务栏" : "显示任务栏";
+            if (entry.Running) QuitApp(entry);
+            else ActivateEntry(entry);
         };
-        menu.Items.Add(taskbar);
+        menu.Items.Add(action);
 
         menu.IsOpen = true;
     }
@@ -5619,6 +5781,12 @@ public partial class DockWindow : Window
     private void OnMenuOpened(object sender, RoutedEventArgs e)
     {
         UpdateTaskbarMenuText();
+    }
+
+    /// <summary>Dock 空白处右键 →「打开设置」：和托盘/顶栏齿轮同一个单例设置窗口。</summary>
+    private void OnSettingsClick(object sender, RoutedEventArgs e)
+    {
+        SettingsWindow.ShowCenter();
     }
 
     private void OnExitClick(object sender, RoutedEventArgs e)

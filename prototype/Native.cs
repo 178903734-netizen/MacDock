@@ -110,10 +110,21 @@ internal static class Native
         public IntPtr dwExtraInfo;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
     [StructLayout(LayoutKind.Explicit)]
     public struct INPUTUNION
     {
         [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -124,10 +135,53 @@ internal static class Native
     }
 
     public const uint INPUT_MOUSE = 0;
+    public const uint INPUT_KEYBOARD = 1;
     public const uint MOUSEEVENTF_MOVE = 0x0001;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
     public const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
+    public const ushort VK_LWIN = 0x5B, VK_LCONTROL = 0xA2, VK_LEFT = 0x25, VK_RIGHT = 0x27, VK_TAB = 0x09;
+
+    static INPUT KeyInput(ushort vk, bool up) => new()
+    {
+        type = INPUT_KEYBOARD,
+        u = new INPUTUNION
+        {
+            ki = new KEYBDINPUT
+            {
+                wVk = vk,
+                dwFlags = up ? KEYEVENTF_KEYUP : 0,
+            },
+        },
+    };
+
+    /// <summary>按一次 Win+Tab：打开系统自带的任务视图（就是能看所有虚拟桌面布局的那个界面）。</summary>
+    public static uint SendSystemTaskView()
+    {
+        var inputs = new[] { KeyInput(VK_LWIN, false), KeyInput(VK_TAB, false), KeyInput(VK_TAB, true), KeyInput(VK_LWIN, true) };
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    /// <summary>
+    /// 把窗口标成"工具窗"：系统任务视图（Win+Tab）、Alt+Tab、任务栏都不会再把 MacDock 自己的面板
+    /// （Dock 条、顶栏、启动台、窗口预览、气泡、通知横幅）当成一个应用窗口列进去。
+    /// 用户 12-02 反馈：多桌面展开时里面躺着一条「MacDock Prototype」，就是这个原因。
+    /// </summary>
+    public static void MakeToolWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            var ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+            if ((ex & WS_EX_TOOLWINDOW) != 0) return;
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex | WS_EX_TOOLWINDOW));
+        }
+        catch
+        {
+            // 改不了样式不影响 Dock 本身
+        }
+    }
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] inputs, int cbSize);

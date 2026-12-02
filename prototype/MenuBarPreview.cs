@@ -105,6 +105,8 @@ internal sealed class MenuBarWindow : Window
     readonly Dictionary<string, DateTime> _flashUntil = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>真实蓝牙设备 / 音频输出设备（打开面板时现读，不做缓存）。</summary>
     List<SystemState.BtDevice> _btDevices = new();
+    /// <summary>蓝牙面板底部的一句操作结果（连接/断开/解除配对成功或失败都写，失败不静默）。</summary>
+    string _btHint = "";
     List<SystemState.AudioDevice> _audioDevices = new();
     /// <summary>全屏或最大化应用在前面时顶栏让开，鼠标移到屏幕顶边再滑出来。</summary>
     bool _hiddenForFullscreen;
@@ -172,6 +174,18 @@ internal sealed class MenuBarWindow : Window
     Shapes.Path _btIcon = null!;
     Image _wifiIcon = null!;
 
+    // 设置页可以单独显隐的顶栏项（键见 AppSettings.BarKeys）
+    Border _appsItem = null!;
+    /// <summary>顶栏右侧的「后台应用」九宫格按钮：面板要贴在它下面显示。</summary>
+    Button? _appsPanelButton;
+    Border _overviewItem = null!;
+    Border _wifiItem = null!;
+    Border _btItem = null!;
+    Border _volItem = null!;
+    Border _ccItem = null!;
+    Border _clockItem = null!;
+    readonly List<(string Key, Border Item)> _toggleItems = new();
+
     // ---------------- 图标几何（24×24，线性 1.5px，仿 SF Symbols） ----------------
     const string GBluetooth = "M7 7 L17 17 L12 21 L12 3 L17 7 L7 17";
     const string GSpeaker = "M4 9 L4 15 L7.5 15 L13 19 L13 5 L7.5 9 Z";
@@ -181,6 +195,9 @@ internal sealed class MenuBarWindow : Window
     const string GSun = "M8 12 A 4 4 0 1 0 16 12 A 4 4 0 1 0 8 12 Z M12 2 L12 4.5 M12 19.5 L12 22 M2 12 L4.5 12 M19.5 12 L22 12 M4.9 4.9 L6.7 6.7 M17.3 17.3 L19.1 19.1 M19.1 4.9 L17.3 6.7 M6.7 17.3 L4.9 19.1";
     /// <summary>任务栏：一块屏幕轮廓 + 底部一条栏位（栏位上三个小点）。</summary>
     const string GTaskbar = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z M3 14.5 H21 M7.5 17 H7.6 M11.5 17 H11.6 M15.5 17 H15.6";
+    /// <summary>桌面总览：两块并排的屏幕（= 多个虚拟桌面），中间留缝。</summary>
+    const string GDesktopOverview = "M4 5.5 H9.5 A1.5 1.5 0 0 1 11 7 V17 A1.5 1.5 0 0 1 9.5 18.5 H4 A1.5 1.5 0 0 1 2.5 17 V7 A1.5 1.5 0 0 1 4 5.5 Z " +
+                                    "M14.5 5.5 H20 A1.5 1.5 0 0 1 21.5 7 V17 A1.5 1.5 0 0 1 20 18.5 H14.5 A1.5 1.5 0 0 1 13 17 V7 A1.5 1.5 0 0 1 14.5 5.5 Z";
     /// <summary>横幅：圆角矩形 + 左侧小圆点 + 两行文字线。</summary>
     const string GBanner = "M5 6 H19 A2 2 0 0 1 21 8 V16 A2 2 0 0 1 19 18 H5 A2 2 0 0 1 3 16 V8 A2 2 0 0 1 5 6 Z M7.5 10 H7.6 M11 10.5 H17 M11 13.5 H15";
     const string GMoon = "M20 14.5 A 8 8 0 1 1 9.5 4 A 6.5 6.5 0 0 0 20 14.5 Z";
@@ -222,6 +239,9 @@ internal sealed class MenuBarWindow : Window
         _brightnessSupported = SystemState.TryGetBrightness(out var br0);
         if (_brightnessSupported) _brightness = br0;
         BuildUi();
+        // 设置中心改「顶栏显示哪些图标」时立刻生效（设置窗口和顶栏同进程，回调就在 UI 线程上）
+        AppSettings.Changed += OnSettingsChanged;
+        Closed += (_, _) => AppSettings.Changed -= OnSettingsChanged;
         RunLog.AppendFly($"menubar: volume={_volume} brightness={(_brightnessSupported ? _brightness.ToString("0") : "unsupported")} apps={_apps.Count} ime={_imes.Count} notifAllowed={_notifAllowed}");
         _ = SyncBluetoothAsync();
         _ = SyncWifiAsync();
@@ -244,8 +264,13 @@ internal sealed class MenuBarWindow : Window
 
         // 虚拟桌面：顶栏必须每次切桌面都立刻跟过去（eager）。hwnd 要 SourceInitialized 之后才有效。
         // 和 Dock 是两个窗口，各自都会被系统"留在"创建它的桌面上，不搬就只剩一半。
+        // 顺带标成工具窗：任务视图/Alt+Tab 里不出现顶栏这条。
         SourceInitialized += (_, _) =>
-            VirtualDesktop.RegisterEager(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            VirtualDesktop.RegisterEager(hwnd);
+            Native.MakeToolWindow(hwnd);
+        };
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => UpdateClock();
@@ -313,6 +338,8 @@ internal sealed class MenuBarWindow : Window
         {
             RunLog.AppendFly($"menubar: visible={IsVisible} left={Left} top={Top} w={ActualWidth} h={ActualHeight} " +
                              $"hwnd={new System.Windows.Interop.WindowInteropHelper(this).Handle} screen={SystemParameters.PrimaryScreenWidth}x{SystemParameters.PrimaryScreenHeight}");
+            // 布局定型后把每项的屏幕坐标写进日志（自检/自动化点顶栏图标要用）
+            Dispatcher.BeginInvoke(new Action(LogBarLayout), DispatcherPriority.ApplicationIdle);
             if (!string.IsNullOrEmpty(autoPanel))
                 Dispatcher.BeginInvoke(new Action(() => OpenByName(autoPanel!)), DispatcherPriority.ApplicationIdle);
         };
@@ -417,11 +444,13 @@ internal sealed class MenuBarWindow : Window
         };
         // 后台应用：左边一个九宫格图标专门负责"开面板"，右边那排小图标各自打开对应应用。
         // 以前整组都是"开面板"的按钮，点偏一点就落到小图标上、直接把应用打开了（用户 12-01 反馈）。
-        _right.Children.Add(ItemButton(BackAppsGlyph(), () => Toggle(PanelKind.Apps), "后台应用", new Thickness(5, 0, 3, 0)));
+        _appsPanelButton = ItemButton(BackAppsGlyph(), () => Toggle(PanelKind.Apps), "后台应用", new Thickness(5, 0, 3, 0));
+        _right.Children.Add(_appsPanelButton);
         var appsBox = new Grid();
         appsBox.Children.Add(_appIconsPanel);
         appsBox.Children.Add(_flashDot);
-        _right.Children.Add(Item(appsBox, null, "点图标直接打开对应应用", new Thickness(4, 0, 4, 0)));
+        _appsItem = Item(appsBox, null, "点图标直接打开对应应用", new Thickness(4, 0, 4, 0));
+        _right.Children.Add(_appsItem);
         RebuildAppIcons();
 
         // 输入法：只画图标（中文模式 = 输入法自己的图标，英文模式 = 「A」），完整列表在面板里。
@@ -444,27 +473,35 @@ internal sealed class MenuBarWindow : Window
         _imeItem = Item(imeBox, () => Toggle(PanelKind.Ime), "输入法");
         _right.Children.Add(_imeItem);
 
+        // 桌面总览：点开显示所有虚拟桌面（先试系统自带的任务视图 Win+Tab，打不开就用自带总览兜底）。
+        // 位置按用户要求放在输入法右边（和原来"输入法左边"调换过来）。
+        _overviewItem = Item(Glyph(GDesktopOverview, 16, 1.4), OpenDesktopOverview, "桌面总览（所有虚拟桌面）");
+        _right.Children.Add(_overviewItem);
+
         // WiFi / 蓝牙 / 声音
         _wifiIcon = WifiIconImage(0, 18, WifiIconColor);
-        _right.Children.Add(Item(_wifiIcon, () => Toggle(PanelKind.Wifi), "WiFi"));
+        _wifiItem = Item(_wifiIcon, () => Toggle(PanelKind.Wifi), "WiFi");
+        _right.Children.Add(_wifiItem);
 
         _btIcon = Glyph(GBluetooth, 15, 1.6);
-        _right.Children.Add(Item(_btIcon, () => Toggle(PanelKind.Bluetooth), "蓝牙"));
+        _btItem = Item(_btIcon, () => Toggle(PanelKind.Bluetooth), "蓝牙");
+        _right.Children.Add(_btItem);
 
         _volIcon = Glyph(GVolMid, 15, 1.5);
-        _right.Children.Add(Item(_volIcon, () => Toggle(PanelKind.Sound), "声音"));
+        _volItem = Item(_volIcon, () => Toggle(PanelKind.Sound), "声音");
+        _right.Children.Add(_volItem);
 
         // 任务栏临时开关：Dock 模式下任务栏默认藏起来，点一下把它请出来，再点收回去。
         // 只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在，不显示这个按钮）。
         _taskbarGlyph = Glyph(GTaskbar, 16, 1.4);
         _taskbarItem = Item(_taskbarGlyph, ToggleTaskbar, "任务栏（Dock 栏 / 原生任务栏切换）");
-        _taskbarItem.Visibility = Application.Current?.MainWindow is DockWindow ? Visibility.Visible : Visibility.Collapsed;
         _taskbarItem.MouseLeave += TaskbarLeave;
         _right.Children.Add(_taskbarItem);
         UpdateTaskbarToggle();
 
         // 控制中心（双药丸）
-        _right.Children.Add(Item(ControlCenterIcon(), () => Toggle(PanelKind.ControlCenter), "控制中心"));
+        _ccItem = Item(ControlCenterIcon(), () => Toggle(PanelKind.ControlCenter), "控制中心");
+        _right.Children.Add(_ccItem);
 
         // 时间（macOS 新版：点时间开通知中心）
         _clock = new TextBlock
@@ -487,8 +524,22 @@ internal sealed class MenuBarWindow : Window
         var clockBox = new Grid();
         clockBox.Children.Add(_clock);
         clockBox.Children.Add(_notifDot);
-        var clockItem = Item(clockBox, () => Toggle(PanelKind.Notification), "通知中心", padding: new Thickness(9, 0, 6, 0));
-        clockItem.Margin = new Thickness(6, 0, 0, 0);
+        _clockItem = Item(clockBox, () => Toggle(PanelKind.Notification), "通知中心", padding: new Thickness(9, 0, 6, 0));
+        _clockItem.Margin = new Thickness(6, 0, 0, 0);
+        var clockItem = _clockItem;
+
+        // 设置页「顶栏」那一栏按这些引用勾选/取消（键和 AppSettings.BarKeys 一致）
+        _toggleItems.Clear();
+        _toggleItems.Add(("apps", _appsItem));
+        _toggleItems.Add(("overview", _overviewItem));
+        _toggleItems.Add(("ime", _imeItem));
+        _toggleItems.Add(("wifi", _wifiItem));
+        _toggleItems.Add(("bt", _btItem));
+        _toggleItems.Add(("vol", _volItem));
+        _toggleItems.Add(("taskbar", _taskbarItem));
+        _toggleItems.Add(("cc", _ccItem));
+        _toggleItems.Add(("clock", _clockItem));
+        ApplyBarVisibility();
 
         // 通栏：左列留空（以后放 Logo / 应用菜单），右列状态项
         var grid = new Grid();
@@ -642,6 +693,90 @@ internal sealed class MenuBarWindow : Window
     }
 
     static readonly Brush TaskbarOnBg = Frozen(0x2E, 0x0A, 0x84, 0xFF);
+
+    /// <summary>
+    /// 顶栏「桌面总览」图标：直接转发系统自带的任务视图（Win+Tab）——微软自己的多桌面总览。
+    /// 系统没有公开 API 能"打开它"，只能模拟这个系统快捷键；点空白处由系统自己回到桌面。
+    /// </summary>
+    void OpenDesktopOverview()
+    {
+        ClosePanel();
+        var sent = Native.SendSystemTaskView();
+        RunLog.AppendFly($"menubar: overview -> win+tab events={sent}");
+    }
+
+    /// <summary>
+    /// 按设置把顶栏的项逐个显隐（设置页勾选后立刻生效，不需要重启）。
+    /// 「任务栏开关」还多一个前提：只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在）。
+    /// </summary>
+    void ApplyBarVisibility()
+    {
+        if (_toggleItems.Count == 0) return;
+        var cfg = AppSettings.Current;
+        var dockRunning = Application.Current?.MainWindow is DockWindow;
+        foreach (var (key, item) in _toggleItems)
+        {
+            if (item == null) continue;
+            var show = cfg.BarShown(key);
+            if (key == "taskbar" && !dockRunning) show = false;
+            item.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        }
+        // 宽度是 SizeToContent：显隐之后要重新贴右边，顺便把新坐标写日志（自检要点顶栏图标）
+        if (_mode != BarMode.FullBar)
+            Dispatcher.BeginInvoke(new Action(() => { AlignBar(); LogBarLayout(); }), DispatcherPriority.Loaded);
+        else
+            Dispatcher.BeginInvoke(new Action(LogBarLayout), DispatcherPriority.Loaded);
+    }
+
+    /// <summary>设置中心改了顶栏相关设置：重排一遍就行，别整条重建（会闪）。</summary>
+    void OnSettingsChanged()
+    {
+        try { ApplyBarVisibility(); }
+        catch (Exception ex) { RunLog.AppendFly("menubar: apply bar visibility failed " + ex.Message); }
+    }
+
+    /// <summary>
+    /// 自检用：把顶栏每一项在屏幕上的中心点写进日志（物理像素）。
+    /// 顶栏这些图标没有文字、又是 Border，自动化脚本没法按名字找，只能按这条日志点。
+    /// </summary>
+    void LogBarLayout()
+    {
+        try
+        {
+            var parts = new List<string>();
+            foreach (var (key, item) in _toggleItems)
+            {
+                if (item == null || item.Visibility != Visibility.Visible || item.ActualWidth <= 0) continue;
+                parts.Add($"{key}={CenterPx(item)}");
+            }
+            // 后台应用那排小图标各自对应哪个 exe，也一起写出来（点它就该打开那个应用）
+            var i = 0;
+            foreach (var child in _appIconsPanel.Children.OfType<FrameworkElement>())
+            {
+                if (child.ActualWidth <= 0) continue;
+                var tip = child.ToolTip as string ?? "";
+                parts.Add($"app{i++}={CenterPx(child)}{(string.IsNullOrEmpty(tip) ? "" : ":" + tip.Replace(' ', '_'))}");
+            }
+            RunLog.AppendFly("menubar: layout " + string.Join(" ", parts));
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("menubar: layout log failed " + ex.Message);
+        }
+    }
+
+    static string CenterPx(FrameworkElement el)
+    {
+        try
+        {
+            var p = el.PointToScreen(new Point(el.ActualWidth / 2, el.ActualHeight / 2));
+            return $"{(int)Math.Round(p.X)},{(int)Math.Round(p.Y)}";
+        }
+        catch
+        {
+            return "0,0";
+        }
+    }
 
     // Item() 的悬停处理离开时会把背景写回透明，冲掉"激活态"底色，所以激活时离开要补回去
     // （Item 自己的 MouseLeave 先注册、先执行，这里后执行，顺序可靠）
@@ -1354,7 +1489,11 @@ internal sealed class MenuBarWindow : Window
             if (_notifDot != null) _notifDot.Visibility = Visibility.Collapsed;   // 看过了就熄灯
         }
         // 蓝牙面板要现读设备列表（不读就会显示"还没有配对过的设备"）
-        if (kind == PanelKind.Bluetooth) _ = LoadBluetoothForPanelAsync();
+        if (kind == PanelKind.Bluetooth)
+        {
+            _btHint = "";                                   // 每次打开都从干净状态开始
+            _ = LoadBluetoothForPanelAsync();
+        }
         if (kind == PanelKind.Wifi) _ = LoadWifiForPanelAsync();
         if (kind == PanelKind.Apps) _ = RefreshTrayAsync();
         ClosePanel();
@@ -1362,7 +1501,7 @@ internal sealed class MenuBarWindow : Window
         var width = kind switch
         {
             PanelKind.ControlCenter => 308.0,
-            PanelKind.Notification => 340.0,
+            PanelKind.Notification => 420.0,   // 12-02 用户要求：通知中心宽一点更舒服（原来 340 偏窄、纵向太长）
             PanelKind.Ime => 210.0,
             PanelKind.Bluetooth => 272.0,
             PanelKind.Sound => 286.0,
@@ -1381,14 +1520,55 @@ internal sealed class MenuBarWindow : Window
         };
 
         if (kind == PanelKind.Apps) _appsExpanded = false;       // 每次打开都从折叠态开始
-        var panel = new PopupPanel(width, WrapScroll(content, kind == PanelKind.Apps ? AppsPanelMaxH : double.MaxValue));
+        var panel = new PopupPanel(width, WrapScroll(content, CapFor(kind)));
         panel.Closed += (_, _) => { if (ReferenceEquals(_panel, panel)) _panel = null; };
         _panel = panel;
         _panelKind = kind;
 
         var right = _mode switch { BarMode.Capsule => 12.0, BarMode.Plain => 10.0, _ => 10.0 };
         var top = _mode switch { BarMode.Capsule => 8 + 30 + 6.0, BarMode.Plain => 6 + 28 + 6.0, _ => 28 + 6.0 };
-        panel.ShowAt(SystemParameters.PrimaryScreenWidth - width - right, top);
+        var (px, py) = PanelOrigin(kind, width, right, top);
+        panel.ShowAt(px, py);
+    }
+
+    /// <summary>
+    /// 面板最大内容高度：默认放到屏幕能容为止；三个"列表型"面板限高 —— 面板变矮，右边那条细滚动条
+    /// 自然也跟着变短（用户 12-02 反馈：通知中心/WiFi 太长，滚动条太长）。
+    /// </summary>
+    double CapFor(PanelKind kind) => kind switch
+    {
+        PanelKind.Apps => AppsPanelMaxH,        // 后台应用：约 11 行
+        PanelKind.Notification => 520,          // 通知中心：宽一点、短一点
+        PanelKind.Wifi => 420,                  // WiFi 列表：约 6 行，再多就在面板内滚动
+        _ => double.MaxValue,
+    };
+
+    /// <summary>
+    /// 面板的落点（DIP）。默认贴屏幕右上角；「后台应用」以九宫格按钮为锚：水平居中于按钮、顶部贴在按钮下方
+    /// （用户 12-02：面板要在那个图标的中间，不要只在最边上一个角对齐）。
+    /// </summary>
+    (double X, double Y) PanelOrigin(PanelKind kind, double width, double right, double top)
+    {
+        if (kind == PanelKind.Apps && _appsPanelButton is { IsLoaded: true } btn)
+        {
+            try
+            {
+                var dpi = PresentationSource.FromVisual(btn)?.CompositionTarget?.TransformToDevice.M11 ?? 1;
+                if (dpi <= 0) dpi = 1;
+                var tl = btn.PointToScreen(new Point(0, 0));
+                var br = btn.PointToScreen(new Point(btn.ActualWidth, 0));
+                var center = (tl.X + br.X) / 2 / dpi;        // 按钮中心（DIP）
+                var x = center - width / 2;                  // 面板中心对齐按钮中心
+                var y = tl.Y / dpi + btn.ActualHeight + 6;   // 贴在按钮下面
+                x = Math.Max(8, Math.Min(x, SystemParameters.PrimaryScreenWidth - width - 8));
+                return (x, y);
+            }
+            catch
+            {
+                // 取不到屏幕坐标就退回默认位置
+            }
+        }
+        return (SystemParameters.PrimaryScreenWidth - width - right, top);
     }
 
     void ClosePanel()
@@ -1444,7 +1624,7 @@ internal sealed class MenuBarWindow : Window
             PanelKind.Sound => BuildSoundPanel(),
             PanelKind.Wifi => BuildWifiPanel(),
             _ => BuildAppsPanel(),
-        }, _panelKind == PanelKind.Apps ? AppsPanelMaxH : double.MaxValue));
+        }, CapFor(_panelKind)));
     }
 
     // 示例通知已移除：包标识 + 授权都通了，真实通知能直接读（日志 platform=31）。
@@ -2777,7 +2957,22 @@ internal sealed class MenuBarWindow : Window
                 FontSize = 11, Foreground = W40, Margin = new Thickness(4, 0, 4, 6),
             });
         foreach (var d in _btDevices)
-            root.Children.Add(DeviceRow(d.Name, GBluetooth, d.Connected ? "已连接" : "未连接", d.Connected));
+        {
+            // 已连接的那台用和声音面板一样的"选中视觉"（淡蓝底 + 勾），一眼看出现在连的是谁
+            var row = DeviceRow(d.Name, GBluetooth,
+                d.Connected ? "已连接 · 右键可断开" : "未连接 · 右键可连接", d.Connected, d.Connected);
+            var dev = d;
+            try { row.ContextMenu = BuildBluetoothMenu(dev); }
+            catch (Exception ex) { RunLog.AppendFly("menubar: bt menu build fail " + ex.GetType().Name + ": " + ex.Message); }
+            root.Children.Add(row);
+        }
+
+        if (_btHint.Length > 0)
+            root.Children.Add(new TextBlock
+            {
+                Text = _btHint, FontSize = 10.5, Foreground = W65,
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(4, 2, 4, 6),
+            });
 
         var settings = new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(0, 4, 0, 0) };
         settings.Child = new TextBlock { Text = "蓝牙设置…", FontSize = 12.5, Foreground = W90 };
@@ -2788,16 +2983,44 @@ internal sealed class MenuBarWindow : Window
         return root;
     }
 
-    Border DeviceRow(string name, string? iconData, string sub, bool connected)    {
-        var card = Card(new Thickness(11, 8, 11, 8), 6);
+    /// <summary>
+    /// 一行设备。selected=true 时是"当前在用的那个"（默认输出设备 / 已连接的蓝牙设备）：
+    /// 淡蓝底 + 蓝色描边 + 右侧一个勾，和未选中的行一眼能区分开（用户 12-02 要的选中效果）。
+    /// </summary>
+    Border DeviceRow(string name, string? iconData, string sub, bool connected, bool selected = false)
+    {
+        var card = selected
+            ? new Border
+            {
+                Background = Frozen(0x26, 0x0A, 0x84, 0xFF),
+                BorderBrush = Frozen(0x59, 0x0A, 0x84, 0xFF),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(13),
+                Padding = new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, 0, 0, 6),
+            }
+            : Card(new Thickness(11, 8, 11, 8), 6);
         var g = new Grid();
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(9) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         UIElement ico = iconData != null
             ? Glyph(iconData, 15, 1.5, connected ? W90 : W40)
             : new Shapes.Ellipse { Width = 8, Height = 8, Fill = W40 };
-        var icoHost = new ContentControl { Content = ico, VerticalAlignment = VerticalAlignment.Center };
+        // 图标垫一个浅色圆角底：行高更整齐，和右侧文字有呼吸感（原来裸图标贴着文字）
+        var icoHost = new Border
+        {
+            Width = 26, Height = 26, CornerRadius = new CornerRadius(8),
+            Background = Frozen(0x16, 0xFF, 0xFF, 0xFF),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new ContentControl
+            {
+                Content = ico,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
         Grid.SetColumn(icoHost, 0);
         g.Children.Add(icoHost);
         var text = new StackPanel();
@@ -2805,8 +3028,83 @@ internal sealed class MenuBarWindow : Window
         if (!string.IsNullOrEmpty(sub)) text.Children.Add(new TextBlock { Text = sub, FontSize = 10.5, Foreground = W65, Margin = new Thickness(0, 1, 0, 0) });
         Grid.SetColumn(text, 2);
         g.Children.Add(text);
+        if (selected)
+        {
+            var check = new TextBlock
+            {
+                Text = "✓", FontSize = 12.5, Foreground = Accent, FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0),
+                IsHitTestVisible = false,
+            };
+            System.Windows.Automation.AutomationProperties.SetName(check, "当前选中");
+            Grid.SetColumn(check, 3);
+            g.Children.Add(check);
+        }
         card.Child = g;
         return card;
+    }
+
+    /// <summary>
+    /// 蓝牙设备的右键菜单：连接 / 断开 / 解除配对 / 蓝牙设置（和 WiFi 那行的操作习惯一致）。
+    /// 连接/断开走 bthprops 的服务开关；纯 BLE 设备没有服务状态，会如实提示失败，不假装成功。
+    /// </summary>
+    ContextMenu BuildBluetoothMenu(SystemState.BtDevice d)
+    {
+        var (menuStyle, itemStyle) = ContextMenuStyles();
+        var menu = new ContextMenu { Style = menuStyle };
+
+        MenuItem Make(string header, bool enabled = true)
+        {
+            var mi = new MenuItem { Header = header, Style = itemStyle, IsEnabled = enabled };
+            menu.Items.Add(mi);
+            return mi;
+        }
+
+        Make(d.Connected ? "● 已连接" : "○ 未连接", false);
+
+        var connect = Make("连接", !d.Connected);
+        connect.Click += async (_, _) =>
+        {
+            var (ok, note) = SystemState.SetBluetoothDeviceConnected(d.Address, true);
+            await AfterBluetoothActionAsync(d.Name, ok, note, "连接");
+        };
+
+        var disconnect = Make("断开", d.Connected);
+        disconnect.Click += async (_, _) =>
+        {
+            var (ok, note) = SystemState.SetBluetoothDeviceConnected(d.Address, false);
+            await AfterBluetoothActionAsync(d.Name, ok, note, "断开");
+        };
+
+        Make("", false).Visibility = Visibility.Collapsed;
+
+        var unpair = Make("解除配对…");
+        unpair.Click += async (_, _) =>
+        {
+            var (ok, note) = await SystemState.UnpairBluetoothAsync(d.Id, d.Name);
+            await AfterBluetoothActionAsync(d.Name, ok, note, "解除配对");
+        };
+
+        var settings = Make("蓝牙设置…");
+        settings.Click += (_, _) =>
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true });
+            ClosePanel();
+        };
+
+        menu.Opened += (_, _) => RunLog.AppendFly(
+            $"menubar: bt menu open for {d.Name} connected={d.Connected} addr={d.Address:X12}");
+        return menu;
+    }
+
+    /// <summary>蓝牙操作收尾：留痕 + 面板上给一句结果（失败不假装成功），再等系统状态刷新后重画。</summary>
+    async Task AfterBluetoothActionAsync(string name, bool ok, string note, string action)
+    {
+        RunLog.AppendFly($"menubar: bt {action} \"{name}\" ok={ok} {note}");
+        _btHint = ok ? note : $"{action}失败：{note}";
+        await Task.Delay(ok ? 1200 : 150);
+        await RefreshBluetoothDevicesAsync();
+        RefreshPanel();
     }
 
     UIElement BuildSoundPanel()
@@ -2830,7 +3128,7 @@ internal sealed class MenuBarWindow : Window
             root.Children.Add(new TextBlock { Text = "没有可用的播放设备", FontSize = 11, Foreground = W40, Margin = new Thickness(4, 0, 4, 6) });
         foreach (var d in _audioDevices)
         {
-            var row = DeviceRow(d.Name, null, d.IsDefault ? "默认输出" : "点击切换为默认输出", true);
+            var row = DeviceRow(d.Name, null, d.IsDefault ? "默认输出" : "点击切换为默认输出", true, d.IsDefault);
             if (!d.IsDefault)
             {
                 var id = d.Id;
@@ -3136,8 +3434,13 @@ internal sealed class MenuBarWindow : Window
               <Thumb>
                 <Thumb.Template>
                   <ControlTemplate TargetType='{x:Type Thumb}'>
-                    <Border x:Name='ThumbBorder' Width='4' CornerRadius='2'
-                            Background='#45FFFFFF' HorizontalAlignment='Center'/>
+                    <!-- 固定长度的短胶囊：WPF 默认会把 thumb 拉成按内容比例的长度，
+                         内容只溢出一点时就是一条几乎贯穿面板的长线（用户 12-02 反馈：太长好丑）。
+                         这里让 Thumb 自己透明、内部胶囊固定 56px 贴着轨道顶部走（拖动/滚动位置照旧）。 -->
+                    <Grid Background='Transparent' ClipToBounds='True'>
+                      <Border x:Name='ThumbBorder' Width='4' Height='56' CornerRadius='2'
+                              Background='#45FFFFFF' HorizontalAlignment='Center' VerticalAlignment='Top'/>
+                    </Grid>
                     <ControlTemplate.Triggers>
                       <Trigger Property='IsMouseOver' Value='True'>
                         <Setter TargetName='ThumbBorder' Property='Width' Value='6'/>
@@ -3700,7 +4003,32 @@ internal sealed class MenuBarWindow : Window
             RunLog.AppendFly($"menubar: app icon -> tray app={name}");
             return;
         }
+
+        // 最后一道：这个 exe 既没有窗口、也没有托盘图标（或转发托盘没反应，例如只有托盘的纯后台程序）。
+        // 直接把它启动起来 —— 用户的要求是"点哪个图标就能打开哪个应用"，不能点了什么也不发生。
+        if (TryLaunchExe(exe, name)) return;
         RunLog.AppendFly($"menubar: app icon no target app={name}");
+    }
+
+    /// <summary>兜底启动：按 exe 路径 ShellExecute（找不到文件就沿安装目录找同名 exe）。</summary>
+    bool TryLaunchExe(string exe, string name)
+    {
+        try
+        {
+            var target = exe;
+            if (string.IsNullOrEmpty(target) || !System.IO.File.Exists(target)) return false;
+            var psi = new ProcessStartInfo(target) { UseShellExecute = true };
+            var dir = System.IO.Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
+            Process.Start(psi);
+            RunLog.AppendFly($"menubar: app icon -> launch exe app={name} path={target}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"menubar: app icon launch failed app={name} {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>

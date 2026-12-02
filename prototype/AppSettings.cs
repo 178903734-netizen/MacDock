@@ -34,6 +34,35 @@ internal sealed class AppSettings
     /// <summary>开机自动启动（写入 HKCU\...\Run，见 AutoStart）。</summary>
     public bool AutoStart { get; set; } = true;
 
+    // ---- 顶栏 ----
+    /// <summary>
+    /// 顶栏上被隐藏的项（键见 <see cref="BarKeys"/>）：空 = 全部显示。
+    /// 用"记隐藏"而不是"记显示"，这样老配置（没有这个字段）读回来就是原来全显示的样子。
+    /// </summary>
+    public List<string> BarHidden { get; set; } = new();
+
+    /// <summary>顶栏可以单独显隐的项。顺序 = 设置里列的观察顺序。</summary>
+    public static readonly (string Key, string Label, string Hint)[] BarKeys =
+    {
+        ("apps", "后台应用", "顶栏左侧那排后台应用小图标（点图标直接打开对应应用）"),
+        ("overview", "桌面总览", "点开显示所有虚拟桌面布局的总览界面"),
+        ("ime", "输入法", "中/英切换时变化的那个输入法图标"),
+        ("wifi", "WiFi", "无线网络状态图标"),
+        ("bt", "蓝牙", "蓝牙状态图标"),
+        ("vol", "声音", "音量图标（点开是音量滑块）"),
+        ("taskbar", "任务栏开关", "点一下在 Dock 栏和 Windows 原生任务栏之间切换"),
+        ("cc", "控制中心", "两组药丸图标，点开是控制中心"),
+        ("clock", "日期与时间", "顶栏最右边的时间，点开是通知中心"),
+    };
+
+    public bool BarShown(string key) => !BarHidden.Contains(key);
+
+    public void SetBarShown(string key, bool shown)
+    {
+        BarHidden.Remove(key);
+        if (!shown) BarHidden.Add(key);
+    }
+
     public static string DataDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "MacDockPrototype");
@@ -101,6 +130,7 @@ internal sealed class AppSettings
         BarOpacity = 1.0;
         IconScale = 0.83;
         Magnify = 1.0;
+        BarHidden.Clear();          // 顶栏图标显隐也属于"外观"，一起恢复成全部显示
         // AutoStart 保留用户选择，避免"恢复外观"把开机启动悄悄关掉
         Apply();
     }
@@ -113,6 +143,9 @@ internal sealed class AppSettings
         BarOpacity = Math.Clamp(BarOpacity, 0.55, 1.0);
         IconScale = Math.Clamp(IconScale, 0.6, 1.1);
         Magnify = Math.Clamp(Magnify, 0, 1);
+        // 顶栏隐藏项：只认已知键，手改 JSON 写错不会让整排图标莫名消失
+        BarHidden ??= new List<string>();
+        BarHidden = BarHidden.Where(k => BarKeys.Any(b => b.Key == k)).Distinct().ToList();
     }
 
     /// <summary>自定义背景图是否可用（文件被删就走回预设色，不能画成空底座）。不写进 json。</summary>

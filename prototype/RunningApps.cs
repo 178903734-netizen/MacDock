@@ -62,6 +62,46 @@ internal static class RunningApps
             || path.Contains(@"\Rime\", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// 所有桌面上"像应用窗口"的进程路径（不做虚拟桌面/图标过滤）。
+    /// 用途：切桌面时新桌面的应用第一次出现要提取图标，而图标提取是几十毫秒一个 —— 那会让
+    /// "先算后搬"的列表提交超时（实测超时后退化成先搬后算，用户就又能看到图标跳动）。
+    /// 启动后拿这个列表在后台把图标全部预热进 _iconCache，切桌面时零提取。
+    /// </summary>
+    public static List<string> AllWindowExes(IntPtr exclude)
+    {
+        var self = Environment.ProcessPath;
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            Native.EnumWindows((h, _) =>
+            {
+                try
+                {
+                    if (h == exclude || !Native.IsWindowVisible(h)) return true;
+                    Native.GetWindowThreadProcessId(h, out var pid);
+                    if (pid == 0) return true;
+                    var path = Native.GetProcessPath(pid);
+                    if (string.IsNullOrEmpty(path)) return true;
+                    if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (IsInputMethodProcess(path)) return true;
+                    if (seen.Add(path)) result.Add(path);
+                }
+                catch
+                {
+                    // 单个窗口访问失败不影响其它
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch
+        {
+            // 枚举失败就只预热拿到的这些
+        }
+        return result;
+    }
+
     public static List<AppWindow> Enumerate(params IntPtr[] exclude)
     {
         // 只做"绝对不该显示"的排除，其余先收进候选，最后按进程挑主窗口。

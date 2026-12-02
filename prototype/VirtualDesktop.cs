@@ -207,8 +207,11 @@ internal static class VirtualDesktop
     // ---------------- 查询 ----------------
 
     /// <summary>
-    /// 这个窗口是不是在"现在这个"虚拟桌面上。过渡期用 cloak（最准），平时用 GUID 比较。
-    /// 两边都问不出来时当"在当前桌面"：宁可多显示一个，也不要漏掉用户正在用的应用。
+    /// 这个窗口是不是在"现在这个"虚拟桌面上。
+    /// 过渡期（刚收到 cloak 事件）用 DWM 的遮蔽标记判断：切换瞬间窗口的 desktop id 已经变了，
+    /// 但注册表里的"当前桌面"可能晚一两百毫秒才更新 —— 拿旧值去比会把所有窗口判成"别的桌面"，
+    /// 实测就是这么算出 0 个应用、Dock 被清空的。
+    /// 非过渡期用 GUID 比较；问不出来一律当"在"。
     /// </summary>
     public static bool IsWindowOnCurrentDesktop(IntPtr hwnd)
     {
@@ -311,7 +314,9 @@ internal static class VirtualDesktop
     /// 宿主应当同步枚举并【无动画】一次性提交新列表。超时（默认 150ms）不再等，直接搬。
     /// </summary>
     public static Func<Guid, Task>? BeforeFollow;
-    public static int BeforeFollowTimeoutMs = 150;
+    // 300ms：实测"边算边提取图标"能到 200ms+，限时太紧会退化成先搬后算（用户看到跳动）。
+    // 图标已改为启动时预热 + 提交后补，正常路径只要 20~60ms，这个值只是保险。
+    public static int BeforeFollowTimeoutMs = 300;
 
     private static IntPtr _cloakHook;
     private static Native.WinEventProc? _cloakProc;
@@ -368,6 +373,9 @@ internal static class VirtualDesktop
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher == null) return;
 
+        // 记住"当前在哪个桌面"，之后靠注册表变化判断用户是否切了桌面
+        TryGetCurrentDesktopId(out _knownDesktopGuid, forceRefresh: true);
+
         _cloakProc = OnCloakEvent;
         // 只订阅"被 cloak / 解除 cloak"：这是切桌面的即时信号。pid=0 = 全部进程，
         // 但绝不能加 WINEVENT_SKIPOWNPROCESS，否则收不到自己 Dock/顶栏的 cloak。
@@ -410,14 +418,87 @@ internal static class VirtualDesktop
         if (hwnd == IntPtr.Zero || idObject != 0) return;   // 只看窗口本身（OBJID_WINDOW）
         bool mine;
         lock (Sync) mine = Eager.Contains(hwnd) || hwnd == _selfWindow;
-        if (!mine) return;
 
         if (evt == Native.EVENT_OBJECT_CLOAKED)
         {
             _lastCloakAt = Environment.TickCount64;   // 进入过渡期：这段时间用 cloak 判"是否在当前桌面"
-            Locked(SelfCloaked);
-            ScheduleFollow();
+            if (mine)
+            {
+                Locked(SelfCloaked);
+                ScheduleFollow();
+            }
+            else
+            {
+                // 别的应用的窗口被 cloak —— 几乎只发生在"切虚拟桌面"（UWP 挂起也会，靠 GUID 变化过滤）。
+                // Dock 现在不属于任何虚拟桌面（全桌面可见、自身不会被 cloak），切桌面的信号只能从这儿来。
+                // 多等一会儿：这会儿新桌面的窗口还没解除遮蔽，立刻枚举会算出 0 个应用。
+                ScheduleDesktopCheck(150);
+            }
         }
+        else if (evt == Native.EVENT_OBJECT_UNCLOAKED && !mine)
+        {
+            // 新桌面的窗口解除遮蔽 = 它们真的可用了，这是"可以安全枚举"的信号，比固定延时可靠。
+            ScheduleDesktopCheck(30);
+        }
+    }
+
+    /// <summary>Dock/顶栏所在的桌面变了（Dock 全桌面可见时，这个信号来自其它应用的 cloak 事件 + 注册表对比）。</summary>
+    public static event Action? DesktopSwitched;
+
+    private static DispatcherTimer? _deskCheckTimer;
+    private static Guid _knownDesktopGuid;
+
+    /// <summary>一簇 cloak/uncloak 事件合并成一次"当前桌面是否变了"的检查；delayMs 给 DWM 留出解除遮蔽的时间。</summary>
+    private static void ScheduleDesktopCheck(int delayMs = 30)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null) return;
+        if (_deskCheckTimer == null)
+        {
+            _deskCheckTimer = new DispatcherTimer(DispatcherPriority.Send, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(delayMs)
+            };
+            _deskCheckTimer.Tick += (_, _) =>
+            {
+                _deskCheckTimer!.Stop();
+                CheckDesktopChanged();
+            };
+        }
+        // 已经在等待：把间隔调大一点等更晚的事件，但不要无限延后
+        if (_deskCheckTimer.IsEnabled)
+        {
+            if (_deskCheckTimer.Interval.TotalMilliseconds < delayMs)
+                _deskCheckTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+            return;
+        }
+        _deskCheckTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+        _deskCheckTimer.Start();
+    }
+
+    private static long _lastSwitchRaiseAt;
+
+    private static void CheckDesktopChanged()
+    {
+        // 一簇事件只触发一次；UWP 挂起之类也会 cloak，多刷一次的代价只是一次 15ms 的枚举。
+        var now = Environment.TickCount64;
+        if (now - _lastSwitchRaiseAt < 200) return;
+        _lastSwitchRaiseAt = now;
+
+        if (TryGetCurrentDesktopId(out var cur, forceRefresh: true) && cur != Guid.Empty && cur != _knownDesktopGuid)
+        {
+            _knownDesktopGuid = cur;
+            RunLog.AppendFly($"vdesk: 桌面切换 -> {Short(cur)}");
+        }
+        else
+        {
+            // GUID 还没更新（注册表有一两百毫秒延迟）：不能因为读不到就当没切换 ——
+            // 这时枚举会用 cloak 判断（过渡期），照样能算对。
+            RunLog.AppendFly("vdesk: 窗口遮蔽变化 -> 按切桌面刷新");
+        }
+
+        _lastCloakAt = now;      // 之后 600ms 是过渡期：过滤走 cloak
+        Locked(DesktopSwitched);
     }
 
     private static void Locked(Action? a)

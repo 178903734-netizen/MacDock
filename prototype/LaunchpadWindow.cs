@@ -352,6 +352,7 @@ internal sealed class LaunchpadWindow : Window
         if (_hwndReady) return;      // 窗口复用：尺寸/DPI/背景只在第一次建 hwnd 时算一次
         _hwndReady = true;
         var hwnd = new WindowInteropHelper(this).Handle;
+        Native.MakeToolWindow(hwnd);     // 启动台不进任务视图/Alt+Tab
 
         var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
         var mi = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };

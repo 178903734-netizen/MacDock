@@ -239,6 +239,10 @@ internal static class SystemState
     {
         public string Name = "";
         public bool Connected;
+        /// <summary>蓝牙地址（48 位）。连接/断开要靠它去 bthprops 里找设备。</summary>
+        public ulong Address;
+        /// <summary>AQS 设备 Id（解除配对用）。</summary>
+        public string Id = "";
     }
 
     /// <summary>已配对（或曾经配对）的蓝牙设备 + 当前是否连着。读不到就返回空列表，UI 显示"没有设备"。</summary>
@@ -247,11 +251,11 @@ internal static class SystemState
         var list = new List<BtDevice>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void Add(string name, bool connected)
+        void Add(string name, bool connected, ulong address = 0, string id = "")
         {
             if (string.IsNullOrWhiteSpace(name)) return;
             if (!seen.Add(name)) return;
-            list.Add(new BtDevice { Name = name, Connected = connected });
+            list.Add(new BtDevice { Name = name, Connected = connected, Address = address, Id = id });
         }
 
         // 经典蓝牙（耳机/手机/键盘鼠标的双模部分）
@@ -266,7 +270,7 @@ internal static class SystemState
                     var dev = await Windows.Devices.Bluetooth.BluetoothDevice.FromIdAsync(info.Id);
                     if (dev == null) continue;
                     var name = string.IsNullOrWhiteSpace(dev.Name) ? info.Name : dev.Name;
-                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected);
+                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected, dev.BluetoothAddress, info.Id);
                 }
                 catch { /* 单个设备读失败跳过 */ }
             }
@@ -288,7 +292,7 @@ internal static class SystemState
                     var dev = await Windows.Devices.Bluetooth.BluetoothLEDevice.FromIdAsync(info.Id);
                     if (dev == null) continue;
                     var name = string.IsNullOrWhiteSpace(dev.Name) ? info.Name : dev.Name;
-                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected);
+                    Add(name, dev.ConnectionStatus == Windows.Devices.Bluetooth.BluetoothConnectionStatus.Connected, dev.BluetoothAddress, info.Id);
                 }
                 catch { /* 单个设备读失败跳过 */ }
             }
@@ -301,6 +305,152 @@ internal static class SystemState
         // 已连接的排前面
         list.Sort((a, b) => b.Connected.CompareTo(a.Connected));
         return list;
+    }
+
+    // ================= 蓝牙：连接 / 断开 / 解除配对 =================
+    //
+    // WinRT 里只有"读状态"，没有 connect/disconnect。真正的连接/断开走 bthprops.cpl 的公开 API：
+    // BluetoothFindFirstDevice 按地址找到设备 → BluetoothEnumerateInstalledServices 列出它的服务
+    // → BluetoothSetServiceState 把这些服务全部启用(=连接)/禁用(=断开)。
+    // 局限：只对经典蓝牙（A2DP/HSF 耳机、键鼠双模）有效；纯 BLE 设备（MX Master 这类）没有"服务状态"，
+    // 会返回"服务不存在"，这时 UI 提示改用系统设置，不假装成功。
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemTime
+    {
+        public ushort Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BluetoothDeviceSearchParams
+    {
+        public int Size;
+        [MarshalAs(UnmanagedType.Bool)] public bool ReturnAuthenticated;
+        [MarshalAs(UnmanagedType.Bool)] public bool ReturnRemembered;
+        [MarshalAs(UnmanagedType.Bool)] public bool ReturnUnknown;
+        [MarshalAs(UnmanagedType.Bool)] public bool ReturnConnected;
+        [MarshalAs(UnmanagedType.Bool)] public bool IssueInquiry;
+        public byte TimeoutMultiplier;
+        public IntPtr Radio;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct BluetoothDeviceInfo
+    {
+        public int Size;
+        public ulong Address;
+        public uint ClassOfDevice;
+        [MarshalAs(UnmanagedType.Bool)] public bool Connected;
+        [MarshalAs(UnmanagedType.Bool)] public bool Remembered;
+        [MarshalAs(UnmanagedType.Bool)] public bool Authenticated;
+        public SystemTime LastSeen;
+        public SystemTime LastUsed;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string Name;
+    }
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    private static extern IntPtr BluetoothFindFirstDevice(ref BluetoothDeviceSearchParams search, ref BluetoothDeviceInfo info);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    private static extern bool BluetoothFindNextDevice(IntPtr find, ref BluetoothDeviceInfo info);
+
+    [DllImport("bthprops.cpl")]
+    private static extern bool BluetoothFindDeviceClose(IntPtr find);
+
+    [DllImport("bthprops.cpl")]
+    private static extern uint BluetoothEnumerateInstalledServices(IntPtr radio, ref BluetoothDeviceInfo info,
+        ref uint serviceCount, [Out] Guid[]? services);
+
+    [DllImport("bthprops.cpl")]
+    private static extern uint BluetoothSetServiceState(IntPtr radio, ref BluetoothDeviceInfo info,
+        ref Guid service, uint flags);
+
+    private const uint BluetoothServiceEnable = 0x1;
+    private const uint BluetoothServiceDisable = 0x2;
+
+    /// <summary>
+    /// 连接（enable=true）/断开 一台经典蓝牙设备。按蓝牙地址匹配，逐个服务启用或禁用。
+    /// 返回 (是否成功, 说明)；说明用于 UI 提示和日志（不静默失败）。
+    /// </summary>
+    public static (bool Ok, string Note) SetBluetoothDeviceConnected(ulong address, bool enable)
+    {
+        if (address == 0) return (false, "这台设备没有可用的蓝牙地址（可能只走 BLE）");
+
+        var find = IntPtr.Zero;
+        try
+        {
+            var search = new BluetoothDeviceSearchParams
+            {
+                Size = Marshal.SizeOf<BluetoothDeviceSearchParams>(),
+                ReturnAuthenticated = true,
+                ReturnRemembered = true,
+                ReturnConnected = true,
+                IssueInquiry = false,
+                Radio = IntPtr.Zero,
+            };
+            var info = new BluetoothDeviceInfo { Size = Marshal.SizeOf<BluetoothDeviceInfo>(), Name = "" };
+            find = BluetoothFindFirstDevice(ref search, ref info);
+            if (find == IntPtr.Zero) return (false, "系统里找不到蓝牙设备列表（蓝牙可能是关的）");
+
+            var found = false;
+            do
+            {
+                if (info.Address != address) continue;
+                found = true;
+
+                uint count = 0;
+                // 第一次调用按文档返回 ERROR_MORE_DATA(234) 并把服务数量填进 count（实测 234 + count=17），
+                // 所以这里只认 count：要是因为 234 就判成"没有服务"，右键菜单会永远点不动。
+                BluetoothEnumerateInstalledServices(IntPtr.Zero, ref info, ref count, null);
+                if (count == 0) return (false, "这台设备没有可切换的经典蓝牙服务（纯 BLE 设备请用系统设置）");
+
+                var services = new Guid[count];
+                var code = BluetoothEnumerateInstalledServices(IntPtr.Zero, ref info, ref count, services);
+                if (code != 0) return (false, $"枚举服务失败 code={code}");
+
+                var done = 0;
+                var lastCode = 0u;
+                foreach (var g in services)
+                {
+                    var svc = g;
+                    lastCode = BluetoothSetServiceState(IntPtr.Zero, ref info, ref svc,
+                        enable ? BluetoothServiceEnable : BluetoothServiceDisable);
+                    if (lastCode == 0) done++;
+                }
+                return done > 0
+                    ? (true, $"{info.Name} 已{(enable ? "连接" : "断开")}（{done}/{services.Length} 个服务）")
+                    : (false, $"{info.Name} {(enable ? "连接" : "断开")}失败 code={lastCode}");
+            } while (BluetoothFindNextDevice(find, ref info));
+
+            return (false, found ? "操作失败" : "系统设备列表里没有这台设备的地址");
+        }
+        catch (Exception ex)
+        {
+            return (false, "蓝牙操作异常：" + ex.Message);
+        }
+        finally
+        {
+            if (find != IntPtr.Zero) BluetoothFindDeviceClose(find);
+        }
+    }
+
+    /// <summary>解除配对（WinRT，BLE 设备也支持）。</summary>
+    public static async Task<(bool Ok, string Note)> UnpairBluetoothAsync(string deviceId, string name)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(deviceId)) return (false, "这台设备没有可用的设备 Id");
+            var info = await Windows.Devices.Enumeration.DeviceInformation.CreateFromIdAsync(deviceId);
+            if (info?.Pairing == null) return (false, $"{name} 不支持解除配对");
+            var result = await info.Pairing.UnpairAsync();
+            return result.Status == Windows.Devices.Enumeration.DeviceUnpairingResultStatus.Unpaired
+                ? (true, $"{name} 已解除配对")
+                : (false, $"{name} 解除配对失败：{result.Status}");
+        }
+        catch (Exception ex)
+        {
+            return (false, "解除配对异常：" + ex.Message);
+        }
     }
 
     // ================= 音频输出设备：CoreAudio 端点枚举 =================

@@ -50,7 +50,7 @@ internal sealed class TipWindow : Window
             var ex = Native.GetWindowLongPtr(handle, Native.GWL_EXSTYLE).ToInt64();
             // 鼠标穿透 + 不抢焦点
             Native.SetWindowLongPtr(handle, Native.GWL_EXSTYLE,
-                new IntPtr(ex | Native.WS_EX_TRANSPARENT | 0x08000000));
+                new IntPtr(ex | Native.WS_EX_TRANSPARENT | 0x08000000 | Native.WS_EX_TOOLWINDOW));
         };
     }
 
