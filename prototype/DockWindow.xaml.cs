@@ -4435,6 +4435,9 @@ public partial class DockWindow : Window
 
             // 预热一帧再藏起来：第一次 Show 会建 DWM 合成资源
             layer.Show(0, 0, _fsW, _fsH);
+            // 预热 swapchain 到"整屏 + 图标"的典型包围盒（降采样后约 2898x1638）：
+            // 全屏窗口第一次最小化也不用 ResizeBuffers（实测 133ms → 0ms）。
+            layer.SetTargetRect(0, 0, _fsW + 24, _fsH + 24, allowShrink: true);
             layer.Hide();
 
             _dcompFly = layer;
@@ -5126,6 +5129,11 @@ public partial class DockWindow : Window
         });
     }
 
+    /// <summary>两个矩形是否几乎重合（预盖素材必须和当前窗口位置对得上，否则会盖歪）。</summary>
+    private static bool RectClose(Rect a, Rect b, double tol) =>
+        Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol &&
+        Math.Abs(a.Width - b.Width) <= tol && Math.Abs(a.Height - b.Height) <= tol;
+
     /// <summary>查这个窗口上"已证实"的按钮位置记忆：命中返回 true=最小化 / false=不是；没命中返回 null。</summary>
     private bool? LookupButtonMemory(IntPtr hwnd, Rect r, int x, int y)
     {
@@ -5190,10 +5198,26 @@ public partial class DockWindow : Window
 
         _claimFreshArmed = false;
 
-        // 不预盖：预盖是"未证实位置"也会盖上去，点 □/✕/工具栏图标时就会闪一下
-        // （日志里 claim layer armed→withdrawn 148 次、平均存活 257ms）。
-        // 现在只有"已证实的最小化位置"才会吞点击走拦截（窗口在替身下面消失，不闪）；
-        // 未证实的位置只等 0x16 证明真假，期间屏幕上不动任何东西。
+        // 用"这个窗口自己"的动画快照/预存缩略图先把替身盖上（内存现成的，几毫秒上屏）：
+        // 0x16 到来时替身已经在窗口原来的位置，不会出现"窗口没了、替身晚到"的一帧空窗。
+        // 素材必须是同窗口、同矩形的旧画面——这样点 □/✕/工具栏图标时看到的是同一张画面，
+        // 撤掉时也不闪（以前用"3 秒前的前台抓图"才会闪 148 次）。
+        var snap = RunningApps.GetSnapshotState(root, TimeSpan.FromMinutes(30));
+        if (snap != null && RectClose(snap.Value.RectPx, r, 4))
+        {
+            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(snap), token, stale: true);
+        }
+        else
+        {
+            var stored = RunningApps.GetStoredShots(root, TimeSpan.FromMinutes(30))
+                .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
+            var last = RunningApps.GetLastVisibleRect(root, TimeSpan.FromMinutes(30));
+            if (stored != null && last != null && RectClose(last.Value, r, 4))
+                WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((stored, last.Value)), token, stale: true);
+        }
+
+        // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
+        WarmClaimTexture(root, prep, token);
 
         _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
         {
