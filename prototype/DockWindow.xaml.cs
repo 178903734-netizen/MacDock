@@ -5621,8 +5621,12 @@ public partial class DockWindow : Window
                 return false;
             }
         }
-        else if (!isMinButton && ht != Native.HTMAXBUTTON)
+        else if (!isMinButton)
         {
+            // HTMAXBUTTON（最大化/还原按钮）或其它非标题条命中：一律交回系统。
+            // 注意：这里以前写成 `ht != HTMAXBUTTON` 才 return，结果 ht=9（最大化/还原）会漏到
+            // 下面的拦截路径，点"最大化/还原"被当成最小化 —— LanChat 就是这样被误最小化的
+            // （日志 `down on ... ht=9` 紧跟 `intercept minimize`）。
             return false;
         }
 
@@ -5655,7 +5659,10 @@ public partial class DockWindow : Window
         var screenShot = Native.GetForegroundWindow() == root;
         _pendingMinClick = (root, x, y, Task.Run(() => RunningApps.CaptureWindow(root, screenShot)),
             (long)_clock.Elapsed.TotalMilliseconds);
-        RunLog.AppendFly($"minhook: down on {(customCaption ? "custom-min-button" : "HTMINBUTTON")} " +
+        // 日志别再把 ht=9（最大化/还原）写成 "HTMINBUTTON"：排查时会被误导。
+        var downKind = customCaption ? "custom-min-button"
+            : ht == Native.HTMINBUTTON ? "HTMINBUTTON" : $"ht={ht}";
+        RunLog.AppendFly($"minhook: down on {downKind} " +
                          $"hwnd={root} ht={ht} at={x},{y} foreground={screenShot}");
         return true;
     }
