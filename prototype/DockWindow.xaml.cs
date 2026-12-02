@@ -77,6 +77,8 @@ public partial class DockWindow : Window
     private double _instantUntilMs;
     // 刷新进行中被要求"瞬时刷新一次"：这一轮结束后补上。
     private bool _pendingInstantRefresh;
+    // 上一轮"切桌面刷新"是否因为枚举出 0 个窗口而放弃了提交（DWM 还没解除遮蔽）。
+    private bool _desktopScanWasEmpty;
     // 名额满被挤出去的 exe：它的窗口还在时不再抢名额回来（否则每轮来回挤，图标一直抖）。
     private readonly HashSet<string> _evictedExe = new(StringComparer.OrdinalIgnoreCase);
     private bool _renderingHooked;
@@ -1278,6 +1280,7 @@ public partial class DockWindow : Window
 
     private async Task RefreshRunningCore(bool instant)
     {
+        _desktopScanWasEmpty = false;
         if (_refreshing)
         {
             // 正在刷新：记下来，等这一轮结束再补一次（切桌面不能被挡掉）
@@ -1307,7 +1310,13 @@ public partial class DockWindow : Window
                     RunningApps.RefreshLiveThumbs(list.Where(w => !w.Minimized).Select(w => w.Hwnd).ToList());
                 return list;
             });
-            if (instant) RunLog.AppendFly($"dock: 切桌面扫描 {sw.ElapsedMilliseconds}ms（{windows.Count} 窗口）");
+            if (instant)
+            {
+                var since = VirtualDesktop.LastSwitchEventTick == 0
+                    ? -1
+                    : Environment.TickCount64 - VirtualDesktop.LastSwitchEventTick;
+                RunLog.AppendFly($"dock: 切桌面扫描 {sw.ElapsedMilliseconds}ms（{windows.Count} 窗口，距cloak事件 {since}ms）");
+            }
 
             // 图标一律"先提交、后台补"：提取一个图标要几十上百毫秒，18 个就是 4 秒
             // （实测切桌面 4325ms 就是这么来的）。这里只登记缺图标的 exe，提交完再后台补，
@@ -1384,7 +1393,8 @@ public partial class DockWindow : Window
             // 实测就是这样"第一次快、后面变空又变慢"。宁可这次不提交，等 uncloak 事件带来的下一次刷新。
             if (instantNow && windows.Count == 0 && _entries.Any(e => e.Dynamic))
             {
-                RunLog.AppendFly("dock: 切桌面枚举为空（遮蔽未解除），跳过这次提交");
+                _desktopScanWasEmpty = true;
+                RunLog.AppendFly($"dock: 切桌面枚举为空（遮蔽未解除 / 被桌面过滤 {RunningApps.LastDesktopSkipped} 个），跳过这次提交");
                 return;
             }
 
@@ -1600,7 +1610,18 @@ public partial class DockWindow : Window
             // 不能直接返回 —— 直接返回等于跳过"先算"，Dock 会先带着旧列表搬过去。
             for (var i = 0; i < 12 && _refreshing; i++) await Task.Delay(10);
             _pendingInstantRefresh = false;
-            await RefreshRunningCore(instant: true);
+
+            // 切桌面这一轮最多试 4 次：DWM 解除遮蔽有几十到几百毫秒延迟，扫早了会算出 0 个应用
+            //（实测 13:57:11 连续两次为空，Dock 就停在旧图标上了）。空就 40ms 再来一次，成功即提交。
+            // 全部为空就保持现状（不清空）—— 宁可旧图标多停留一会儿，也不能把 Dock 删空。
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                await RefreshRunningCore(instant: true);
+                if (!_desktopScanWasEmpty) break;
+                if (attempt == 3) break;
+                RunLog.AppendFly($"dock: 切桌面扫描为空，40ms 后重试（第 {attempt + 2}/4 次）");
+                await Task.Delay(40);
+            }
         }
         finally
         {
@@ -1608,6 +1629,24 @@ public partial class DockWindow : Window
             // instant 提交时故意跳过了图标提取：这里补一轮普通刷新把图标填上（160ms 后，
             // 那时 Dock 已经在新桌面上，更新图标不会引起整排移动）
             ScheduleAppsRefresh();
+            // 兜底：600ms 后再刷一次。切桌面瞬间 DWM 遮蔽/注册表都可能还没稳定，
+            // 那一次判断用的是稳定的状态（非过渡期的 GUID 比较），结果必然正确。
+            _ = SettleAfterSwitchAsync();
+        }
+    }
+
+    /// <summary>切桌面 600ms 后的兜底刷新：只在前几次没算准时起作用，算准了就是一次空转。</summary>
+    private async Task SettleAfterSwitchAsync()
+    {
+        try
+        {
+            await Task.Delay(600);
+            if (_exiting || !IsLoaded) return;
+            await RefreshRunningCore(instant: true);
+        }
+        catch
+        {
+            // 兜底失败保持现状，4 秒轮询还会再试
         }
     }
 

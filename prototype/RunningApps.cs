@@ -62,6 +62,9 @@ internal static class RunningApps
             || path.Contains(@"\Rime\", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>上一次 Enumerate 里有多少窗口因为"不在当前虚拟桌面"被过滤掉（诊断用）。</summary>
+    public static int LastDesktopSkipped;
+
     /// <summary>
     /// 所有桌面上"像应用窗口"的进程路径（不做虚拟桌面/图标过滤）。
     /// 用途：切桌面时新桌面的应用第一次出现要提取图标，而图标提取是几十毫秒一个 —— 那会让
@@ -104,6 +107,7 @@ internal static class RunningApps
 
     public static List<AppWindow> Enumerate(params IntPtr[] exclude)
     {
+        LastDesktopSkipped = 0;
         // 只做"绝对不该显示"的排除，其余先收进候选，最后按进程挑主窗口。
         // 以前这里对每个窗口硬过滤（TOOLWINDOW / 标题为空 / 尺寸<160x120），
         // 结果把 Mini-Code Pro 的主窗(1295x729 但带 WS_EX_TOOLWINDOW)、便签日历(56x56、标题空)
@@ -133,7 +137,11 @@ internal static class RunningApps
 
                 // 虚拟桌面：只收"现在这个桌面"上的窗口。别的桌面上开着的应用不该出现在当前 Dock 上
                 // （它们有的不是 cloaked —— 最小化窗口、部分自绘窗口 —— 光靠上面的 cloak 判断挡不住）。
-                if (!VirtualDesktop.IsWindowOnCurrentDesktop(h)) return true;
+                if (!VirtualDesktop.IsWindowOnCurrentDesktop(h))
+                {
+                    LastDesktopSkipped++;
+                    return true;
+                }
 
                 Native.GetWindowThreadProcessId(h, out var pid);
                 if (pid == 0) return true;

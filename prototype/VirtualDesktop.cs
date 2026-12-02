@@ -207,21 +207,20 @@ internal static class VirtualDesktop
     // ---------------- 查询 ----------------
 
     /// <summary>
-    /// 这个窗口是不是在"现在这个"虚拟桌面上。
-    /// 过渡期（刚收到 cloak 事件）用 DWM 的遮蔽标记判断：切换瞬间窗口的 desktop id 已经变了，
-    /// 但注册表里的"当前桌面"可能晚一两百毫秒才更新 —— 拿旧值去比会把所有窗口判成"别的桌面"，
-    /// 实测就是这么算出 0 个应用、Dock 被清空的。
-    /// 非过渡期用 GUID 比较；问不出来一律当"在"。
+    /// 这个窗口是不是在"现在这个"虚拟桌面上。两条判据配合，避免"算成 0 个应用"：
+    ///  · 没被 DWM 遮蔽 → 一定在当前桌面（最直接的证据）
+    ///  · 被遮蔽了 → 可能是"切换过渡期还没解除遮蔽"，再用桌面 id 复核一次
+    /// 两边都说不清时当"在当前桌面"（宁可多显示一个，也不要把 Dock 清空）。
     /// </summary>
     public static bool IsWindowOnCurrentDesktop(IntPtr hwnd)
     {
         var m = Manager();
         if (m == null || hwnd == IntPtr.Zero) return true;
 
-        if (InTransition) return !IsCloaked(hwnd);
+        if (!IsCloaked(hwnd)) return true;
 
-        if (TryGetCurrentDesktopId(out var current) &&
-            m.GetWindowDesktopId(hwnd, out var own) == 0 && own != Guid.Empty)
+        if (m.GetWindowDesktopId(hwnd, out var own) == 0 && own != Guid.Empty &&
+            TryGetCurrentDesktopId(out var current))
             return own == current;
 
         if (m.IsWindowOnCurrentVirtualDesktop(hwnd, out var on) == 0) return on;
@@ -441,6 +440,9 @@ internal static class VirtualDesktop
             ScheduleDesktopCheck(30);
         }
     }
+
+    /// <summary>最近一次收到 cloak/uncloak 事件的时刻（Environment.TickCount64）：用来诊断"扫早了还是扫慢了"。</summary>
+    public static long LastSwitchEventTick => _lastCloakAt;
 
     /// <summary>Dock/顶栏所在的桌面变了（Dock 全桌面可见时，这个信号来自其它应用的 cloak 事件 + 注册表对比）。</summary>
     public static event Action? DesktopSwitched;

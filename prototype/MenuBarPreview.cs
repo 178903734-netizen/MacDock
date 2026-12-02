@@ -105,8 +105,10 @@ internal sealed class MenuBarWindow : Window
     readonly Dictionary<string, DateTime> _flashUntil = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>真实蓝牙设备 / 音频输出设备（打开面板时现读，不做缓存）。</summary>
     List<SystemState.BtDevice> _btDevices = new();
-    /// <summary>蓝牙面板底部的一句操作结果（连接/断开/解除配对成功或失败都写，失败不静默）。</summary>
+    /// <summary>蓝牙面板的一句话操作结果（连接/断开/解除配对成功或失败都写，失败不静默）。</summary>
     string _btHint = "";
+    /// <summary>上面那句结果是成功还是失败（决定提示卡的颜色）。</summary>
+    bool _btHintOk = true;
     List<SystemState.AudioDevice> _audioDevices = new();
     /// <summary>全屏或最大化应用在前面时顶栏让开，鼠标移到屏幕顶边再滑出来。</summary>
     bool _hiddenForFullscreen;
@@ -1491,7 +1493,7 @@ internal sealed class MenuBarWindow : Window
         // 蓝牙面板要现读设备列表（不读就会显示"还没有配对过的设备"）
         if (kind == PanelKind.Bluetooth)
         {
-            _btHint = "";                                   // 每次打开都从干净状态开始
+            // 上一次连接/断开的结果不再清空：失败原因要留在面板上（带时间戳），关掉再打开也还能看到
             _ = LoadBluetoothForPanelAsync();
         }
         if (kind == PanelKind.Wifi) _ = LoadWifiForPanelAsync();
@@ -2948,6 +2950,26 @@ internal sealed class MenuBarWindow : Window
         };
         root.Children.Add(toggle);
 
+        // 操作结果放设备列表上面：失败原因一眼能看到，不用滚到面板底部找一行灰字
+        if (_btHint.Length > 0)
+        {
+            var hintCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(0, 2, 0, 6),
+                Background = _btHintOk ? Frozen(0x24, 0x30, 0xD1, 0x58) : Frozen(0x2A, 0xFF, 0x9F, 0x0A),
+                BorderBrush = _btHintOk ? Frozen(0x55, 0x30, 0xD1, 0x58) : Frozen(0x77, 0xFF, 0x9F, 0x0A),
+                BorderThickness = new Thickness(1),
+            };
+            hintCard.Child = new TextBlock
+            {
+                Text = _btHint, FontSize = 11.5, Foreground = W90,
+                TextWrapping = TextWrapping.Wrap,
+            };
+            root.Children.Add(hintCard);
+        }
+
         // 设备列表是真数据（原来写死「Mac 键盘 / AirPods Pro / 鼠标」和电量，和本机毫无关系）
         root.Children.Add(new TextBlock { Text = "设备", FontSize = 11, Foreground = W65, Margin = new Thickness(2, 4, 2, 6) });
         if (_btDevices.Count == 0)
@@ -2959,8 +2981,11 @@ internal sealed class MenuBarWindow : Window
         foreach (var d in _btDevices)
         {
             // 已连接的那台用和声音面板一样的"选中视觉"（淡蓝底 + 勾），一眼看出现在连的是谁
-            var row = DeviceRow(d.Name, GBluetooth,
-                d.Connected ? "已连接 · 右键可断开" : "未连接 · 右键可连接", d.Connected, d.Connected);
+            // 副标题如实说清这台设备能不能在菜单里操作：BLE 设备走不了 bthprops，只能去系统设置
+            var sub = d.Connected
+                ? (d.IsClassic ? "已连接 · 右键可断开" : "已连接 · 需在系统设置里断开")
+                : (d.IsClassic ? "未连接 · 右键可连接" : "未连接 · 需在系统设置里连接");
+            var row = DeviceRow(d.Name, GBluetooth, sub, d.Connected, d.Connected);
             var dev = d;
             try { row.ContextMenu = BuildBluetoothMenu(dev); }
             catch (Exception ex) { RunLog.AppendFly("menubar: bt menu build fail " + ex.GetType().Name + ": " + ex.Message); }
@@ -3062,14 +3087,20 @@ internal sealed class MenuBarWindow : Window
 
         Make(d.Connected ? "● 已连接" : "○ 未连接", false);
 
-        var connect = Make("连接", !d.Connected);
+        // 连接/断开走 bthprops 的经典蓝牙服务开关，只有经典设备（BTHENUM）找得到。
+        // 纯 BLE 设备（BTHLE\DEV_…，如 MX Master 3 走 BLE 连接时）在这套 API 里根本不存在，
+        // 做成可点只会"点了没反应"，所以直接禁用并说明去系统设置。
+        if (!d.IsClassic)
+            Make("这台是 BLE 设备，Windows 没有公开的断开接口", false);
+
+        var connect = Make("连接", d.IsClassic && !d.Connected);
         connect.Click += async (_, _) =>
         {
             var (ok, note) = SystemState.SetBluetoothDeviceConnected(d.Address, true);
             await AfterBluetoothActionAsync(d.Name, ok, note, "连接");
         };
 
-        var disconnect = Make("断开", d.Connected);
+        var disconnect = Make("断开", d.IsClassic && d.Connected);
         disconnect.Click += async (_, _) =>
         {
             var (ok, note) = SystemState.SetBluetoothDeviceConnected(d.Address, false);
@@ -3085,7 +3116,7 @@ internal sealed class MenuBarWindow : Window
             await AfterBluetoothActionAsync(d.Name, ok, note, "解除配对");
         };
 
-        var settings = Make("蓝牙设置…");
+        var settings = Make(d.Connected ? "在系统设置里断开…" : "在系统设置里连接…");
         settings.Click += (_, _) =>
         {
             Process.Start(new ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true });
@@ -3093,7 +3124,7 @@ internal sealed class MenuBarWindow : Window
         };
 
         menu.Opened += (_, _) => RunLog.AppendFly(
-            $"menubar: bt menu open for {d.Name} connected={d.Connected} addr={d.Address:X12}");
+            $"menubar: bt menu open for {d.Name} connected={d.Connected} classic={d.IsClassic} addr={d.Address:X12}");
         return menu;
     }
 
@@ -3101,7 +3132,9 @@ internal sealed class MenuBarWindow : Window
     async Task AfterBluetoothActionAsync(string name, bool ok, string note, string action)
     {
         RunLog.AppendFly($"menubar: bt {action} \"{name}\" ok={ok} {note}");
-        _btHint = ok ? note : $"{action}失败：{note}";
+        _btHintOk = ok;
+        var stamp = DateTime.Now.ToString("HH:mm");
+        _btHint = ok ? $"{stamp} {note}" : $"{stamp} {action}失败：{note}";
         await Task.Delay(ok ? 1200 : 150);
         await RefreshBluetoothDevicesAsync();
         RefreshPanel();
@@ -4368,7 +4401,8 @@ internal sealed class MenuBarWindow : Window
         {
             _btDevices = await SystemState.GetBluetoothDevicesAsync();
             RunLog.AppendFly($"menubar: bt devices={_btDevices.Count} :: " +
-                             string.Join(" / ", _btDevices.Select(d => d.Name + (d.Connected ? "(已连接)" : "(未连接)"))));
+                             string.Join(" / ", _btDevices.Select(d =>
+                                 d.Name + (d.Connected ? "(已连接)" : "(未连接)") + (d.IsClassic ? "[经典]" : "[BLE]"))));
         }
         catch (Exception ex)
         {

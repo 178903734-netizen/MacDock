@@ -243,6 +243,12 @@ internal static class SystemState
         public ulong Address;
         /// <summary>AQS 设备 Id（解除配对用）。</summary>
         public string Id = "";
+        /// <summary>
+        /// 来自经典蓝牙（BR/EDR）枚举。只有它为 true，bthprops 的服务开关才可能找到这台设备：
+        /// 纯 BLE 设备（PnP 实例是 BTHLE\DEV_…，例如 MX Master 3 通过 BLE 连接时）在经典枚举里不存在，
+        /// 拿它的地址去 BluetoothFindFirstDevice 必然匹配不到（实测本机经典列表只有手机一台）。
+        /// </summary>
+        public bool IsClassic;
     }
 
     /// <summary>已配对（或曾经配对）的蓝牙设备 + 当前是否连着。读不到就返回空列表，UI 显示"没有设备"。</summary>
@@ -251,11 +257,11 @@ internal static class SystemState
         var list = new List<BtDevice>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void Add(string name, bool connected, ulong address = 0, string id = "")
+        void Add(string name, bool connected, ulong address = 0, string id = "", bool classic = false)
         {
             if (string.IsNullOrWhiteSpace(name)) return;
             if (!seen.Add(name)) return;
-            list.Add(new BtDevice { Name = name, Connected = connected, Address = address, Id = id });
+            list.Add(new BtDevice { Name = name, Connected = connected, Address = address, Id = id, IsClassic = classic });
         }
 
         // 经典蓝牙（耳机/手机/键盘鼠标的双模部分）
