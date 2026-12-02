@@ -4436,8 +4436,8 @@ public partial class DockWindow : Window
             // 预热一帧再藏起来：第一次 Show 会建 DWM 合成资源
             layer.Show(0, 0, _fsW, _fsH);
             // 预热 swapchain 到"整屏 + 图标"的典型包围盒（降采样后约 2898x1638）：
-            // 全屏窗口第一次最小化也不用 ResizeBuffers（实测 133ms → 0ms）。
-            layer.SetTargetRect(0, 0, _fsW + 24, _fsH + 24, allowShrink: true);
+            // 第一次全屏最小化只需要同量级 resize，比从整屏重建快。
+            layer.SetTargetRect(0, 0, _fsW + 24, _fsH + 24);
             layer.Hide();
 
             _dcompFly = layer;
@@ -5202,18 +5202,20 @@ public partial class DockWindow : Window
         // 0x16 到来时替身已经在窗口原来的位置，不会出现"窗口没了、替身晚到"的一帧空窗。
         // 素材必须是同窗口、同矩形的旧画面——这样点 □/✕/工具栏图标时看到的是同一张画面，
         // 撤掉时也不闪（以前用"3 秒前的前台抓图"才会闪 148 次）。
+        // 预盖素材用 480px 小图：替身本来就要缩放显示，4K 原图（33MB）上传会拖慢点击。
+        // 优先用预存缩略图（本身就是 480px 小图），没有再把动画快照缩到 480。
+        var stored = RunningApps.GetStoredShots(root, TimeSpan.FromMinutes(30))
+            .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
+        var last = RunningApps.GetLastVisibleRect(root, TimeSpan.FromMinutes(30));
         var snap = RunningApps.GetSnapshotState(root, TimeSpan.FromMinutes(30));
-        if (snap != null && RectClose(snap.Value.RectPx, r, 4))
+        if (stored != null && last != null && RectClose(last.Value, r, 4))
         {
-            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(snap), token, stale: true);
+            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((stored, last.Value)), token, stale: true);
         }
-        else
+        else if (snap != null && RectClose(snap.Value.RectPx, r, 4))
         {
-            var stored = RunningApps.GetStoredShots(root, TimeSpan.FromMinutes(30))
-                .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
-            var last = RunningApps.GetLastVisibleRect(root, TimeSpan.FromMinutes(30));
-            if (stored != null && last != null && RectClose(last.Value, r, 4))
-                WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((stored, last.Value)), token, stale: true);
+            var small = RunningApps.Downscale(snap.Value.Shot, 480) ?? snap.Value.Shot;
+            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((small, snap.Value.RectPx)), token, stale: true);
         }
 
         // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）

@@ -419,7 +419,7 @@ float4 PSMain(VSOut i) : SV_Target
     /// 包围盒仍超预算（最大化动画 union 可达 3864x2114）时按整数倍降采样：
     /// swapchain 尺寸 /scale，DComp transform 放大回去，GPU 填充量降为 1/scale²。
     /// </summary>
-    public void SetTargetRect(int x, int y, int w, int h, bool allowShrink = false)
+    public void SetTargetRect(int x, int y, int w, int h)
     {
         // 上限取虚拟屏尺寸：多屏时"窗口在副屏、图标在主屏"的 union 轻松超过 4096，
         // 写死 4096 会把内容裁掉、落点也就跟着错了
@@ -450,12 +450,10 @@ float4 PSMain(VSOut i) : SV_Target
         // UI 线程调用，渲染线程可能正在出帧：resize / transform 都走 GPU 锁
         lock (_gpuLock)
         {
-            // 只在目标比当前 swapchain 大时才重建；比它小的动画直接复用大的，
-            // 避免每次动画起手都 ResizeBuffers（全屏窗口第一次最小化实测 133ms，
-            // 尺寸建好后再用同一块就只剩 86ms）。allowShrink 只给启动预热用。
-            var needW = allowShrink ? sw : Math.Max(sw, _width);
-            var needH = allowShrink ? sh : Math.Max(sh, _height);
-            if (needW != _width || needH != _height)
+            // 目标尺寸变了就重建：动画按实际目标尺寸渲染，GPU 填充量回到原来的水平
+            // （保留大 swapchain 会让每次普通动画都多渲染一倍像素，悬停/波浪跟着发涩）。
+            // 启动时预热过一次常用尺寸，第一次全屏动画只需同量级 resize，比从整屏重建快。
+            if (sw != _width || sh != _height)
             {
                 try
                 {
@@ -469,10 +467,10 @@ float4 PSMain(VSOut i) : SV_Target
                     _msaaTex?.Dispose();
                     _msaaTex = null;
                     _context.Flush();
-                    _swapChain.ResizeBuffers(2, (uint)needW, (uint)needH, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
-                    _width = needW;
-                    _height = needH;
-                    RunLog.AppendFly($"dcomp: swapchain resized {needW}x{needH} scale={scale} (target {sw}x{sh})");
+                    _swapChain.ResizeBuffers(2, (uint)sw, (uint)sh, Format.B8G8R8A8_UNorm, SwapChainFlags.None);
+                    _width = sw;
+                    _height = sh;
+                    RunLog.AppendFly($"dcomp: swapchain resized {sw}x{sh} scale={scale}");
                 }
                 catch (Exception ex)
                 {
