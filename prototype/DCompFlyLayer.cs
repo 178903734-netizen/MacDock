@@ -114,6 +114,9 @@ float4 PSMain(VSOut i) : SV_Target
     private ManualResetEventSlim _renderThreadExited = new(false);
     private double _contentScale = 1;                   // 降采样倍数：swapchain 像素 / 目标区域像素
     private IDCompositionMatrixTransform? _transform;  // DComp 放大变换（把降采样的画面放大回全尺寸）
+    // 上一段动画的缩放倍数：连续动画（同一窗口反复最小化/还原）往往不变，
+    // 这时没必要再等一帧 Commit 落到合成器（每次白等约 16ms，全屏动画上就是"卡一下"）。
+    private float _lastFx = -1, _lastFy = -1;
     private int _targetW, _targetH;                     // 目标区域物理尺寸（顶点 NDC 按它算）
 
     public string? LastStats { get; private set; }
@@ -490,9 +493,16 @@ float4 PSMain(VSOut i) : SV_Target
                 _dcomp.Commit();
                 // Commit 是异步生效的：不等它，Show 之后 DWM 可能先用上一段动画的旧 transform
                 // 合成新内容——用户看到的就是"先在一个不对的位置变小一点，然后才开始缩小"。
-                // 等 Commit 真正落到合成器再往下走（最多一帧的代价，只在动画起手时发生）。
-                try { _dcomp.WaitForCommitCompletion(); }
-                catch (Exception ex) { RunLog.AppendFly("dcomp: WaitForCommitCompletion failed " + ex.Message); }
+                // 但只有变换真的变了才需要等：连续动画（同一窗口反复最小化/还原、全屏窗口每次
+                // 都是同一个降采样倍数）时 fx/fy 不变，每次白等一帧就是几十毫秒的起手延迟。
+                var changed = Math.Abs(fx - _lastFx) > 0.0001f || Math.Abs(fy - _lastFy) > 0.0001f;
+                if (changed)
+                {
+                    try { _dcomp.WaitForCommitCompletion(); }
+                    catch (Exception ex) { RunLog.AppendFly("dcomp: WaitForCommitCompletion failed " + ex.Message); }
+                    _lastFx = fx;
+                    _lastFy = fy;
+                }
             }
             catch (Exception ex)
             {

@@ -428,7 +428,18 @@ internal static class RunningApps
         var dwm = CaptureViaDwm(hwnd, 1600);
         if (dwm != null && wr != null && IsUsableRect(wr.Value)) return (dwm, wr.Value);
         var captured = Capture(hwnd);
-        if (captured != null && wr != null && IsUsableRect(wr.Value)) return (captured, wr.Value);
+        if (captured != null && wr != null && IsUsableRect(wr.Value))
+        {
+            // PrintWindow 常把未绘制区域留成 RGB=0（=黑），贴到不透明替身上就是一圈黑边
+            // （日志里 40 次 DWM 残帧之外，这是另一条独立的黑边来源）。边缘发黑的帧直接丢，
+            // 交给调用方走预存缩略图 / 系统还原，别让它进最小化/还原动画。
+            if (HasBlackEdgeFrame(captured))
+            {
+                RunLog.AppendFly($"capture: drop black-edge frame hwnd={hwnd} {captured.PixelWidth}x{captured.PixelHeight}");
+                return null;
+            }
+            return (captured, wr.Value);
+        }
         return null;
     }
 
@@ -845,6 +856,13 @@ internal static class RunningApps
                 Native.DwmFlush();
                 var retry = PrintHostWindow(host, w, h);
                 if (retry != null) shot = retry;
+            }
+            // 重试预算用完还是残帧：宁可返回 null 走别的兜底（预存缩略图 / 系统还原），
+            // 也不要把"四周一圈黑"的画面交给替身动画 —— 那就是"打开界面出现黑边"的直接来源。
+            if (shot != null && HasBlackEdgeFrame(shot))
+            {
+                RunLog.AppendFly($"dwm: reject black-edge frame hwnd={hwnd} {shot.PixelWidth}x{shot.PixelHeight}");
+                return null;
             }
             return shot;
         }

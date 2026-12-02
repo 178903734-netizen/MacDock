@@ -4248,10 +4248,12 @@ public partial class DockWindow : Window
             }
             else
             {
-                shot = BuildPlaceholderShot(fallbackTarget.Value);
-                targetPx = fallbackTarget.Value;
-                fallbackAnim = true;
-                source = $"fallback:{reason}";
+                // 没有真画面（DWM 现取和预存缩略图都失败）：以前这里播一块 240px 宽的深色占位，
+                // 拉到大窗口上就是用户看到的"打开界面出现黑块/黑边"（日志里 26% 的还原走这条）。
+                // 现在直接交回系统还原动画：宁可少一段 genie，也不要拿假画面冒充窗口。
+                RunLog.AppendFly($"restore: no shot for {entry.Name} (dwm+stored failed) -> system restore");
+                RunningApps.Activate(window.Hwnd);
+                return;
             }
         }
 
@@ -4363,7 +4365,22 @@ public partial class DockWindow : Window
     {
         var t = RestoreTargetPx(hwnd);
         if (t == null) return null;
+        // 最大化窗口：RestoreTargetPx 返回的就是 rcWork（肉眼可见区域），
+        // 不能再按"不可见缩放边框"扣 12px —— 否则替身落点比真窗口小一圈，
+        // 交叉淡出的最后一帧窗口边缘会向外跳 12px（日志里 37 次 to=12,0 3816x2032 就是它）。
+        if (IsMaximizedTarget(hwnd)) return t;
         return ShrinkByMetrics(hwnd, t.Value);
+    }
+
+    /// <summary>这个窗口（可能正被最小化）还原后是不是最大化，或者当前就是最大化。</summary>
+    private static bool IsMaximizedTarget(IntPtr hwnd)
+    {
+        if (Native.IsZoomed(hwnd)) return true;
+        var placement = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf<Native.WINDOWPLACEMENT>() };
+        if (!Native.GetWindowPlacement(hwnd, ref placement)) return false;
+        return placement.showCmd == Native.SW_SHOWMAXIMIZED ||
+               (placement.showCmd == Native.SW_SHOWMINIMIZED &&
+                (placement.flags & Native.WPF_RESTORETOMAXIMIZED) != 0);
     }
 
     /// <summary>
@@ -4887,9 +4904,17 @@ public partial class DockWindow : Window
     private object? _claimToken;
     /// <summary>认领时的按下点（屏幕像素）：指针一移开就说明是拖动，必须立刻撤掉预盖的替身。</summary>
     private (int X, int Y)? _claimPressPt;
-    // 500ms 太长：没兑现时那张预盖快照会一直压在真窗口上（用户看到"两个界面，然后突然没了"）。
-    // 真正的 0x16 是点击后几毫秒就到，150ms 足够，剩下的都算误判。
-    private const double ClaimWindowMs = 150;
+
+    // "已证实的按钮位置"记忆：只有被 0x16 证实过的最小化位置才吞点击（拦下来自己播 genie）；
+    // 认领失败的位置（点的是 □/✕/工具栏图标）记成"非最小化"，以后同样位置直接放行。
+    // 全部按"距窗口右边缘 / 距窗口顶部"的相对坐标存，窗口宽高一变就作废——
+    // 这样既不用读 UIA（会把目标程序卡住），也不用"从右往左数第 3 格"的几何猜测。
+    private readonly Dictionary<IntPtr, List<(double DxRight, double DxTop, bool IsMin, double W, double H, DateTime At)>>
+        _buttonMemory = new();
+    // 认领窗口：真最小化的 0x16 实测在点击后 80~300ms 才到（目标 UI 线程忙时更晚），
+    // 150ms 会让一部分真最小化"过期"，退化成系统动画（日志里 198 次事件路径无 genie 的一部分）。
+    // 400ms 覆盖慢响应；预盖已取消，这段时间屏幕上不会多出任何东西，不会闪。
+    private const double ClaimWindowMs = 400;
     // 预盖的替身：抓图完成后就把截图盖到窗口上（和窗口画面一样，看不出区别），
     // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
@@ -5025,6 +5050,9 @@ public partial class DockWindow : Window
         {
             _pendingClaim = null;
             _claimToken = null;
+            // 0x16 来了 = 这次点击确实是最小化：记住这个位置，下次直接吞点击（零闪 + genie）。
+            if (_claimPressPt is { } pt && !_claimRectPx.IsEmpty)
+                RememberButton(hwnd, _claimRectPx, pt.X, pt.Y, isMin: true);
             PlayClaimedMinimize(hwnd, claim.Value.Prep);
             return;
         }
@@ -5098,6 +5126,35 @@ public partial class DockWindow : Window
         });
     }
 
+    /// <summary>查这个窗口上"已证实"的按钮位置记忆：命中返回 true=最小化 / false=不是；没命中返回 null。</summary>
+    private bool? LookupButtonMemory(IntPtr hwnd, Rect r, int x, int y)
+    {
+        if (!_buttonMemory.TryGetValue(hwnd, out var list)) return null;
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var m = list[i];
+            // 窗口宽高变了，按钮相对右边缘的位置就不可信了
+            if (Math.Abs(m.W - r.Width) > 4 || Math.Abs(m.H - r.Height) > 4) continue;
+            if (Math.Abs((r.Right - x) - m.DxRight) <= 8 && Math.Abs((y - r.Top) - m.DxTop) <= 6)
+                return m.IsMin;
+        }
+        return null;
+    }
+
+    /// <summary>记住一个"已被 0x16 证实"的按钮位置：0x16 来了=最小化，没来=不是（□/✕/工具栏图标）。</summary>
+    private void RememberButton(IntPtr hwnd, Rect r, int x, int y, bool isMin)
+    {
+        var list = _buttonMemory.TryGetValue(hwnd, out var l) ? l : (_buttonMemory[hwnd] = new());
+        var dxr = r.Right - x;
+        var dxt = y - r.Top;
+        list.RemoveAll(m => Math.Abs(m.DxRight - dxr) <= 8 && Math.Abs(m.DxTop - dxt) <= 6);
+        list.Add((dxr, dxt, isMin, r.Width, r.Height, DateTime.UtcNow));
+        if (list.Count > 12) list.RemoveAt(0);
+        if (list.Count == 1 || isMin)
+            RunLog.AppendFly($"minhook: remember {(isMin ? "MIN" : "not-min")} hwnd={hwnd} " +
+                             $"dxRight={dxr:0} dTop={dxt:0} win={r.Width:0}x{r.Height:0}");
+    }
+
     /// <summary>
     /// 认领一个"可能是最小化"的点击：抓图 + 临时关掉该窗口的系统过渡。
     /// 之后 0x16 真的来了，说明点中的就是最小化——用这张图播 genie；
@@ -5133,18 +5190,10 @@ public partial class DockWindow : Window
 
         _claimFreshArmed = false;
 
-        // 先用"刚刚的前台抓图"把替身预盖上：新抓图要 100~200ms（大窗口更久），而点击到窗口被系统最小化
-        // 往往只有 ~100ms，来不及盖就是用户看到的"闪一下"。窗口内容 3 秒内基本没变、矩形也对得上就可以先盖，
-        // 新抓图到了再换成它。矩形对不上（窗口刚被挪过/缩放过）就不用，宁可不预盖也不盖错位置。
-        var recent = RunningApps.GetFreshForeground(root, TimeSpan.FromSeconds(3));
-        if (recent != null &&
-            Math.Abs(recent.Value.RectPx.Left - r.Left) <= 4 && Math.Abs(recent.Value.RectPx.Top - r.Top) <= 4 &&
-            Math.Abs(recent.Value.RectPx.Width - r.Width) <= 4 && Math.Abs(recent.Value.RectPx.Height - r.Height) <= 4)
-        {
-            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(recent), token, stale: true);
-        }
-
-        WarmClaimTexture(root, prep, token);
+        // 不预盖：预盖是"未证实位置"也会盖上去，点 □/✕/工具栏图标时就会闪一下
+        // （日志里 claim layer armed→withdrawn 148 次、平均存活 257ms）。
+        // 现在只有"已证实的最小化位置"才会吞点击走拦截（窗口在替身下面消失，不闪）；
+        // 未证实的位置只等 0x16 证明真假，期间屏幕上不动任何东西。
 
         _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
         {
@@ -5161,6 +5210,11 @@ public partial class DockWindow : Window
     {
         var c = _pendingClaim;
         if (c == null) return;
+        // 先取按下点/窗口矩形：下面会清空它们，但"认领没兑现"的记忆必须用这两个值。
+        // （之前记录写在清空之后，导致 not-min 永远记不上——日志里 claim expired 25 次、
+        //   remember not-min 0 次，点 □ 每次都重新认领、每次都关掉系统过渡。）
+        var pressPt = _claimPressPt;
+        var pressRect = _claimRectPx;
         _pendingClaim = null;
         _claimPressPt = null;
 
@@ -5173,6 +5227,10 @@ public partial class DockWindow : Window
         }
 
         EnableTransitions(c.Value.Hwnd);
+        // 0x16 没来 = 这次点的不是最小化（□/✕/工具栏图标）：把位置记成"非最小化"，
+        // 以后同样位置直接放行，不再关系统过渡、不再等 0x16。
+        if (pressPt is { } pt && !pressRect.IsEmpty)
+            RememberButton(c.Value.Hwnd, pressRect, pt.X, pt.Y, isMin: false);
         RunLog.AppendFly($"minhook: claim expired hwnd={c.Value.Hwnd} (no 0x16)");
     }
 
@@ -5236,6 +5294,31 @@ public partial class DockWindow : Window
             {
                 var done = await Task.WhenAny(prep, Task.Delay(220));
                 if (ReferenceEquals(done, prep) && prep.Status == TaskStatus.RanToCompletion) state = prep.Result;
+            }
+
+            if (state == null)
+            {
+                // 抓图没赶上（大窗口 / Electron 首帧慢）：用同位置的动画快照或预存缩略图先播，
+                // 别让窗口"凭空消失"（宁可旧帧，也不露桌面）。
+                var last = RunningApps.GetLastVisibleRect(hwnd, TimeSpan.FromMinutes(30));
+                if (last != null && RunningApps.IsUsableRect(last.Value))
+                {
+                    var snap = RunningApps.GetSnapshotState(hwnd, TimeSpan.FromMinutes(30));
+                    if (snap != null && RunningApps.IsUsableRect(snap.Value.RectPx) &&
+                        Math.Abs(snap.Value.RectPx.Left - last.Value.Left) <= 4 &&
+                        Math.Abs(snap.Value.RectPx.Top - last.Value.Top) <= 4 &&
+                        Math.Abs(snap.Value.RectPx.Width - last.Value.Width) <= 4 &&
+                        Math.Abs(snap.Value.RectPx.Height - last.Value.Height) <= 4)
+                    {
+                        state = snap;
+                    }
+                    else
+                    {
+                        var stored = RunningApps.GetStoredShots(hwnd, TimeSpan.FromMinutes(30))
+                            .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
+                        if (stored != null) state = (stored, last.Value);
+                    }
+                }
             }
 
             // 替身已经预盖在窗口上（抓图完成得早）：直接播。
@@ -5504,27 +5587,42 @@ public partial class DockWindow : Window
         var customCaption = false;
         if (!isMinButton && (ht == Native.HTCLIENT || ht == Native.HTCAPTION))
         {
-            // 自绘标题栏（Electron/Qt/自绘 WPF）整块返回 HTCLIENT，永远等不到 HTMINBUTTON，
-            // 于是这些应用的最小化一律漏给系统（日志里 ZCode 10 次最小化 0 次拦截）。
-            // 补一条几何判定：窗口顶部标题条内、从右往左第 3 个按钮槽（关/最大化之外的那个）。
-            customCaption = HitCustomCaptionMinButton(root, x, y, out var zone);
-            isMinButton = customCaption;
-            if (!isMinButton && zone)
+            // 自绘标题栏（Electron/Qt/自绘 WPF）整块返回 HTCLIENT，拿不到 HTMINBUTTON。
+            // 不再按"从右往左第 3 个 46 DIP 槽"猜最小化——MiniCode 的 □ 最大化、浏览器工具栏的
+            // 放大图标都落在这个槽里被当成最小化，真正的最小化反而认不出（用户报的误判就是它）。
+            // 现在只用"被 0x16 证实过的地方"吞点击；没证实过的位置一律放行 + 认领，
+            // 让系统事件证明这次点击到底是不是最小化（证实后记住，下次直接吞）。
+            var r = RunningApps.VisibleRectPx(root) ?? RunningApps.WindowRectPx(root);
+            if (r != null)
             {
-                // 落在"最小化按钮可能的位置"却判定不成：必须留痕，否则这类漏拦永远是静默的
-                RunLog.AppendFly($"minhook: miss hwnd={root} ht={ht} at={x},{y} (caption-right zone, not min-button slot)");
+                var mem = LookupButtonMemory(root, r.Value, x, y);
+                if (mem == true)
+                {
+                    isMinButton = true;
+                    customCaption = true;
+                    RunLog.AppendFly($"minhook: down path=learned-min hwnd={root} ht={ht} at={x},{y}");
+                }
+                else if (mem == false)
+                {
+                    // 已证实不是最小化（□/✕/工具栏图标）：直接放行，连认领都不做
+                    RunLog.AppendFly($"minhook: down path=learned-notmin hwnd={root} ht={ht} at={x},{y}");
+                    return false;
+                }
+                else
+                {
+                    RunLog.AppendFly($"minhook: down path=claim-first hwnd={root} ht={ht} at={x},{y}");
+                    TryClaimMinimize(root, x, y);
+                    return false;
+                }
+            }
+            else
+            {
+                TryClaimMinimize(root, x, y);
+                return false;
             }
         }
         else if (!isMinButton && ht != Native.HTMAXBUTTON)
         {
-            return false;
-        }
-
-        if (!isMinButton)
-        {
-            // 标准按钮和几何都没认出来，但点击确实落在标题条右侧按钮区。
-            // 不再猜"是不是最小化"：抓图 + 关过渡，等 0x16 事件来认领（见 TryClaimMinimize）。
-            if (ht != Native.HTMAXBUTTON) TryClaimMinimize(root, x, y);
             return false;
         }
 
