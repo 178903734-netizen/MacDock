@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-02（虚拟桌面改事件驱动：cloak 瞬间触发 + 注册表取当前桌面 + 先算后搬）
+
+### 根因（12-01 那版实测暴露）
+- 切桌面靠 120ms 轮询 + `IsWindowOnCurrentVirtualDesktop` 判定，实测切走后 1.7 秒才返回 false →
+  Dock/顶栏"迟到"，用户看到 1~2 秒空窗。
+- "当前桌面 GUID"靠前台窗口反推，**空桌面（新桌面没有任何应用窗口）上取不到** → 日志
+  `vdesk: 需要跟随，但取不到当前桌面 GUID`，Dock 干脆留在旧桌面（用户：切过去没 Dock 和顶栏）。
+- 列表更新与窗口搬运是两条时间线，Dock 搬过去时列表可能还是旧的 → 出现瞬间图标跳动。
+
+### 变更
+- **触发**：订阅 `EVENT_OBJECT_CLOAKED(0x8017)` / `UNCLOAKED(0x8018)`（全进程，**不能加 SKIPOWNPROCESS**），
+  Dock 被 cloak = 用户切走了；30ms 内合并成一次事务。实测事件在切换同一瞬间到达（相差 1~2ms）。
+  （顺带修正 12-01 文档里把 cloak 写成 0x8014/0x8015 的错误：那两个是文本选区/内容滚动事件。）
+- **目标桌面**：改读 `HKCU\...\Explorer\SessionInfo\<会话ID>\VirtualDesktops\CurrentVirtualDesktop`（16 字节 GUID），
+  实测切换后立即更新；读不到才退回"窗口反推"。删掉了无效的临时探针窗口。
+- **先算后搬**：Dock 还在旧桌面（被 cloak、用户看不见）时先把新桌面列表**无动画一次性提交**
+  （不淡入/不淡出/不弹跳），再 `MoveWindowToDesktop` 搬 Dock/顶栏，并校验 `DWMWA_CLOAKED==0`，
+  不行就 hide→show 重入。若正有一轮刷新在跑，先等它结束（≤120ms）再提交，防止"先搬后算"露出旧列表。
+- **低频窗口**（气泡/预览/动画替身层）不再每次跟随，改成显示前 `EnsureOnCurrentDesktop`。
+
+### 实测（本机 Win10 22H2 19045）
+- 切桌面端到端：`dock: 切桌面瞬时提交` → `vdesk: 跟随完成` 之间 86~421ms（含列表枚举与搬运）。
+- **窗口能否拿桌面 id 取决于样式**：`WS_OVERLAPPEDWINDOW` 成功；`WS_POPUP`（含 TOOLWINDOW/LAYERED/NOACTIVATE
+  组合）一律 `0x8002802B`。所以 Dock/顶栏这类 WPF 窗口有归属、能被 cloak；自建的 POPUP 哨兵窗口没有。
+
 ## 2026-12-01（加虚拟桌面支持：Dock/顶栏跟着当前桌面走、按桌面过滤应用、固定图标不再左右乱跳）
 
 ### 背景

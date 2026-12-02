@@ -70,6 +70,10 @@ public partial class DockWindow : Window
     private const double MissingGraceMs = 700;
     // 刚切完虚拟桌面：这一轮不做"等 700ms"的去抖，当前桌面上不存在的动态项立刻撤。
     private bool _desktopSweep;
+    // 正处于"切桌面瞬时提交"中：新增/删除都不走淡入淡出。
+    private bool _desktopSwitchInstant;
+    // 刷新进行中被要求"瞬时刷新一次"：这一轮结束后补上。
+    private bool _pendingInstantRefresh;
     // 名额满被挤出去的 exe：它的窗口还在时不再抢名额回来（否则每轮来回挤，图标一直抖）。
     private readonly HashSet<string> _evictedExe = new(StringComparer.OrdinalIgnoreCase);
     private bool _renderingHooked;
@@ -255,11 +259,12 @@ public partial class DockWindow : Window
         InstallMouseHook();
         StartFullScreenWatch();
 
-        // 虚拟桌面：Dock 自己（还有气泡、预览、贴上来的动画替身层）都得跟着当前桌面走，
-        // 否则切桌面之后它们全留在旧桌面上 —— 用户看到的就是"Dock 没了"。
-        VirtualDesktop.Register(this);
+        // 虚拟桌面（2026-12-02 实测后改）：切桌面的即时信号是 DWM cloak 事件（0x8017），
+        // Dock 被 cloak 就说明用户切走了；此刻它还在旧桌面、用户看不见，正好"先算后搬"。
         VirtualDesktop.RegisterSelf(_hwnd);
-        VirtualDesktop.DesktopChanged += OnVirtualDesktopChanged;
+        VirtualDesktop.SelfCloaked += OnVirtualDesktopCloaked;
+        VirtualDesktop.BeforeFollow = _ => ApplyDesktopSwitchAsync();
+        // 气泡/预览/动画替身层是低频窗口：改成"要显示前 EnsureOnCurrentDesktop"，不必每次切桌面都搬。
         if (_tipWindow != null) VirtualDesktop.Register(_tipWindow);
         if (_preview != null) VirtualDesktop.Register(_preview);
 
@@ -299,6 +304,8 @@ public partial class DockWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        VirtualDesktop.SelfCloaked -= OnVirtualDesktopCloaked;
+        VirtualDesktop.BeforeFollow = null;
         _refreshTimer.Stop();
         _fullScreenTimer?.Stop();
         CompositionTarget.Rendering -= OnFrame;
@@ -1218,13 +1225,22 @@ public partial class DockWindow : Window
     }
 
     /// <summary>
-    /// 每 1.5s 同步一次运行状态：只更新窗口集合与运行点，条目结构变了才重建图标行。
+    /// 同步一次运行状态：只更新窗口集合与运行点，条目结构变了才重建图标行。
     /// 窗口枚举、进程路径查询、图标提取都是同步系统调用，放在 UI 线程会把渲染帧顶成
-    /// 60ms 的尖峰（实测 dtMax=60ms，正好每 1.5s 一次），所以整体丢到工作线程。
+    /// 60ms 的尖峰，所以整体丢到工作线程。
+    /// instant=true 用于"切虚拟桌面"：Dock 此刻还在旧桌面、用户看不见，
+    /// 新增/删除一律不走淡入淡出（否则搬过去的第一帧会看到图标在变）。
     /// </summary>
-    private async void RefreshRunning()
+    private void RefreshRunning() => _ = RefreshRunningCore(instant: false);
+
+    private async Task RefreshRunningCore(bool instant)
     {
-        if (_refreshing) return;
+        if (_refreshing)
+        {
+            // 正在刷新：记下来，等这一轮结束再补一次（切桌面不能被挡掉）
+            if (instant) _pendingInstantRefresh = true;
+            return;
+        }
         _refreshing = true;
         try
         {
@@ -1305,7 +1321,7 @@ public partial class DockWindow : Window
             // 不等 700ms 去抖 —— 用户要的是"切过去就已经是新桌面的样子"。
             // Dock 自己还没搬过去也说明刚切过桌面，同样按"扫一遍"处理。
             if (!VirtualDesktop.SelfOnCurrentDesktop()) _desktopSweep = true;
-            var sweep = _desktopSweep;
+            var sweep = _desktopSweep || instant || _desktopSwitchInstant;
             _desktopSweep = false;
             var removed = _entries
                 .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !x.Running &&
@@ -1340,6 +1356,14 @@ public partial class DockWindow : Window
                 EnsureTrashLast();
                 RebuildVisuals();
                 LayoutVisuals();
+                if (instant)
+                {
+                    // 切桌面：一次性提交，不淡入不淡出也不弹跳 —— 用户看到的第一帧就是新桌面
+                    foreach (var r in removed) _entries.Remove(r);
+                    if (_entries.Count != _visuals.Count) { RebuildVisuals(); LayoutVisuals(); }
+                    RunLog.AppendFly($"dock: 切桌面瞬时提交 +{added.Count} -{removed.Count}");
+                    return;
+                }
                 // 应用第一次出现在 Dock：像 macOS 那样跳两下（ga 新启动）
                 foreach (var e in added)
                 {
@@ -1366,6 +1390,13 @@ public partial class DockWindow : Window
         finally
         {
             _refreshing = false;
+            if (_pendingInstantRefresh)
+            {
+                // 切桌面时正好撞上普通刷新：补一次瞬时提交，别让用户看到旧列表
+                _pendingInstantRefresh = false;
+                _ = Dispatcher.BeginInvoke(new Action(() => _ = RefreshRunningCore(instant: true)),
+                    DispatcherPriority.Send);
+            }
         }
     }
 
@@ -1414,19 +1445,39 @@ public partial class DockWindow : Window
     // ---------------- 视觉 ----------------
 
     /// <summary>
-    /// 桌面切换了（Dock 已经被搬到新桌面）：立刻按新桌面重扫应用列表，不等 150ms 防抖、也不等兜底轮询。
-    /// 这一轮标记 _desktopSweep：当前桌面上不存在的动态图标直接撤掉，用户切过去看到的就是新桌面的样子。
+    /// Dock 被 DWM cloak = 用户切走了桌面（EVENT_OBJECT_CLOAKED 0x8017，实测在切换瞬间到达）。
+    /// 此刻 Dock 还在旧桌面、用户看不见，正好"先算后搬"：先把新桌面的列表无动画提交，
+    /// 再由 VirtualDesktop 把 Dock/顶栏搬过去 —— 用户看到的第一帧就是正确内容。
     /// </summary>
-    private void OnVirtualDesktopChanged()
+    private void OnVirtualDesktopCloaked()
     {
         if (_exiting || !IsLoaded) return;
         _desktopSweep = true;
-        _ = Dispatcher.BeginInvoke(new Action(() =>
+        _desktopSwitchInstant = true;
+        _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()),
+            DispatcherPriority.Send);
+    }
+
+    /// <summary>
+    /// 切换事务里的"先算"：同步枚举（cloak 过滤此刻已即时生效）+ 无动画一次性提交。
+    /// 必须先于"搬窗口"完成，否则搬过去的第一帧还是旧列表（用户看到的跳动）。
+    /// </summary>
+    private async Task ApplyDesktopSwitchAsync()
+    {
+        if (_exiting || !IsLoaded) return;
+        _desktopSwitchInstant = true;
+        try
         {
-            if (_exiting) return;
-            RefreshRunning();
-            EnsureDockAtScreenBottom();
-        }), DispatcherPriority.Render);
+            // 正有一轮普通刷新在跑（工作线程枚举中）：等它结束再提交，最多等 120ms，
+            // 不能直接返回 —— 直接返回等于跳过"先算"，Dock 会先带着旧列表搬过去。
+            for (var i = 0; i < 12 && _refreshing; i++) await Task.Delay(10);
+            _pendingInstantRefresh = false;
+            await RefreshRunningCore(instant: true);
+        }
+        finally
+        {
+            _desktopSwitchInstant = false;
+        }
     }
 
     /// <summary>新出现的动态图标淡入（整排不动，只有它自己从透明长出来）。</summary>

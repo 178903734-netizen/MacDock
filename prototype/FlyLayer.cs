@@ -93,8 +93,8 @@ internal static class FlyLayer
             // 预热失败不影响后续动画
         }
 
-        // 虚拟桌面：这个宿主窗口是在启动那一刻的桌面上建的，跟着 Dock 一起搬到当前桌面，
-        // 否则切完桌面播还原动画时，替身层还在旧桌面上（用户看不到动画）。
+        // 虚拟桌面：这个宿主窗口是在启动那一刻的桌面上建的。它不 eager 跟随，
+        // 改成"每次要显示之前"调 EnsureOnCurrentDesktop（见 PlayCore），省掉每次切桌面的 COM 调用。
         try { VirtualDesktop.Register(_win); } catch { /* 跟随失败不影响动画 */ }
     }
 
@@ -130,6 +130,17 @@ internal static class FlyLayer
         {
             completed?.Invoke();
             return;
+        }
+
+        // 虚拟桌面：宿主窗口可能还留在启动时的那个桌面上，播动画前先搬过来（一次 COM 调用，不影响帧率）。
+        try
+        {
+            if (_win != null)
+                VirtualDesktop.EnsureOnCurrentDesktop(new System.Windows.Interop.WindowInteropHelper(_win).Handle, "flylayer");
+        }
+        catch
+        {
+            // 搬不动也只影响这一段动画能不能看见，不影响 Dock 本身
         }
 
         EnsureHost();

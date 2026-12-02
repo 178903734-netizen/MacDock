@@ -503,6 +503,8 @@ float4 PSMain(VSOut i) : SV_Target
 
     public void Show(int x, int y, int w, int h)
     {
+        // 虚拟桌面：宿主窗口是在启动那一刻的桌面上建的，切过桌面后要先搬过来，否则动画画在用户看不见的桌面上。
+        VirtualDesktop.EnsureOnCurrentDesktop(_hwnd, "dcomp");
         // 窗口必须覆盖整个目标区域：visual 内容超出窗口矩形会被 DWM 裁剪（降采样时窗口≠swapchain 尺寸）。
         // NOREDIRECTIONBITMAP 窗口没有位图内存，窗口大不产生像素开销；贵的是 swapchain 填充，那才是被降采样的。
         Native.SetWindowPos(_hwnd, new IntPtr(-1), x, y, w, h, 0x0010 | 0x0040);

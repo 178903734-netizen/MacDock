@@ -1,25 +1,29 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace MacDockPrototype;
 
 /// <summary>
-/// Windows 虚拟桌面支持：只用微软公开文档化、Win10/Win11 都稳定的 IVirtualDesktopManager。
+/// Windows 虚拟桌面支持：只用公开文档化能力 + 只读注册表。
 ///
-/// 为什么不用 IVirtualDesktopPinnedApps / IVirtualDesktopManagerInternal：
-/// 那套接口没有文档，每个 Windows 版本 vtable 都在变（Win11 22H2/23H2/24H2 各不相同），
-/// 系统一更新就会抛 AccessViolation 把整个 Dock 带崩。这里只做三件公开能力能表达的事：
-///   · IsWindowOnCurrentVirtualDesktop —— 判断窗口在不在"现在这个"桌面（过滤应用、判断自己该不该跟过去）
-///   · GetWindowDesktopId            —— 取窗口所在桌面的 GUID（和当前桌面对比）
-///   · MoveWindowToDesktop           —— 把 Dock / 顶栏搬到当前桌面
-/// 代价是"没有桌面切换事件"：只能轻量轮询（300ms 一次，单次是一个很快的 COM 调用）来发现切换。
+/// 2026-12-02 实测后的实现要点（旧版按 120ms 轮询 + 前台窗口反推 GUID，切过去要 0.5~2 秒，
+/// 空桌面上根本拿不到 GUID → Dock 留在旧桌面）：
+///   1) 触发：订阅 EVENT_OBJECT_CLOAKED(0x8017)/UNCLOAKED(0x8018)。切桌面时 shell 用 DWM cloak
+///      遮蔽别的桌面上的窗口，事件在同一瞬间到达（实测 1~2ms 内到齐），比轮询快一个量级。
+///      注意不能加 WINEVENT_SKIPOWNPROCESS —— 否则收不到自己 Dock 的 cloak。
+///   2) 目标桌面：读 HKCU\...\Explorer\SessionInfo\&lt;会话&gt;\VirtualDesktops\CurrentVirtualDesktop
+///      （16 字节 GUID）。实测切桌面后立即更新；读不到时退回"窗口反推"(见 ProbeCurrentDesktop)。
+///   3) 先算后搬：Dock 此刻还在旧桌面（被 cloak，用户看不见），先让宿主把新桌面的应用列表
+///      无动画提交一遍，再 MoveWindowToDesktop 搬 Dock/顶栏 —— 用户看到的第一帧就是对的。
+///   4) 是否"在当前桌面"：过渡期（cloak 后 600ms）用 DWMWA_CLOAKED 判定（最准）；
+///      平时用 GUID 比较，问不出来就当"在"（宁可多显示，也不要应用凭空消失）。
 /// </summary>
 internal static class VirtualDesktop
 {
-    // CLSID_VirtualDesktopManager {AA509086-5CA9-4C25-8F95-589D3C07B48A}
-    // IID_IVirtualDesktopManager   {A5CD92FF-29BE-454C-8D04-D82879FB3F1B}
     private static readonly Guid ClsidManager = new("AA509086-5CA9-4C25-8F95-589D3C07B48A");
 
     [ComImport, Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -49,8 +53,7 @@ internal static class VirtualDesktop
             }
             catch
             {
-                // 极老的系统 / 被精简过的镜像上没有这个 COM 对象：整体降级成"不筛不跟"，Dock 照常用
-                Mgr = null;
+                Mgr = null;   // 极老系统 / 精简镜像：降级成"不筛不跟"，Dock 照常用
             }
         }
 
@@ -61,8 +64,7 @@ internal static class VirtualDesktop
         }
     }
 
-    // 一个线程一份 COM 对象：UI 线程是 STA，窗口枚举在工作线程（MTA）上跑，
-    // 跨套间共用同一个 RCW 会走代理，既慢又可能在切换桌面时抛异常。
+    // 一个线程一份 COM 对象：UI 线程是 STA，窗口枚举在工作线程（MTA），跨套间共用会走代理
     [ThreadStatic] private static ManagerHolder? _holder;
     [ThreadStatic] private static bool _probed;
 
@@ -78,48 +80,60 @@ internal static class VirtualDesktop
 
     public static bool IsAvailable => Manager() != null;
 
+    // ---------------- cloak 判定 ----------------
+
+    private static bool IsCloaked(IntPtr h) =>
+        Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0;
+
+    /// <summary>最近一次收到"自己的窗口被 cloak"的时刻：这段时间内以 cloak 状态为准（注册表可能还没刷新）。</summary>
+    private static long _lastCloakAt;
+
+    /// <summary>是否处在"刚切完桌面"的过渡期。</summary>
+    public static bool InTransition => _lastCloakAt != 0 && Environment.TickCount64 - _lastCloakAt < 600;
+
     // ---------------- 当前桌面 GUID ----------------
 
-    // 没有公开的"当前桌面 GUID"接口。办法是：找一个**必定在当前桌面**的窗口（前台窗口 / 光标下的窗口 /
-    // 任意可见且没被 DWM cloak 的窗口），用 GetWindowDesktopId 取它的桌面 id —— 那就是当前桌面。
-    // 结果缓存 250ms：一次刷新要判几十个窗口，不能每个都去枚举一遍。
     private static Guid _currentId = Guid.Empty;
     private static long _currentAt;
     private static readonly object CurrentLock = new();
-    private const int CurrentTtlMs = 250;
+    private const int CurrentTtlMs = 120;
 
     public static void InvalidateCurrentDesktop() => _currentAt = 0;
 
-    /// <summary>Dock 自己的窗口：用来"提前发现桌面切换"（它一旦不在当前桌面，缓存肯定是旧的）。</summary>
-    private static IntPtr _selfWindow;
-
-    public static void RegisterSelf(IntPtr hwnd) => _selfWindow = hwnd;
-
-    /// <summary>桌面切换（有人得跟着搬）时触发：Dock 收到后立刻重扫应用列表，不用等兜底轮询。</summary>
-    public static event Action? DesktopChanged;
-
-    private static void RaiseDesktopChanged()
+    /// <summary>注册表里"当前虚拟桌面"的键（会话级）。</summary>
+    private static string CurrentDesktopKey
     {
-        try { DesktopChanged?.Invoke(); }
-        catch { /* 订阅方出错不影响跟随 */ }
+        get
+        {
+            var session = Process.GetCurrentProcess().SessionId;
+            return $@"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}\VirtualDesktops";
+        }
+    }
+
+    /// <summary>读注册表里的当前桌面 GUID；值不存在（开机后没切过桌面）返回 false。</summary>
+    private static bool TryReadRegistryCurrent(out Guid id)
+    {
+        id = Guid.Empty;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(CurrentDesktopKey, false);
+            if (key?.GetValue("CurrentVirtualDesktop") is byte[] bytes && bytes.Length == 16)
+            {
+                id = new Guid(bytes);
+                return id != Guid.Empty;
+            }
+        }
+        catch
+        {
+            // 键不存在 / 被策略挡住：走窗口反推
+        }
+        return false;
     }
 
     public static bool TryGetCurrentDesktopId(out Guid id, bool forceRefresh = false)
     {
         id = Guid.Empty;
-        var m = Manager();
-        if (m == null) return false;
-
-        // 自己的窗口不在当前桌面 = 刚刚切过桌面，缓存的"当前桌面"已经过期：
-        // 先清掉再算，否则这一轮会把新桌面上的应用全判成"别的桌面"筛掉，Dock 闪一下空。
-        // 两条判定同 NeedsFollow：API 的 on-current 有滞后，GUID 比对是即时的。
-        if (_selfWindow != IntPtr.Zero &&
-            (DiffersFromUserDesktop(_selfWindow, m) ||
-             (m.IsWindowOnCurrentVirtualDesktop(_selfWindow, out var selfOnCurrent) == 0 && !selfOnCurrent)))
-        {
-            _currentAt = 0;
-            forceRefresh = true;
-        }
+        if (Manager() == null) return false;
 
         if (!forceRefresh)
         {
@@ -133,7 +147,7 @@ internal static class VirtualDesktop
             }
         }
 
-        var found = ProbeCurrentDesktop(m);
+        var found = TryReadRegistryCurrent(out var reg) && reg != Guid.Empty ? reg : ProbeCurrentDesktop();
         if (found == Guid.Empty) return false;
 
         lock (CurrentLock)
@@ -145,9 +159,11 @@ internal static class VirtualDesktop
         return true;
     }
 
-    private static Guid ProbeCurrentDesktop(IVirtualDesktopManager m)
+    /// <summary>注册表读不到时的兜底：找一个"必定在当前桌面"的窗口，问它的桌面 id。</summary>
+    private static Guid ProbeCurrentDesktop()
     {
-        // 1) 前台窗口：切换桌面之后系统一定会把焦点给新桌面上的某个窗口，最可靠
+        var m = Manager();
+        if (m == null) return Guid.Empty;
         foreach (var h in ProbeWindows())
         {
             if (IsCloaked(h)) continue;
@@ -158,41 +174,29 @@ internal static class VirtualDesktop
         return Guid.Empty;
     }
 
-    /// <summary>候选窗口：前台窗口 → 光标下的窗口 → 枚举出来的可见顶层窗口（都跳过我们自己）。</summary>
     private static IEnumerable<IntPtr> ProbeWindows()
     {
         var fg = Native.GetForegroundWindow();
         if (IsForeign(fg)) yield return fg;
-
         if (Native.GetCursorPos(out var pt))
         {
-            var under = Native.WindowFromPoint(pt);
-            var root = Native.GetAncestor(under, Native.GA_ROOT);
-            foreach (var h in new[] { under, root })
-                if (IsForeign(h) && h != fg) yield return h;
+            var root = Native.GetAncestor(Native.WindowFromPoint(pt), Native.GA_ROOT);
+            if (IsForeign(root) && root != fg) yield return root;
         }
 
         var seen = new List<IntPtr>();
         Native.EnumWindows((h, _) =>
         {
-            if (seen.Count >= 24) return false;
-            if (!Native.IsWindowVisible(h)) return true;
-            if (!IsForeign(h)) return true;
+            if (seen.Count >= 16) return false;
+            if (!Native.IsWindowVisible(h) || !IsForeign(h)) return true;
             seen.Add(h);
             return true;
         }, IntPtr.Zero);
-
         foreach (var h in seen)
-        {
-            if (h == fg) continue;
-            yield return h;
-        }
+            if (h != fg) yield return h;
     }
 
-    /// <summary>
-    /// 一定要排除自己的窗口：切桌面的那一刻 Dock 自己还留在旧桌面上，
-    /// 拿它当基准算出来的是"旧桌面 GUID"，会把 Dock 又搬回去，来回跳。
-    /// </summary>
+    /// <summary>只认别人的窗口：切桌面那一刻 Dock 自己还在旧桌面，拿它当基准会算错。</summary>
     private static bool IsForeign(IntPtr h)
     {
         if (h == IntPtr.Zero) return false;
@@ -200,84 +204,18 @@ internal static class VirtualDesktop
         return pid != (uint)Environment.ProcessId;
     }
 
-    /// <summary>
-    /// 用户正看着的那个窗口（前台窗口，拿不到就用光标下的窗口，再不行就找任意可见、没被 DWM cloak 的别人的窗口）；
-    /// 只认别人的窗口。它一定在当前桌面上，是"现在桌面是哪个"的可靠参照。
-    /// 兜底枚举这一条很关键：切桌面后如果前台/光标压在我们自己的 Dock 上，就只有它能给出参照，
-    /// 否则退回 IsWindowOnCurrentVirtualDesktop 会晚 1 秒多才生效（实测就是这个让 Dock 慢半拍）。
-    /// </summary>
-    private static IntPtr UserDesktopWindow()
-    {
-        var fg = Native.GetForegroundWindow();
-        if (IsForeign(fg) && !IsCloaked(fg)) return fg;
-
-        if (Native.GetCursorPos(out var pt))
-        {
-            var root = Native.GetAncestor(Native.WindowFromPoint(pt), Native.GA_ROOT);
-            if (IsForeign(root) && !IsCloaked(root)) return root;
-        }
-
-        var pick = IntPtr.Zero;
-        Native.EnumWindows((h, _) =>
-        {
-            if (!Native.IsWindowVisible(h) || !IsForeign(h) || IsCloaked(h)) return true;
-            pick = h;
-            return false;
-        }, IntPtr.Zero);
-        return pick;
-    }
+    // ---------------- 查询 ----------------
 
     /// <summary>
-    /// 这个窗口的桌面和"用户正在看的窗口"的桌面不一样吗（纯 GUID 比较）。
-    /// 为什么不用 IsWindowOnCurrentVirtualDesktop 一条路：切桌面后它有几秒的滞后
-    /// （实测 Dock 因此晚 1.8s 才搬过去，用户看到的是"切过去 Dock 不在"），
-    /// GUID 比较是即时的，两条路取"或"，谁先发现就谁触发。
+    /// 这个窗口是不是在"现在这个"虚拟桌面上。过渡期用 cloak（最准），平时用 GUID 比较。
+    /// 两边都问不出来时当"在当前桌面"：宁可多显示一个，也不要漏掉用户正在用的应用。
     /// </summary>
-    private static bool DiffersFromUserDesktop(IntPtr hwnd, IVirtualDesktopManager m)
-    {
-        var reference = UserDesktopWindow();
-        if (reference == IntPtr.Zero) return false;
-        if (m.GetWindowDesktopId(reference, out var userDesktop) != 0 || userDesktop == Guid.Empty) return false;
-        if (m.GetWindowDesktopId(hwnd, out var own) != 0 || own == Guid.Empty) return false;
-        return own != userDesktop;
-    }
-
-    private static bool IsCloaked(IntPtr h) =>
-        Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0;
-
-    // ---------------- 查询 / 跟随 ----------------
-
-    /// <summary>
-    /// 这个窗口是不是在现在这个虚拟桌面上。
-    /// 优先比 GUID（IsWindowOnCurrentVirtualDesktop 对少数工具窗会误报 false，那会让应用从 Dock 上
-    /// 凭空消失）；两边都问不出来时一律当"在当前桌面"——宁可多显示一个，也不要漏掉用户正在用的应用。
-    /// </summary>
-    /// <summary>
-    /// 这个窗口是否需要搬到当前桌面。两条路取或：
-    /// · IsWindowOnCurrentVirtualDesktop（文档化，但切桌面后有几秒滞后）
-    /// · 和"用户正在看的窗口"比桌面 GUID（即时，切完立刻就能发现）
-    /// </summary>
-    public static bool NeedsFollow(IntPtr hwnd, out bool supported)
-    {
-        supported = false;
-        var m = Manager();
-        if (m == null || hwnd == IntPtr.Zero) return false;
-        supported = true;
-        if (m.IsWindowOnCurrentVirtualDesktop(hwnd, out var on) == 0 && !on) return true;
-        return DiffersFromUserDesktop(hwnd, m);
-    }
-
-    /// <summary>Dock 自己是不是在当前桌面（决定要不要按"刚切过桌面"处理应用列表）。</summary>
-    public static bool SelfOnCurrentDesktop()
-    {
-        if (_selfWindow == IntPtr.Zero) return true;
-        return !NeedsFollow(_selfWindow, out _);
-    }
-
     public static bool IsWindowOnCurrentDesktop(IntPtr hwnd)
     {
         var m = Manager();
         if (m == null || hwnd == IntPtr.Zero) return true;
+
+        if (InTransition) return !IsCloaked(hwnd);
 
         if (TryGetCurrentDesktopId(out var current) &&
             m.GetWindowDesktopId(hwnd, out var own) == 0 && own != Guid.Empty)
@@ -287,73 +225,106 @@ internal static class VirtualDesktop
         return true;
     }
 
+    /// <summary>Dock 自己是不是在当前桌面（它被 cloak 就说明用户切走了）。</summary>
+    public static bool SelfOnCurrentDesktop()
+    {
+        if (_selfWindow == IntPtr.Zero) return true;
+        return !IsCloaked(_selfWindow);
+    }
+
+    /// <summary>这个窗口需不需要搬：被 cloak 了（在别的桌面），或者桌面 id 和当前不一致。</summary>
+    public static bool NeedsFollow(IntPtr hwnd, out bool supported)
+    {
+        supported = false;
+        var m = Manager();
+        if (m == null || hwnd == IntPtr.Zero) return false;
+        supported = true;
+        if (IsCloaked(hwnd)) return true;
+        if (m.GetWindowDesktopId(hwnd, out var own) == 0 && own != Guid.Empty &&
+            TryGetCurrentDesktopId(out var cur))
+            return own != cur;
+        return false;
+    }
+
+    // ---------------- 搬窗口 ----------------
+
     /// <summary>
-    /// 把自己（Dock / 顶栏 / 浮层宿主）搬到当前桌面。本来就在当前桌面时什么都不做。
-    /// 返回 true 表示"现在它已经在当前桌面上了"（含本来就好的情况）。
+    /// 把窗口搬到 target 桌面，并确认它真的可见了（cloak == 0）。
+    /// MoveWindowToDesktop 是同步 COM 调用，返回后 DWM 需要一两帧去 uncloak，所以这里做短重试。
     /// </summary>
-    public static bool EnsureOnCurrentDesktop(IntPtr hwnd, string who = "")
+    private static bool MoveAndVerify(IntPtr hwnd, Guid target, string who)
     {
         var m = Manager();
         if (m == null || hwnd == IntPtr.Zero) return true;
 
-        if (m.IsWindowOnCurrentVirtualDesktop(hwnd, out var on) == 0 && on) return true;
+        if (m.GetWindowDesktopId(hwnd, out var own) == 0 && own == target && !IsCloaked(hwnd)) return true;
 
-        // 缓存的"当前桌面"可能是切换前那个，这里必须现算，否则会把窗口搬回旧桌面
-        if (!TryGetCurrentDesktopId(out var current, forceRefresh: true))
-        {
-            RunLog.AppendFly($"vdesk: {who} 需要跟随，但取不到当前桌面 GUID");
-            return false;
-        }
+        var hr = m.MoveWindowToDesktop(hwnd, ref target);
+        if (hr != 0 && hr != unchecked((int)0x8002802B))
+            RunLog.AppendFly($"vdesk: {who} MoveWindowToDesktop hr=0x{hr:X8}");
 
-        var hr = m.MoveWindowToDesktop(hwnd, ref current);
-        if (hr != 0)
+        // 给 DWM 几帧：第一次没 uncloak 就再来一次，最后用"原生 hide→show"重入（系统会把新显示窗口放进当前桌面）
+        for (var i = 0; i < 4 && IsCloaked(hwnd); i++)
         {
-            RunLog.AppendFly($"vdesk: {who} MoveWindowToDesktop failed hr=0x{hr:X8} hwnd={hwnd}");
-            return false;
-        }
-
-        // 搬完就把"当前桌面"缓存校准成它落到的那个桌面：紧接着的那次应用枚举必须按新桌面对比，
-        // 否则会拿切换前的旧 GUID 去比 → 新桌面上的应用全被当成"别的桌面"筛掉，Dock 闪一下空。
-        try
-        {
-            if (m.GetWindowDesktopId(hwnd, out var landed) == 0 && landed != Guid.Empty)
+            if (i == 2)
             {
-                lock (CurrentLock)
-                {
-                    _currentId = landed;
-                    _currentAt = Environment.TickCount64;
-                }
+                Native.ShowWindow(hwnd, Native.SW_HIDE);
+                Native.ShowWindow(hwnd, 0x0004 /* SW_SHOWNOACTIVATE */);
+                RunLog.AppendFly($"vdesk: {who} 搬完仍被 cloak，用 hide→show 重入");
             }
-            else
-            {
-                InvalidateCurrentDesktop();
-            }
-        }
-        catch
-        {
-            InvalidateCurrentDesktop();
+            Thread.Sleep(20);
         }
 
-        RunLog.AppendFly($"vdesk: {who} moved to desktop {current}");
-        return true;
+        var ok = !IsCloaked(hwnd);
+        if (!ok) RunLog.AppendFly($"vdesk: {who} 搬完仍不可见（cloaked）");
+        return ok;
     }
 
-    // ---------------- 定时跟随（Dock / 顶栏 / 浮层） ----------------
+    /// <summary>低频窗口（气泡/预览/动画替身层）在"要显示之前"调用一次即可，不必每次切桌面都搬。</summary>
+    public static bool EnsureOnCurrentDesktop(IntPtr hwnd, string who = "")
+    {
+        var m = Manager();
+        if (m == null || hwnd == IntPtr.Zero) return true;
+        if (!IsCloaked(hwnd)) return true;
+        if (!TryGetCurrentDesktopId(out var cur, forceRefresh: true)) return false;
+        return MoveAndVerify(hwnd, cur, who);
+    }
 
-    // 没有桌面切换事件可用，所以登记进来的窗口每 300ms 轻量查一次：
-    // 只有"不在当前桌面"时才动，静止时每次就一个 COM 查询（微秒级），不影响渲染。
+    // ---------------- 登记 / 事件 ----------------
+
+    // 每次切桌面都必须立刻跟过去的窗口：Dock、顶栏
+    private static readonly HashSet<IntPtr> Eager = new();
+    // 低频窗口：只在显示前 EnsureOnCurrentDesktop
     private static readonly List<WeakReference<Window>> Targets = new();
-    // 直接用 hwnd 登记的（DComp/D3D 动画宿主不是 WPF Window）
     private static readonly List<IntPtr> RawTargets = new();
-    // 上次尝试搬某个窗口的时刻：GUID 比对是即时的，所以一发现就搬（不等第 2 次），
-    // 用 400ms 冷却防止失败时每 120ms 重试一次把日志刷满。
-    private static readonly Dictionary<IntPtr, long> LastAttempt = new();
-    private static DispatcherTimer? _timer;
+    private static IntPtr _selfWindow;
     private static readonly object Sync = new();
 
+    /// <summary>Dock 自己被 cloak（= 用户切走了桌面）。宿主据此进入"切换事务"。</summary>
+    public static event Action? SelfCloaked;
+
+    /// <summary>窗口已经搬到新桌面之后触发（UI 线程）。</summary>
+    public static event Action<Guid>? Followed;
+
+    /// <summary>
+    /// "先算后搬"：确定目标桌面后、搬窗口之前调用。此时 Dock 还在旧桌面（被 cloak，用户看不见），
+    /// 宿主应当同步枚举并【无动画】一次性提交新列表。超时（默认 150ms）不再等，直接搬。
+    /// </summary>
+    public static Func<Guid, Task>? BeforeFollow;
+    public static int BeforeFollowTimeoutMs = 150;
+
+    private static IntPtr _cloakHook;
+    private static Native.WinEventProc? _cloakProc;
+    private static DispatcherTimer? _debounce;
+    private static DispatcherTimer? _tick;
+    private static bool _following, _again;
+    private static long _lastFailLog;
+
+    /// <summary>Dock/顶栏这类"必须跟过去"的窗口，按 [Window] 登记。</summary>
     public static void Register(Window window)
     {
         if (!IsAvailable) return;
+        EnsureStarted();
         lock (Sync)
         {
             Targets.RemoveAll(t => !t.TryGetTarget(out _));
@@ -361,104 +332,216 @@ internal static class VirtualDesktop
                 if (t.TryGetTarget(out var w) && ReferenceEquals(w, window)) return;
             Targets.Add(new WeakReference<Window>(window));
         }
-        EnsureTimer();
     }
 
-    /// <summary>按 HWND 登记一个"要跟着当前桌面走"的窗口（动画替身层这类非 WPF Window 的宿主）。</summary>
+    /// <summary>低频窗口按 HWND 登记（不 eager 跟随，仅用于 cloak 判定与显示前搬）。</summary>
     public static void RegisterHandle(IntPtr hwnd)
     {
-        if (!IsAvailable || hwnd == IntPtr.Zero) return;
+        if (hwnd == IntPtr.Zero) return;
+        EnsureStarted();
         lock (Sync)
         {
-            if (RawTargets.Contains(hwnd)) return;
-            RawTargets.Add(hwnd);
+            if (!RawTargets.Contains(hwnd)) RawTargets.Add(hwnd);
         }
-        EnsureTimer();
     }
 
-    private static void EnsureTimer()
+    /// <summary>登记 Dock 自己：既用于 cloak 判定（决定要不要进入切换事务），也 eager 跟随。</summary>
+    public static void RegisterSelf(IntPtr hwnd)
     {
-        if (_timer != null) return;
+        _selfWindow = hwnd;
+        if (hwnd == IntPtr.Zero) return;
+        EnsureStarted();
+        lock (Sync) Eager.Add(hwnd);
+    }
+
+    /// <summary>登记"切桌面必须立刻跟过去"的窗口（顶栏等）。</summary>
+    public static void RegisterEager(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        EnsureStarted();
+        lock (Sync) Eager.Add(hwnd);
+    }
+
+    private static void EnsureStarted()
+    {
+        if (_cloakHook != IntPtr.Zero || _tick != null) return;
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher == null) return;
-        _timer = new DispatcherTimer(DispatcherPriority.Input, dispatcher)
+
+        _cloakProc = OnCloakEvent;
+        // 只订阅"被 cloak / 解除 cloak"：这是切桌面的即时信号。pid=0 = 全部进程，
+        // 但绝不能加 WINEVENT_SKIPOWNPROCESS，否则收不到自己 Dock/顶栏的 cloak。
+        _cloakHook = Native.SetWinEventHook(Native.EVENT_OBJECT_CLOAKED, Native.EVENT_OBJECT_UNCLOAKED,
+            IntPtr.Zero, _cloakProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+        if (_cloakHook == IntPtr.Zero)
+            RunLog.AppendFly("vdesk: cloak hook 安装失败，只剩 1s 兜底检查");
+        else
+            RunLog.AppendFly($"vdesk: cloak hook ok (0x8017/0x8018) = {_cloakHook}");
+
+        _debounce = new DispatcherTimer(DispatcherPriority.Send, dispatcher)
         {
-            // 120ms 查一次（单次就一个 COM 查询）：切桌面到 Dock 搬过去 ≈ 250ms，
-            // 用户基本感觉不到延迟；再慢就会看到"Dock 先消失一下才在新桌面冒出来"。
-            Interval = TimeSpan.FromMilliseconds(120)
+            // 一次切换会连发一串 cloak 事件（Dock/IME/顶栏各一个）：30ms 内合并成一次事务
+            Interval = TimeSpan.FromMilliseconds(30)
         };
-        _timer.Tick += (_, _) => FollowRegistered();
-        _timer.Start();
+        _debounce.Tick += (_, _) =>
+        {
+            _debounce!.Stop();
+            _ = FollowNowAsync();
+        };
+
+        // 兜底：漏事件、或"搬完没到位"时每秒再看一眼（开销极小）
+        _tick = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _tick.Tick += (_, _) =>
+        {
+            if (_following || (_debounce?.IsEnabled ?? false)) return;
+            foreach (var h in EagerWindows())
+            {
+                if (NeedsFollow(h, out _)) { ScheduleFollow(); break; }
+            }
+        };
+        _tick.Start();
     }
 
-    /// <summary>400ms 内的重复尝试直接跳过（搬失败时别每 120ms 刷一次日志）。</summary>
-    private static bool InCooldown(IntPtr hwnd)
+    private static void OnCloakEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
-        var now = Environment.TickCount64;
-        lock (Sync)
+        if (hwnd == IntPtr.Zero || idObject != 0) return;   // 只看窗口本身（OBJID_WINDOW）
+        bool mine;
+        lock (Sync) mine = Eager.Contains(hwnd) || hwnd == _selfWindow;
+        if (!mine) return;
+
+        if (evt == Native.EVENT_OBJECT_CLOAKED)
         {
-            if (LastAttempt.TryGetValue(hwnd, out var at) && now - at < 400) return true;
-            if (LastAttempt.Count > 64) LastAttempt.Clear();
-            LastAttempt[hwnd] = now;
-            return false;
+            _lastCloakAt = Environment.TickCount64;   // 进入过渡期：这段时间用 cloak 判"是否在当前桌面"
+            Locked(SelfCloaked);
+            ScheduleFollow();
         }
     }
 
-    private static void FollowRegistered()
+    private static void Locked(Action? a)
     {
-        List<Window> windows;
-        IntPtr[] raw;
+        try { a?.Invoke(); } catch (Exception ex) { RunLog.AppendFly("vdesk: 事件处理异常 " + ex.Message); }
+    }
+
+    private static void ScheduleFollow()
+    {
+        if (_debounce == null) return;
+        if (!_debounce.IsEnabled) _debounce.Start();
+    }
+
+    /// <summary>对外：立刻检查并跟随（低频窗口显示前、宿主强制刷新时用）。</summary>
+    public static Task FollowNowAsync() => FollowCoreAsync();
+
+    private static async Task FollowCoreAsync()
+    {
+        if (_following) { _again = true; return; }
+        _following = true;
+        try
+        {
+            do
+            {
+                _again = false;
+                await FollowOnceAsync();
+            } while (_again);
+        }
+        finally
+        {
+            _following = false;
+        }
+    }
+
+    private static async Task FollowOnceAsync()
+    {
+        var m = Manager();
+        if (m == null) return;
+        InvalidateCurrentDesktop();
+
+        var need = EagerWindows().Where(h => NeedsFollow(h, out _)).ToList();
+        if (need.Count == 0) return;
+
+        if (!TryGetCurrentDesktopId(out var target, forceRefresh: true))
+        {
+            // 注册表可能比 cloak 事件晚几十毫秒：短轮询补上，仍拿不到就下次事件再来
+            for (var i = 0; i < 3 && !TryGetCurrentDesktopId(out target, true); i++)
+                await Task.Delay(40);
+            if (target == Guid.Empty)
+            {
+                LogThrottled($"vdesk: 需要跟随但取不到当前桌面 GUID（{need.Count} 个窗口）");
+                return;
+            }
+        }
+
+        // 1) 先算：Dock 仍在旧桌面、被 cloak，用户看不见 —— 这里把新列表算好并瞬时提交
+        var hook = BeforeFollow;
+        if (hook != null)
+        {
+            try
+            {
+                var task = hook(target);
+                if (await Task.WhenAny(task, Task.Delay(BeforeFollowTimeoutMs)) != task)
+                    RunLog.AppendFly("vdesk: BeforeFollow 超时，先搬窗口");
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly("vdesk: BeforeFollow 异常 " + ex.Message);
+            }
+        }
+
+        // 2) 后搬
+        foreach (var h in need) MoveAndVerify(h, target, Name(h));
+
+        TryGetCurrentDesktopId(out var now, forceRefresh: true);
+        Locked(() => Followed?.Invoke(now));
+        RunLog.AppendFly($"vdesk: 跟随完成 target={Short(target)} windows={need.Count}");
+    }
+
+    private static IEnumerable<IntPtr> EagerWindows()
+    {
+        List<IntPtr> list;
+        lock (Sync) list = Eager.ToList();
+        foreach (var h in list) yield return h;
+    }
+
+    private static string Name(IntPtr h)
+    {
+        if (h == _selfWindow) return "Dock";
+        var len = Native.GetWindowTextLength(h);
+        if (len > 0)
+        {
+            var sb = new System.Text.StringBuilder(128);
+            Native.GetWindowText(h, sb, 128);
+            if (sb.Length > 0) return sb.ToString();
+        }
+        return "0x" + h.ToInt64().ToString("X");
+    }
+
+    private static void LogThrottled(string message)
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastFailLog < 2000) return;
+        _lastFailLog = now;
+        RunLog.AppendFly(message);
+    }
+
+    private static string Short(Guid g) => g == Guid.Empty ? "-" : g.ToString()[..8];
+
+    /// <summary>把 WeakReference 登记的窗口也纳入 eager 跟随（顶栏、以及早期版本的兼容路径）。</summary>
+    public static void PromoteRegisteredToEager()
+    {
+        List<Window> wins;
         lock (Sync)
         {
             Targets.RemoveAll(t => !t.TryGetTarget(out _));
-            windows = Targets.Select(t => t.TryGetTarget(out var w) ? w : null)
+            wins = Targets.Select(t => t.TryGetTarget(out var w) ? w : null)
                 .Where(w => w != null).Select(w => w!).ToList();
-            raw = RawTargets.ToArray();
         }
-
-        var changed = false;
-        foreach (var hwnd in raw)
+        foreach (var w in wins)
         {
-            try
-            {
-                if (hwnd == IntPtr.Zero) continue;
-                if (!NeedsFollow(hwnd, out _)) continue;
-                if (InCooldown(hwnd)) continue;
-                if (EnsureOnCurrentDesktop(hwnd, "overlay")) changed = true;
-            }
-            catch
-            {
-                // 单个宿主跟随失败不影响其它
-            }
+            if (!w.IsLoaded) continue;
+            var hwnd = new WindowInteropHelper(w).Handle;
+            if (hwnd != IntPtr.Zero) RegisterEager(hwnd);
         }
-
-        foreach (var w in windows)
-        {
-            try
-            {
-                if (!w.IsLoaded) continue;
-                var hwnd = new WindowInteropHelper(w).Handle;
-                if (hwnd == IntPtr.Zero) continue;
-                if (!NeedsFollow(hwnd, out var supported)) continue;
-                if (!supported) continue;
-                if (InCooldown(hwnd)) continue;
-
-                var name = string.IsNullOrEmpty(w.Title) ? w.GetType().Name : w.Title;
-                if (!EnsureOnCurrentDesktop(hwnd, name)) continue;
-                changed = true;
-
-                // MoveWindowToDesktop 之后系统有时把窗口留在隐藏态：它本来是可见的话补一次 SHOWNOACTIVATE，
-                // 不然用户看到的就是"Dock 跟着切过去了但没画出来"。
-                if (w.IsVisible && !Native.IsWindowVisible(hwnd))
-                    Native.ShowWindow(hwnd, 0x0004 /* SW_SHOWNOACTIVATE */);
-            }
-            catch
-            {
-                // 单个窗口跟随失败不影响其它窗口
-            }
-        }
-
-        // 切桌面换了桌面：Dock 立刻重扫应用列表（不然要等 4s 兜底轮询才把别的桌面的应用换掉）
-        if (changed) RaiseDesktopChanged();
     }
 }

@@ -49,6 +49,8 @@ internal static class Native
     public const uint EVENT_OBJECT_DESTROY = 0x8001;    // …销毁
     public const uint EVENT_OBJECT_SHOW = 0x8002;       // …显示（应用启动/从托盘出来）
     public const uint EVENT_OBJECT_HIDE = 0x8003;       // …隐藏（关窗/缩到托盘）
+    public const uint EVENT_OBJECT_CLOAKED = 0x8017;    // DWM 遮蔽窗口（切虚拟桌面/挂起）——切桌面的即时信号
+    public const uint EVENT_OBJECT_UNCLOAKED = 0x8018;  // 解除遮蔽
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;  // 自己窗口的事件不用来回回调（省一次跨进程调用）
 

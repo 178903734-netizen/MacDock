@@ -242,8 +242,10 @@ internal sealed class MenuBarWindow : Window
         _notifTimer.Start();
         ApplyMode(BarMode.Plain);
 
-        // 虚拟桌面：顶栏也要跟着当前桌面走（它和 Dock 是两个窗口，各自都会被系统"留在"创建它的桌面上）
-        VirtualDesktop.Register(this);
+        // 虚拟桌面：顶栏必须每次切桌面都立刻跟过去（eager）。hwnd 要 SourceInitialized 之后才有效。
+        // 和 Dock 是两个窗口，各自都会被系统"留在"创建它的桌面上，不搬就只剩一半。
+        SourceInitialized += (_, _) =>
+            VirtualDesktop.RegisterEager(new System.Windows.Interop.WindowInteropHelper(this).Handle);
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => UpdateClock();
