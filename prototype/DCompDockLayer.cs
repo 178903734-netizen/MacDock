@@ -570,6 +570,21 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    /// <summary>
+    /// 删掉一张图标私有纹理（条目被移除时用）。增量移除走这里，比 ClearItemTextures 全清再重传
+    /// 轻得多，也不会让其余图标在重传间隙闪一下。
+    /// </summary>
+    public void DropTexture(int key)
+    {
+        lock (_gpuLock)
+        {
+            if (!_textures.TryGetValue(key, out var t)) return;
+            t.Srv?.Dispose();
+            t.Tex?.Dispose();
+            _textures.Remove(key);
+        }
+    }
+
     public void SetMouse(double? xPx)
     {
         _mouseX = xPx;
@@ -664,6 +679,25 @@ float4 PSMain(VSOut i) : SV_Target
         rt.ScaleDone = done;
         rt.FadeFrom = 1; rt.FadeTo = 0.05; rt.FadeStart = now + 90;
         rt.FadeDur = 200; rt.FadeEase = false; rt.FadeDone = null;
+        Wake();
+    }
+
+    /// <summary>
+    /// 退出脉冲结束后复位该图标的视觉状态。
+    /// 动态项退场时条目会被删掉、场景重建顺手把状态带走；固定项（Pinned）在应用退出后
+    /// 条目仍留在 Dock 上，既不退场也不重建场景 —— 不复位就会永远停在 0.12 缩放 /
+    /// 0.05 透明度上，用户看到的是"Dock 那一格突然空了，重新打开应用也不回来"。
+    /// </summary>
+    public void ResetPulse(int key)
+    {
+        var rt = Rt(key);
+        rt.S1Start = -1; rt.S2Start = -1; rt.ScaleDone = null;
+        rt.FadeStart = -1; rt.FadeDone = null; rt.FadedOut = false;
+        // 复位后必须重画一帧：出帧条件是"在动 / 场景变了 / 强制脏 / 上一帧还在动"，
+        // 单 Wake 只是唤醒等待，静止状态下不会 present，图标会停在 alpha=0 那一帧
+        // （用户看到的是"Dock 那格空白，动一下鼠标才回来"）。
+        _forceDirty = true;
+        RunLog.AppendFly($"docklayer: reset pulse key={key}");
         Wake();
     }
 

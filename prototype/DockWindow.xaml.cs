@@ -1326,12 +1326,15 @@ public partial class DockWindow : Window
                 StringComparer.OrdinalIgnoreCase);
 
             var nowMs = _clock.Elapsed.TotalMilliseconds;
+            var runningChanged = false;
             foreach (var e in _entries)
             {
                 if (_fadingOut.Contains(e) || _pendingRemove.Contains(e) || _collapsing.Contains(e)) continue;   // 正在淡出/收拢/待删：不再更新
+                var wasRunning = e.Running;
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (e.Running != wasRunning) runningChanged = true;
                 // 去抖：窗口枚举本身有抖动（标题暂时为空、窗口正在改尺寸、应用切到托盘），
                 // 漏一次就删条目会让图标"闪一下消失、再出现在别的位置"。
                 // 判多久没看到：按**时间**，不按刷新次数 —— 次数阈值会随轮询周期一起漂（4s 兜底 × 3 = 十几秒）。
@@ -1418,7 +1421,10 @@ public partial class DockWindow : Window
                     added.Add(entry);
                 }
                 EnsureTrashLast();
-                RebuildVisuals();
+                // 只为新增图标建视觉对象：整排 RebuildVisuals 会清掉全部图标纹理再逐个重传，
+                // 用户看到的就是"整个 Dock 刷新一下、图标逐个弹出"。尺寸真被压小时，
+                // LayoutVisuals 里的 EnsureMetrics 会自己走一次全量重建。
+                AddVisualsFor(added);
                 LayoutVisuals();
                 // 切桌面这一轮（不管是不是 instant 调用）一律"一次性替换"：
                 // 逐条淡出会让每个图标各触发一次重建，用户看到的是"图标一个一个变少"。
@@ -1439,6 +1445,10 @@ public partial class DockWindow : Window
                 foreach (var r in removed) FadeOutAndRemove(r);
                 return;
             }
+
+            // 运行点（白点）由场景里的 Running 字段决定：条目结构没变时也要把新状态推给
+            // 渲染线程，否则应用退出后白点会一直亮着（用户看到"退出了白点还在"）。
+            if (runningChanged) PublishScene();
 
             // 安全网：某段动画中断会让那个窗口的系统过渡一直停在关闭状态，
             // 表现成"它以后最大化/还原没有动画、直接闪一下变"——不能让 Dock 留下这种影响。
@@ -1774,12 +1784,66 @@ public partial class DockWindow : Window
         if (_pendingRemove.Count == 0) return;
         var names = string.Join("/", _pendingRemove.Select(e => e.Name));
         foreach (var e in _pendingRemove) _entries.Remove(e);
+        // 只摘掉这几个图标：整排 RebuildVisuals 会清掉全部图标纹理再逐个重传，
+        // 用户看到的是"应用图标一消失，整个 Dock 刷新一下"。
+        RemoveVisualsFor(_pendingRemove);
         _pendingRemove.Clear();
         RunLog.AppendFly($"dock: -(批量收拢/淡出) {names}");
         // 幸存图标别瞬间合拢：先抓当前视觉位置，新场景到位后从这里 200ms ease-out 滑到新槽位
         _gpu?.PreCaptureSettle();
-        RebuildVisuals();
         LayoutVisuals();
+    }
+
+    /// <summary>
+    /// 增量添加图标：只给新条目建视觉对象、只上传它自己的纹理，其余图标的纹理和动画状态原样不动。
+    /// 整排 RebuildVisuals 会先把所有图标纹理清掉再逐个重传，视觉上就是"整个 Dock 刷新、图标逐个弹出"。
+    /// </summary>
+    private void AddVisualsFor(IReadOnlyList<DockEntry> added)
+    {
+        if (added.Count == 0) return;
+        // 尺寸还没算好（-1 是"待 EnsureMetrics 重算"的哨兵）时不能建图标：交给它之后的全量重建
+        if (_iconSize <= 0) { RebuildVisuals(); return; }
+        var gpu = _gpu;
+        foreach (var entry in added)
+        {
+            if (_visuals.Any(v => ReferenceEquals(v.Entry, entry))) continue;
+            _visuals.Add(new IconVisual { Entry = entry });
+            if (entry.IsTrash) continue;
+            var src = PrepareIcon(entry.Icon);
+            if (gpu != null && src is BitmapSource bmp) gpu.UploadTexture(GpuKeyFor(entry), bmp);
+        }
+        SyncVisualOrder();
+    }
+
+    /// <summary>
+    /// 让 _visuals 与 _entries 同序（LayoutVisualsCore 按下标算槽位）。只调整列表顺序，
+    /// 不新建视觉对象，已显示图标的纹理和动画状态都不受影响。
+    /// </summary>
+    private void SyncVisualOrder()
+    {
+        var order = new Dictionary<DockEntry, int>(_entries.Count);
+        for (var i = 0; i < _entries.Count; i++) order[_entries[i]] = i;
+        _visuals.RemoveAll(v => !order.ContainsKey(v.Entry));
+        _visuals.Sort((a, b) => order[a.Entry].CompareTo(order[b.Entry]));
+    }
+
+    /// <summary>
+    /// 增量移除图标：只摘掉这些条目的视觉对象和私有纹理，其余图标原样不动。
+    /// 整排 RebuildVisuals 会先清掉全部图标纹理再逐个重传，用户看到的是"图标一消失，整个 Dock 刷新一下"。
+    /// 调用前这些条目应已从 _entries 移除。
+    /// </summary>
+    private void RemoveVisualsFor(IEnumerable<DockEntry> gone)
+    {
+        var gpu = _gpu;
+        foreach (var e in gone)
+        {
+            if (!_gpuKeys.TryGetValue(e, out var key)) continue;
+            gpu?.DropTexture(key);
+            gpu?.DropTexture(key + 500000);    // 角标纹理（BadgeKeyFor）
+            _gpuKeys.Remove(e);
+            _badgeTex.Remove(e);
+        }
+        SyncVisualOrder();   // 按 _entries 重排，顺带摘掉已不在列表里的视觉对象
     }
 
     private void RebuildVisuals()
@@ -3408,7 +3472,7 @@ public partial class DockWindow : Window
         entry.Dynamic = false;
         SavePinned();
 
-        RebuildVisuals();
+        SyncVisualOrder();      // 重排只调顺序，不重传纹理（整排重建会让图标闪一下）
         LayoutVisuals();        // UpdateScene 消费 settle 快照，图标从旧位置滑到新槽位（200ms ease-out，渲染线程跑）
         _dragSettleUntil = _clock.Elapsed.TotalMilliseconds + 260;
 
@@ -3445,7 +3509,7 @@ public partial class DockWindow : Window
             if (entry.Pinned) SavePinned();
             else if (!string.IsNullOrEmpty(entry.ExePath)) _hiddenExe.Add(entry.ExePath);
         }
-        RebuildVisuals();
+        RemoveVisualsFor(new[] { entry });   // 只摘掉这一个，其余图标原样不动
         LayoutVisuals();
         _mouseX = null;
         _gpu?.SetMouse(null);
@@ -3734,7 +3798,12 @@ public partial class DockWindow : Window
         }
         gpu.QuitPulse(GpuKeyFor(entry), () =>
         {
-            // 应用真的退掉后条目会被刷新移除；固定项在场景重建时恢复原样
+            // 应用真的退掉后动态条目会被 RefreshRunning 移除，场景重建顺手带走视觉状态；
+            // 固定项（Pinned）条目保留、场景不重建，必须显式复位 —— 否则它会永远停在
+            // 0.12 缩放 / 0.05 透明度上（用户看到"Dock 那格空了，重开应用也不回来"）。
+            var still = _entries.Contains(entry);
+            RunLog.AppendFly($"quit: pulse done {entry.Name} inDock={still} pinned={entry.Pinned} dynamic={entry.Dynamic}");
+            if (still) gpu.ResetPulse(GpuKeyFor(entry));
             Dispatcher.BeginInvoke(() => RefreshRunning(), DispatcherPriority.Background);
         });
     }
