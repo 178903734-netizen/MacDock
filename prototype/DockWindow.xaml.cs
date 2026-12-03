@@ -65,6 +65,8 @@ public partial class DockWindow : Window
     private readonly Dictionary<string, long> _exeSeenOrder = new(StringComparer.OrdinalIgnoreCase);
     private long _exeSeq;
     private readonly List<DockEntry> _fadingOut = new();
+    // 桌面切换收拢中的图标（正在"往当中缩没"，结算列表时不要再碰它们）
+    private readonly List<DockEntry> _collapsing = new();
     // 多久没看到窗口就算应用退出（按时间，不按刷新次数）：700ms 足够跨过标题为空/改尺寸这类抖动，
     // 又不会像"3 个刷新周期"那样随兜底轮询周期一起漂。
     private const double MissingGraceMs = 700;
@@ -81,26 +83,23 @@ public partial class DockWindow : Window
     private bool _desktopScanWasEmpty;
     // 名额满被挤出去的 exe：它的窗口还在时不再抢名额回来（否则每轮来回挤，图标一直抖）。
     private readonly HashSet<string> _evictedExe = new(StringComparer.OrdinalIgnoreCase);
-    private bool _renderingHooked;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
-    /// <summary>渲染循环守护：只兜"该动却没帧"和"悬停状态和真实光标不一致"这两种失同步（见 WaveWatchdog）。</summary>
+    /// <summary>渲染循环守护（GPU 版）：只兜"悬停状态和真实光标不一致"这一种失同步。</summary>
     private DispatcherTimer? _waveWatchdog;
     private int _waveWatchdogFixes;          // 本次启动累计纠正次数（fps.log 每秒行里带一眼）
 
-    private double _lastFrame;
     private double? _mouseX;
-    private double _hover, _hoverVel;        // 放大"量" 0..1（临界阻尼弹簧）：进入/离开 Dock 时整体缓入缓出
-    private double _cursorX;                 // 平滑后的光标 X（窗口坐标）
-    private bool _hoverActive;
-    private double _barBaseLeft, _barBaseRight;   // 静止时底座左右边界（窗口坐标）
-    private double _bgDpi = 1;
-    private int _bgCapPx, _bgLeftPx = int.MinValue, _bgRightPx = int.MinValue;
-    private int _fpsFrames;
-    private double _fpsMark;
-    private double _fpsLast;
-    private double _costSum;
-    private double _dtMax;
+    private double _barBaseLeft, _barBaseRight;   // 静止时底座左右边界（窗口坐标，DIP）
     private IntPtr _hwnd;
+
+    // ---- GPU 渲染层（DCompDockLayer）：波浪/弹跳/淡入/拖拽/废纸篓动画全在它里面跑，
+    //      WPF 窗口只剩输入宿主（内容为空 → 没有 WPF 渲染回调，软件渲染成本归零）----
+    private DCompDockLayer? _gpu;
+    private bool _gpuTried;
+    private readonly Dictionary<DockEntry, int> _gpuKeys = new();   // 条目 → 稳定纹理 key（>=1000）
+    private int _gpuKeySeq = 1000;
+    // 角标位图缓存：上次渲染的计数（变了才重渲 + 上传 GPU）
+    private readonly Dictionary<DockEntry, (int Count, int TexW)> _badgeTex = new();
     private IntPtr _winEventHook;
     private IntPtr _alertHook;
     private Native.WinEventProc? _alertProc;
@@ -121,14 +120,10 @@ public partial class DockWindow : Window
     private bool _dcompFlyTried;
     private int _fsW, _fsH;
     private double _lastTipX = -9999, _lastTipY = -9999;
-    private double _lastRender;
-    private bool _movingNow;
-    private bool _wasMoving;                 // 上一帧是否在动（只按"动画进行中"的间隔算卡顿）
     private string? _tipWant;                // 光标此刻最近的图标名（气泡的"目标"：稳定一小会儿才真正显示）
     private double _tipWantSince;
     private double _tipProbeX = double.NaN;
-    private bool _tipPending;                // 气泡正在等光标停稳/波浪收敛：此时不能停帧
-    private int _hitchCount;                 // 本秒内渲染帧间隔 >25ms 的次数（fps.log 里的 hitches）
+    private bool _tipPending;                // 气泡正在等光标停稳/波浪收敛（hitch 归因字段 + UI 泵保持节奏用）
     private System.Windows.Threading.Dispatcher? _hookDispatcher;   // 鼠标钩子所在线程的 Dispatcher
 
     // ---- 多窗口预览（悬停图标弹出各窗口的标题 + 缩略图）----
@@ -185,31 +180,21 @@ public partial class DockWindow : Window
     private sealed class IconVisual
     {
         public required DockEntry Entry { get; init; }
-        public required Border Host { get; init; }
-        public required ScaleTransform Scale { get; init; }
-        public required TranslateTransform Move { get; init; }
-        public required Border Dot { get; init; }
-        public required TranslateTransform DotMove { get; init; }
         public double BaseCenter;
+        /// <summary>由 PullRenderState() 从渲染线程发布的值刷新（HitIndex/气泡/替身落点读）。</summary>
         public double CurScale = 1;
         public double CurOffset;
-        public double WrittenScale = 1, WrittenOffset;   // 上一次真正写进 Transform 的值（只在变了才写，静止时零开销）
         public double CurTop;
-        public double DragShift, DragShiftVel;            // 拖拽排序时邻居让位的偏移（弹簧收敛）
-        /// <summary>废纸篓专用的可见部件（开盖/挤压/涟漪）；普通图标为 null。</summary>
-        public TrashParts? Trash;
-        /// <summary>右上角未读角标（红色计数，iPhone 那种）；默认藏着，来消息才亮。</summary>
-        public Border? Badge;
-        public TextBlock? BadgeText;
-        public ScaleTransform? BadgeScale;
-        /// <summary>图标控件本体：图标晚到时就地换 Source（不重建整排，避免"图标重新出现"的跳动）。</summary>
-        public Image? Glyph;
+        public double DragShift, DragShiftVel;            // 保留字段名：拖拽相关旧读点不再使用，避免误删语义
     }
 
-    /// <summary>废纸篓的可见部件：盖子（可绕左侧铰链转开）+ 桶身（可挤压）+ 投放涟漪。</summary>
+    /// <summary>废纸篓的可见部件（渲染成三张纹理上传 GPU：桶身 / 盖子 / 涟漪）。</summary>
     private sealed class TrashParts
     {
         public required UIElement Root;
+        public required UIElement Art;      // 挂 BodyRoot/LidRoot 的 24 单位画布（烘焙前要从它上面摘零件）
+        public required UIElement BodyRoot;
+        public required UIElement LidRoot;
         public required RotateTransform LidRotate;
         public required ScaleTransform BodyScale;
         public required Shapes.Ellipse Ring;
@@ -220,7 +205,6 @@ public partial class DockWindow : Window
     public DockWindow()
     {
         InitializeComponent();
-        _fpsMark = 0;
         SourceInitialized += (_, _) =>
         {
             _hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
@@ -256,6 +240,7 @@ public partial class DockWindow : Window
         _preview.CloseRequested += OnPreviewCloseRequested;
         FlyLayer.EnsureHost();   // 切片版兜底，预热避免首次卡顿
         EnsureDCompFly();        // DComp 替身层（主用）
+        EnsureGpuLayer();        // Dock 本体的 GPU 渲染层（波浪/图标/底座全部走 DComp）
         BuildFromScratch();
         RebuildVisuals();
         PlaceAtScreenBottom();
@@ -332,9 +317,9 @@ public partial class DockWindow : Window
         VirtualDesktop.BeforeFollow = null;
         _refreshTimer.Stop();
         _waveWatchdog?.Stop();
+        _uiPump?.Stop();
         _fullScreenTimer?.Stop();
-        CompositionTarget.Rendering -= OnFrame;
-        _renderingHooked = false;
+        try { _gpu?.Dispose(); _gpu = null; } catch { }
         try { _tipWindow?.Close(); } catch { }
         try { _preview?.Close(); } catch { }
         _previewTrackTimer?.Stop();
@@ -375,11 +360,10 @@ public partial class DockWindow : Window
         return b;
     }
 
-    /// <summary>只换配色时把已有小圆点原地刷一遍（不重建图标，不闪）。</summary>
+    /// <summary>只换配色时把底座/小圆点纹理重烘上传（BuildBarBackground 里含小圆点颜色）。</summary>
     private void ApplyIndicatorBrush()
     {
-        var brush = MakeIndicatorBrush();
-        foreach (var v in _visuals) v.Dot.Background = brush;
+        BuildBarBackground();
     }
 
     private void ReadSettingsIntoFields()
@@ -432,8 +416,7 @@ public partial class DockWindow : Window
             }
             else
             {
-                ApplyIndicatorBrush();        // 只换配色：运行小圆点就地刷色，不必重建图标
-                BuildBarBackground();
+                BuildBarBackground();        // 底座/小圆点纹理按新配色重烘（小圆点颜色包含在内）
                 LayoutVisuals();
             }
             _indicatorStyle = IndicatorStyleKey;
@@ -1271,6 +1254,9 @@ public partial class DockWindow : Window
         {
             if (_launchpad is { IsVisible: true }) return;                      // 启动台盖着屏，抓到的是它自己
             if (_dragging || _dragArmed || _busyRestoring || _busyMinAnim) return;  // 动画中画面不是"桌面"
+            // 光标在 Dock 上/附近也跳过：4K BitBlt 走的是 DWM 合成管线，和波浪的 vsync 渲染撞车
+            // 就是"总是卡一下"的来源（18:15:09 实测一次抓屏 = maxGap 117ms + 3 个 hitch）。
+            if (_mouseX != null || CursorOverDock(out _)) return;
             var (x, y, w, h) = PrimaryMonitorRectPx();
             LaunchpadWindow.PrewarmBackdrop(x, y, w, h);
         };
@@ -1303,7 +1289,7 @@ public partial class DockWindow : Window
             // 但屏幕 BitBlt 要让 DWM 现出一份桌面拷贝，期间整个桌面的合成都会被拖住——
             // 每 1.5s 一次，正好撞上悬停 Dock 时的波浪动画，就是那种"隔一会儿卡一下"。
             // 所以只在 Dock 完全空闲（没悬停、没任何动画）时才抓；悬停期间跳过，下一个空闲周期补上。
-            var allowSnapshot = _mouseX == null && _hover < 0.001 && !_movingNow
+            var allowSnapshot = _mouseX == null && !(_gpu?.State.Moving ?? false)
                                 && !_animLayerBusy && !_busyMinAnim && !_busyRestoring;
             var cached = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
             var sw = Stopwatch.StartNew();
@@ -1342,7 +1328,7 @@ public partial class DockWindow : Window
             var nowMs = _clock.Elapsed.TotalMilliseconds;
             foreach (var e in _entries)
             {
-                if (_fadingOut.Contains(e) || _pendingRemove.Contains(e)) continue;   // 正在淡出/待删：不再更新
+                if (_fadingOut.Contains(e) || _pendingRemove.Contains(e) || _collapsing.Contains(e)) continue;   // 正在淡出/收拢/待删：不再更新
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -1393,6 +1379,7 @@ public partial class DockWindow : Window
             _desktopSweep = false;
             var removed = _entries
                 .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !_pendingRemove.Contains(x) &&
+                            !_collapsing.Contains(x) &&      // 收拢动画自己会收尾：这里再删会让它瞬间弹走
                             !x.Running && (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
                 .ToList();
 
@@ -1406,9 +1393,8 @@ public partial class DockWindow : Window
                 return;
             }
 
-            // 运行小点：这一轮先按最新状态刷一遍（事件驱动后每轮都是"刚有变化"，不做无谓的整排重画）
-            foreach (var v in _visuals)
-                v.Dot.Visibility = v.Entry.Running ? Visibility.Visible : Visibility.Collapsed;
+            // 运行小点跟着 Running 状态走：场景快照里带 Running 字段，交给 PublishScene 发布
+            // （渲染线程按场景画点，这边不用逐个改可视性）。
 
             if (newGroups.Count > 0 || removed.Count > 0)
             {
@@ -1564,13 +1550,17 @@ public partial class DockWindow : Window
 
         foreach (var kv in got) if (kv.Value != null) _iconCache[kv.Key] = kv.Value;
 
+        // 图标晚到：就地换纹理上传（key 不变），不重建整排
+        var gpu = _gpu;
+        if (gpu == null) return;
         foreach (var v in _visuals)
         {
-            if (v.Glyph == null || v.Glyph.Source != null) continue;
             if (string.IsNullOrEmpty(v.Entry.ExePath)) continue;
-            if (!_iconCache.TryGetValue(v.Entry.ExePath!, out var late) || late == null) continue;
+            if (v.Entry.Icon is BitmapSource) continue;                 // 早就有图标了
+            if (!_iconCache.TryGetValue(v.Entry.ExePath!, out var late) || late is not BitmapSource bmp) continue;
             v.Entry.Icon = late;
-            v.Glyph.Source = PrepareIcon(late);
+            var src = PrepareIcon(bmp);
+            if (src is BitmapSource s) gpu.UploadTexture(GpuKeyFor(v.Entry), s);
         }
     }
 
@@ -1584,7 +1574,54 @@ public partial class DockWindow : Window
         _desktopSweep = true;
         _desktopSwitchInstant = true;
         _instantUntilMs = _clock.Elapsed.TotalMilliseconds + 800;
+        // 预筛收拢：切换信号一到就逐个核对每个图标所属的桌面 GUID，别的桌面的图标立刻
+        // 开始"往当中收拢"退场（不等全量枚举——枚举要等 DWM 解除遮蔽，实测 570ms+，
+        // 那段时间旧图标一直裸露，等枚举成功又是瞬间弹走 = 用户看到的"闪一遍再消失"）。
+        PrecollapseForeignEntries();
         _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()), DispatcherPriority.Send);
+    }
+
+    /// <summary>
+    /// 切桌面信号一到就预筛：逐个核对 Dock 图标的窗口属于哪个桌面（只查桌面 id，不受 DWM 遮蔽影响，
+    /// 全量枚举等不到的过渡期它照样能答），别的桌面的图标立即启动"往当中收拢"退场（340ms）。
+    /// 不等全量枚举——枚举要等遮蔽解除（实测 570ms+），那段时间旧图标一直裸露，
+    /// 枚举成功那一刻又瞬间弹走，就是用户看到的"先闪一遍再消失"。
+    /// 查不到当前桌面 GUID 就整体跳过（退回枚举结算的老路径，不会误删）。
+    /// </summary>
+    private void PrecollapseForeignEntries()
+    {
+        if (_exiting || !IsLoaded) return;
+        // 只用"本次切换已确认"的目标桌面（注册表已更新且和旧桌面不同）。没确认时绝不能拿
+        // 旧 GUID 筛——那会把新桌面的图标误收掉；此时退回枚举结算的老路径（慢但不会错）。
+        if (!VirtualDesktop.TryGetSwitchTargetDesktop(out var cur)) return;
+        var gpu = _gpu;
+        if (gpu == null) return;
+
+        var targets = new List<DockEntry>();
+        foreach (var e in _entries)
+        {
+            if (!e.Dynamic || e.Pinned || _collapsing.Contains(e) || _fadingOut.Contains(e)) continue;
+            if (e.Windows.Count == 0) continue;
+            // 同一应用在两个桌面都开了窗：只要有一个窗口在新桌面就保留（只收"整个应用都搬走了"的）
+            var anyHere = false;
+            foreach (var w in e.Windows)
+                if (VirtualDesktop.IsWindowOnDesktopId(w.Hwnd, cur)) { anyHere = true; break; }
+            if (!anyHere) targets.Add(e);
+        }
+        if (targets.Count == 0) return;
+
+        RunLog.AppendFly($"dock: 预筛收拢 {targets.Count} 个别桌面图标 (vdesk {cur.ToString("N").Substring(0, 8)})");
+        foreach (var e in targets)
+        {
+            _collapsing.Add(e);
+            gpu.CollapseToCenter(GpuKeyFor(e), () =>
+            {
+                _collapsing.Remove(e);
+                _pendingRemove.Add(e);
+                // 排到同一拍统一处理：这一批收拢完的图标一次性撤，幸存图标一起平滑滑位
+                FlushPendingRemoves();
+            });
+        }
     }
 
     /// <summary>
@@ -1600,6 +1637,8 @@ public partial class DockWindow : Window
         // 切桌面后 800ms 内：所有刷新都按"一次性替换"处理（含 follow-up 的补扫），
         // 否则补扫时新增的图标会走淡入，观感就是"图标重新加载"。
         _instantUntilMs = _clock.Elapsed.TotalMilliseconds + 800;
+        // 同一个切换信号：能确认到新桌面 GUID 就先把别桌面图标收拢起来（不等枚举）
+        PrecollapseForeignEntries();
         _ = Dispatcher.BeginInvoke(new Action(() => _ = ApplyDesktopSwitchAsync()),
             DispatcherPriority.Send);
     }
@@ -1672,19 +1711,8 @@ public partial class DockWindow : Window
     /// <summary>新出现的动态图标淡入（整排不动，只有它自己从透明长出来）。</summary>
     private void FadeInEntry(DockEntry entry)
     {
-        var v = _visuals.FirstOrDefault(x => x.Entry == entry);
-        if (v == null) return;
-        v.Host.Opacity = 0;
-        var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
-        {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-        };
-        anim.Completed += (_, _) =>
-        {
-            v.Host.BeginAnimation(OpacityProperty, null);
-            v.Host.Opacity = 1;
-        };
-        v.Host.BeginAnimation(OpacityProperty, anim);
+        if (_visuals.All(x => x.Entry != entry)) return;
+        _gpu?.FadeIn(GpuKeyFor(entry));
     }
 
     /// <summary>
@@ -1703,16 +1731,22 @@ public partial class DockWindow : Window
             _entries.Remove(entry);
             return;
         }
-        v.Dot.Visibility = Visibility.Collapsed;
-        var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(160));
-        anim.Completed += (_, _) =>
+        var gpu = _gpu;
+        if (gpu == null)
+        {
+            // GPU 层不可用（理论上不会）：直接走删除，不留半透明残影
+            _fadingOut.Remove(entry);
+            _pendingRemove.Add(entry);
+            FlushPendingRemoves();
+            return;
+        }
+        gpu.FadeOutRemove(GpuKeyFor(entry), () =>
         {
             _fadingOut.Remove(entry);
             _pendingRemove.Add(entry);
             // 排到同一拍统一处理：这一批淡出完的图标一次性消失
             FlushPendingRemoves();
-        };
-        v.Host.BeginAnimation(OpacityProperty, anim);
+        });
     }
 
     private DispatcherTimer? _removeSweep;
@@ -1741,119 +1775,89 @@ public partial class DockWindow : Window
         var names = string.Join("/", _pendingRemove.Select(e => e.Name));
         foreach (var e in _pendingRemove) _entries.Remove(e);
         _pendingRemove.Clear();
-        RunLog.AppendFly($"dock: -(批量淡出) {names}");
+        RunLog.AppendFly($"dock: -(批量收拢/淡出) {names}");
+        // 幸存图标别瞬间合拢：先抓当前视觉位置，新场景到位后从这里 200ms ease-out 滑到新槽位
+        _gpu?.PreCaptureSettle();
         RebuildVisuals();
         LayoutVisuals();
     }
 
     private void RebuildVisuals()
     {
-        IconCanvas.Children.Clear();
         _visuals.Clear();
-        // 尺寸还没算好（-1 是"待 EnsureMetrics 重算"的哨兵）时不能建图标：
-        // Image.Width 不接受负数，抛出去会留下一个空 Dock。
+        // 尺寸还没算好（-1 是"待 EnsureMetrics 重算"的哨兵）时不能建图标。
         if (_iconSize <= 0) return;
+
+        var gpu = _gpu;
+        gpu?.ClearItemTextures();
+        var dpi = ScreenDpi;
 
         foreach (var entry in _entries)
         {
-            var scale = new ScaleTransform(1, 1);
-            var move = new TranslateTransform(0, 0);
-            var group = new TransformGroup();
-            group.Children.Add(scale);
-            group.Children.Add(move);
-
-            var icon = new Image
-            {
-                Source = PrepareIcon(entry.Icon),
-                Width = _iconSize,
-                Height = _iconSize,
-                Stretch = Stretch.Uniform,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.Linear);
-
-            // 运行指示点：单独挂在 Canvas 上、位于图标下方的条内空白处（macOS 是画在 Dock 条上，不压图标）
-            // 它要跟着自己的图标走，所以单独挂一个 TranslateTransform，每帧同步图标的水平偏移。
-            var dotMove = new TranslateTransform(0, 0);
-            var dot = new Border
-            {
-                RenderTransform = dotMove,
-                Width = 3,
-                Height = 3,
-                CornerRadius = new CornerRadius(1.5),
-                Background = MakeIndicatorBrush(),
-                IsHitTestVisible = false,
-                Visibility = entry.Running ? Visibility.Visible : Visibility.Collapsed
-            };
-            IconCanvas.Children.Add(dot);
-
-            var content = new Grid();
-            TrashParts? trash = null;
-            if (entry.IsTrash)
-            {
-                trash = BuildTrashVisual(_iconSize);
-                content.Children.Add(trash.Root);
-            }
-            else
-            {
-                content.Children.Add(icon);
-            }
-
-            // 未读角标（iPhone 那种）：红色胶囊 + 白字，贴在图标右上角并往外探出一点点。
-            // 挂在 content 里，所以波浪放大、弹跳时都跟图标一起动（和 macOS 的徽标行为一致）。
-            var badgeText = new TextBlock
-            {
-                FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-            };
-            var badgeScale = new ScaleTransform(1, 1);
-            var badge = new Border
-            {
-                Height = 18, MinWidth = 18,
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(5, 0, 5, 0),
-                Background = new SolidColorBrush(Color.FromRgb(0xFF, 0x3B, 0x30)),
-                Child = badgeText,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, -5, -5, 0),
-                RenderTransform = badgeScale,
-                RenderTransformOrigin = new Point(0.5, 0.5),
-                Visibility = Visibility.Collapsed,
-                IsHitTestVisible = false,
-            };
-            badge.Effect = new System.Windows.Media.Effects.DropShadowEffect
-            {
-                BlurRadius = 5, ShadowDepth = 1.2, Direction = 270, Opacity = 0.35, Color = Colors.Black,
-            };
-            content.Children.Add(badge);
-
-            var host = new Border
-            {
-                Width = _iconSize,
-                Height = _iconSize,
-                Child = content,
-                Background = Brushes.Transparent,
-                RenderTransform = group,
-                RenderTransformOrigin = new Point(0.5, 1)
-            };
-            IconCanvas.Children.Add(host);
-            _visuals.Add(new IconVisual
-            {
-                Entry = entry,
-                Host = host,
-                Scale = scale,
-                Move = move,
-                Dot = dot,
-                DotMove = dotMove,
-                Trash = trash,
-                Badge = badge,
-                BadgeText = badgeText,
-                BadgeScale = badgeScale,
-                Glyph = icon,
-            });
+            _visuals.Add(new IconVisual { Entry = entry });
+            if (entry.IsTrash) continue;   // 废纸篓不走图标纹理，走桶身/盖子/涟漪三件
+            var src = PrepareIcon(entry.Icon);
+            if (gpu != null && src is BitmapSource bmp) gpu.UploadTexture(GpuKeyFor(entry), bmp);
         }
+
+        // 废纸篓三件纹理：跟图标尺寸走（EnsureMetrics 改了尺寸就会走到这里重烘）
+        if (gpu != null)
+        {
+            var px = (int)Math.Ceiling(_iconSize * _peakScale * dpi);
+            var parts = BuildTrashVisual(24);
+            // 桶身/盖子是 24 单位的裸 Canvas：UploadElementTexture 只会 Measure/Arrange，Canvas
+            // 不会自己长大，24 单位的矢量只占 px 位图的左上角 ~26% —— 垃圾桶显得特别小的根因。
+            // 各套一层 Viewbox 铺满再烘；这个 parts 实例只用于烘焙（Root 树没人用），
+            // 先把 body/lid 从 art Canvas 摘下来，否则 Viewbox.Child 会报"已是另一个元素的子元素"。
+            var art = (System.Windows.Controls.Canvas)parts.Art;
+            art.Children.Remove(parts.BodyRoot);
+            art.Children.Remove(parts.LidRoot);
+            UploadElementTexture(gpu, DCompDockLayer.TexTrashBody, FullBleed(parts.BodyRoot, px), px);
+            UploadElementTexture(gpu, DCompDockLayer.TexTrashLid, FullBleed(parts.LidRoot, px), px);
+            // 涟漪：单独渲一个白色圆环（parts.Ring 平时 Opacity=0，渲出来是空图）
+            var ring = new Shapes.Ellipse
+            {
+                Width = 24, Height = 24,
+                Stroke = Brushes.White, StrokeThickness = 1.6,
+            };
+            UploadElementTexture(gpu, DCompDockLayer.TexTrashRing, FullBleed(ring, px), Math.Max(8, px));
+        }
+    }
+
+    /// <summary>把固定 DIP 尺寸的矢量元素铺满 px 见方的位图（裸 Canvas/Shape 不会随 Measure 长大）。</summary>
+    private static Viewbox FullBleed(UIElement art, int px)
+        => new() { Width = px, Height = px, Child = art, Stretch = Stretch.Uniform };
+
+    /// <summary>把一个 WPF 元素按指定像素边长烘成位图并上传 GPU（key 重复=换内容）。</summary>
+    private static void UploadElementTexture(DCompDockLayer gpu, int key, UIElement el, int px)
+        => UploadElementTexture(gpu, key, el, px, px);
+
+    private static void UploadElementTexture(DCompDockLayer gpu, int key, UIElement el, int wPx, int hPx)
+    {
+        try
+        {
+            wPx = Math.Max(8, wPx);
+            hPx = Math.Max(8, hPx);
+            el.Measure(new Size(wPx, hPx));
+            el.Arrange(new Rect(0, 0, wPx, hPx));
+            var rtb = new RenderTargetBitmap(wPx, hPx, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(el);
+            rtb.Freeze();
+            gpu.UploadTexture(key, rtb);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"docklayer: element tex {key} failed {ex.Message}");
+        }
+    }
+
+    /// <summary>条目 → 稳定纹理 key（图标私有，重建时清理）。同一 exe 反复增删共用一个 key。</summary>
+    private int GpuKeyFor(DockEntry entry)
+    {
+        if (_gpuKeys.TryGetValue(entry, out var k)) return k;
+        k = _gpuKeySeq++;
+        _gpuKeys[entry] = k;
+        return k;
     }
 
     private bool _layingOut;
@@ -1909,8 +1913,6 @@ public partial class DockWindow : Window
             if (!_sliding && !_hiddenForFullscreen && !_parkedForTaskbar) PlaceAtScreenBottom();
         }
 
-        IconCanvas.Width = newWidth;
-        IconCanvas.Height = BarHeight;
         _barBaseLeft = side;
         _barBaseRight = side + barWidth;
         BuildBarBackground();
@@ -1919,25 +1921,124 @@ public partial class DockWindow : Window
         {
             var v = _visuals[i];
             var left = side + BarPad + i * _slot + (trashIndex >= 0 && i >= trashIndex ? TrashGap : 0);
-            Canvas.SetLeft(v.Host, left);
-            Canvas.SetTop(v.Host, (BarHeight - _iconSize) / 2);
             v.BaseCenter = left + _iconSize / 2;
             v.CurTop = (BarHeight - _iconSize) / 2;
-            Canvas.SetLeft(v.Dot, v.BaseCenter - 1.5);
-            Canvas.SetTop(v.Dot, v.CurTop + _iconSize + 2);
-            v.Scale.ScaleX = v.Scale.ScaleY = 1;
-            v.Move.X = 0;
-            v.DotMove.X = 0;
-            v.CurScale = 1;
-            v.CurOffset = 0;
-            v.WrittenScale = 1;
-            v.WrittenOffset = 0;
-            v.DragShift = 0;
-            v.DragShiftVel = 0;
         }
-        ApplyWave();     // 鼠标正悬停在 Dock 上时（比如刚好有应用启动/退出），立刻按当前放大量重排，不闪一下回原样
+        PublishScene();     // 悬停中重建/改设置：渲染线程按当前光标重算波浪，不闪回原样
         WriteRunLog();
     }
+
+    // ---------------- 场景快照 → GPU 渲染层 ----------------
+
+    /// <summary>
+    /// 把当前的布局/尺寸/底座/角标整份推给渲染线程。结构变化（重建/设置/增删/角标/换图）都会先改
+    /// 本地状态再调这里，渲染线程永远拿到一份完整快照，不需要逐属性同步。
+    /// </summary>
+    private void PublishScene()
+    {
+        var gpu = _gpu;
+        if (gpu == null) return;
+        var dpi = ScreenDpi;
+        var trashIndex = TrashVisualIndex();
+
+        var scene = new DockScene
+        {
+            Dpi = dpi,
+            IconSizePx = _iconSize * dpi,
+            SlotPx = _slot * dpi,
+            GapPx = _gap * dpi,
+            PeakScale = _peakScale,
+            InfluencePx = Influence * dpi,
+            BarLeftPx = (int)Math.Round(_barBaseLeft * dpi),
+            BarRightPx = (int)Math.Round(_barBaseRight * dpi),
+            BarTopPx = (Height - BarBottomMargin - BarHeight) * dpi,
+            BarHeightPx = BarHeight * dpi,
+            BarCapPx = BarCapDip * dpi,
+            BarPadPx = BarPad * dpi,
+            BarImageMode = AppSettings.Current.HasImage,
+            BarLeftTexKey = DCompDockLayer.TexBarLeft,
+            BarMidTexKey = DCompDockLayer.TexBarMid,
+            BarRightTexKey = DCompDockLayer.TexBarRight,
+            BarImageTexKey = DCompDockLayer.TexBarImage,
+            DotTexKey = DCompDockLayer.TexDot,
+        };
+
+        var items = new DockSceneItem[_visuals.Count];
+        for (var i = 0; i < _visuals.Count; i++)
+        {
+            var v = _visuals[i];
+            var item = new DockSceneItem
+            {
+                Key = GpuKeyFor(v.Entry),
+                BaseCenterPx = v.BaseCenter * dpi,
+                IsTrash = v.Entry.IsTrash,
+                Running = v.Entry.Running,
+                IconTexKey = v.Entry.IsTrash ? -1 : GpuKeyFor(v.Entry),
+                Badge = BadgeOf(v.Entry),
+            };
+            // 角标位图：计数变了才重渲上传（渲染线程只拿 key + 像素宽）
+            if (item.Badge > 0)
+            {
+                var cacheOk = _badgeTex.TryGetValue(v.Entry, out var prev) && prev.Count == item.Badge;
+                if (!cacheOk)
+                {
+                    var (bmp, wPx) = RenderBadge(item.Badge, dpi);
+                    if (bmp != null)
+                    {
+                        gpu.UploadTexture(BadgeKeyFor(v.Entry), bmp);
+                        _badgeTex[v.Entry] = (item.Badge, wPx);
+                        cacheOk = true;
+                    }
+                }
+                if (cacheOk)
+                {
+                    item.BadgeTexKey = BadgeKeyFor(v.Entry);
+                    item.BadgeTexW = _badgeTex[v.Entry].TexW;
+                }
+            }
+            items[i] = item;
+        }
+        scene.Items = items;
+        gpu.UpdateScene(scene);
+    }
+
+    /// <summary>角标位图（红色胶囊 + 白字，贴右上角）。返回 位图 和像素宽。</summary>
+    private static (BitmapSource?, int) RenderBadge(int count, double dpi)
+    {
+        try
+        {
+            var text = count > 99 ? "99+" : count.ToString();
+            var badge = new Border
+            {
+                Height = 18, MinWidth = 18,
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(5, 0, 5, 0),
+                Background = new SolidColorBrush(Color.FromRgb(0xFF, 0x3B, 0x30)),
+                Child = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            badge.Measure(new Size(double.PositiveInfinity, 18));
+            badge.Arrange(new Rect(0, 0, Math.Max(18, badge.DesiredSize.Width), 18));
+            var wPx = (int)Math.Ceiling(Math.Max(18, badge.DesiredSize.Width) * dpi);
+            var hPx = (int)Math.Ceiling(18 * dpi);
+            var rtb = new RenderTargetBitmap(wPx, hPx, 96 * dpi, 96 * dpi, PixelFormats.Pbgra32);
+            rtb.Render(badge);
+            rtb.Freeze();
+            return (rtb, wPx);
+        }
+        catch
+        {
+            return (null, 0);
+        }
+    }
+
+    /// <summary>角标纹理 key：图标私有（>=1000），但和图标本体分开，换图标不换角标。</summary>
+    private int BadgeKeyFor(DockEntry entry) => GpuKeyFor(entry) + 500000;
+
 
     // ---------------- 废纸篓（Dock 右侧常驻） ----------------
 
@@ -2094,6 +2195,9 @@ public partial class DockWindow : Window
         return new TrashParts
         {
             Root = root,
+            Art = art,
+            BodyRoot = body,
+            LidRoot = lid,
             LidRotate = lidRotate,
             BodyScale = bodyScale,
             Ring = ring,
@@ -2101,50 +2205,22 @@ public partial class DockWindow : Window
         };
     }
 
-    /// <summary>拖文件悬停到废纸篓上时掀盖（离开就合上）。</summary>
+    // GPU 渲染层的盖子状态镜像（去重用：同样的开/合不重复触发动画）
+    private bool _trashOpen;
+
+    /// <summary>拖文件悬停到废纸篓上时掀盖（离开就合上）。角度动画在 GPU 渲染线程里跑。</summary>
     private void SetTrashOpen(bool open)
     {
-        var parts = _visuals.FirstOrDefault(v => v.Entry.IsTrash)?.Trash;
-        if (parts == null || parts.Open == open) return;
-        parts.Open = open;
-        parts.LidRotate.BeginAnimation(RotateTransform.AngleProperty,
-            new DoubleAnimation(open ? -17 : 0, TimeSpan.FromMilliseconds(open ? 150 : 210))
-            {
-                EasingFunction = new CubicEase { EasingMode = open ? EasingMode.EaseOut : EasingMode.EaseInOut },
-            });
+        if (_trashOpen == open) return;
+        _trashOpen = open;
+        _gpu?.TrashOpen(open);
     }
 
     /// <summary>投放动画：盖子掀一下再合上，桶身压扁再弹回，成功时再放一圈涟漪。</summary>
     private void PlayTrashDrop(bool ok)
     {
-        var parts = _visuals.FirstOrDefault(v => v.Entry.IsTrash)?.Trash;
-        if (parts == null) return;
-        parts.Open = false;
-
-        var lid = new DoubleAnimationUsingKeyFrames();
-        lid.KeyFrames.Add(new EasingDoubleKeyFrame(-22, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(90))));
-        lid.KeyFrames.Add(new EasingDoubleKeyFrame(4, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(300))));
-        lid.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(430))));
-        parts.LidRotate.BeginAnimation(RotateTransform.AngleProperty, lid);
-
-        var squash = new DoubleAnimationUsingKeyFrames();
-        squash.KeyFrames.Add(new EasingDoubleKeyFrame(0.84, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(80))));
-        squash.KeyFrames.Add(new EasingDoubleKeyFrame(1.06, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(240))));
-        squash.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(430))));
-        parts.BodyScale.BeginAnimation(ScaleTransform.ScaleYProperty, squash);
-
-        if (!ok) return;    // 失败只抖一下，不放涟漪（不要让"成功了"的观感）
-
-        var fade = new DoubleAnimation(0.7, 0, TimeSpan.FromMilliseconds(440))
-        {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
-        };
-        fade.Completed += (_, _) => parts.Ring.Opacity = 0;
-        parts.Ring.BeginAnimation(OpacityProperty, fade);
-        parts.RingScale.BeginAnimation(ScaleTransform.ScaleXProperty,
-            new DoubleAnimation(0.55, 1.75, TimeSpan.FromMilliseconds(440)) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } });
-        parts.RingScale.BeginAnimation(ScaleTransform.ScaleYProperty,
-            new DoubleAnimation(0.55, 1.75, TimeSpan.FromMilliseconds(440)) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } });
+        _trashOpen = false;
+        _gpu?.TrashDrop(ok);
     }
 
     /// <summary>拖进来的东西是否落在废纸篓上。</summary>
@@ -2255,11 +2331,17 @@ public partial class DockWindow : Window
     /// 与宽度无关（只和 DPI、高度有关），所以底座随放大变宽时：圆角原样保持，只有中段在横向拉伸；
     /// 每帧依旧只是几次图片 blit，不用重新光栅化渐变/圆角/描边。
     /// </summary>
+    /// <summary>
+    /// 把底座的圆角渐变背景预渲染成位图，切成 左圆角 / 1px 中段 / 右圆角 三块上传 GPU，
+    /// 顺带烘运行指示点。宽度无关（只和 DPI、高度有关），悬停撑宽时 GPU 只做三段 blit。
+    /// </summary>
     private void BuildBarBackground()
     {
+        var gpu = _gpu;
+        if (gpu == null) return;
         try
         {
-            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            var dpi = ScreenDpi;
             if (dpi <= 0) dpi = 1;
 
             var cfg = AppSettings.Current;
@@ -2301,27 +2383,25 @@ public partial class DockWindow : Window
             mid.Freeze();
             right.Freeze();
 
-            foreach (var (img, src, w) in new[]
-                     {
-                         (BgLeft, (BitmapSource)left, capPx / dpi),
-                         (BgMid, (BitmapSource)mid, 1 / dpi),
-                         (BgRight, (BitmapSource)right, capPx / dpi)
-                     })
+            gpu.UploadTexture(DCompDockLayer.TexBarLeft, left);
+            gpu.UploadTexture(DCompDockLayer.TexBarMid, mid);
+            gpu.UploadTexture(DCompDockLayer.TexBarRight, right);
+
+            // 运行指示点（3 DIP 圆）：浅色底座用近黑，其余用白
+            var light = IndicatorStyleKey == "light";
+            var dotD = Math.Max(3, (int)Math.Ceiling(3 * dpi));
+            var dot = new DrawingVisual();
+            using (var dc = dot.RenderOpen())
             {
-                img.Source = src;
-                img.Width = w;
-                img.Height = hDip;
-                img.SnapsToDevicePixels = true;
-                // 位置已按设备像素对齐，用最近邻：不会因为取样把圆角边缘/接缝糊开
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
-                Canvas.SetTop(img, 0);
+                var c = light ? Color.FromArgb(0xD9, 0x1D, 0x1D, 0x1F) : Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF);
+                dc.DrawEllipse(new SolidColorBrush(c), null, new Point(dotD / 2.0, dotD / 2.0), dotD / 2.0, dotD / 2.0);
             }
+            var dotBmp = new RenderTargetBitmap(dotD, dotD, 96, 96, PixelFormats.Pbgra32);
+            dotBmp.Render(dot);
+            dotBmp.Freeze();
+            gpu.UploadTexture(DCompDockLayer.TexDot, dotBmp);
 
-            _bgDpi = dpi;
-            _bgCapPx = capPx;
-            _bgLeftPx = _bgRightPx = int.MinValue;   // 强制下一次 SetBarBounds 重新摆放
-
-            ApplyBarImage(cfg, opacity);
+            ApplyBarImage(gpu, cfg, opacity, dpi);
         }
         catch
         {
@@ -2345,20 +2425,12 @@ public partial class DockWindow : Window
     }
 
     /// <summary>
-    /// 自定义背景图：整条底座用一个 ImageBrush 填满（UniformToFill，不裁变形），
-    /// 上面压一层可调的黑色遮罩保证图标可读。选图时不可用时退回三片渐变，不能画成空底座。
+    /// 自定义背景图：整条底座烘成一张位图（图 UniformToFill + 黑色遮罩 + 圆角高光描边）上传 GPU。
+    /// 选图不可用时退回三片渐变（不上传 TexBarImage，场景里 BarImageMode=false），不能画成空底座。
     /// </summary>
-    private void ApplyBarImage(AppSettings cfg, double opacity)
+    private void ApplyBarImage(DCompDockLayer gpu, AppSettings cfg, double opacity, double dpi)
     {
-        BgImageDim.Opacity = Math.Clamp(cfg.BarImageDim, 0, 0.85);
-        var useImage = cfg.HasImage;
-        if (!useImage)
-        {
-            BgImageBox.Visibility = Visibility.Collapsed;
-            foreach (var img in new[] { BgLeft, BgMid, BgRight }) img.Visibility = Visibility.Visible;
-            return;
-        }
-
+        if (!cfg.HasImage) return;
         try
         {
             var bmp = new BitmapImage();
@@ -2368,56 +2440,56 @@ public partial class DockWindow : Window
             bmp.EndInit();
             bmp.Freeze();
 
-            var brush = new ImageBrush(bmp)
-            {
-                Stretch = Stretch.UniformToFill,
-                AlignmentX = AlignmentX.Center,
-                AlignmentY = AlignmentY.Center,
-                Opacity = opacity,
-            };
-            brush.Freeze();
-            BgImageFill.Background = brush;
-        }
-        catch
-        {
-            BgImageBox.Visibility = Visibility.Collapsed;
-            foreach (var img in new[] { BgLeft, BgMid, BgRight }) img.Visibility = Visibility.Visible;
-            return;
-        }
+            var wDip = Math.Max(120, _barBaseRight - _barBaseLeft);
+            var hDip = BarHeight;
+            var wPx = (int)Math.Ceiling(wDip * dpi);
+            var hPx = (int)Math.Ceiling(hDip * dpi);
 
-        BgImageBox.Visibility = Visibility.Visible;
-        BgImageFill.Opacity = 1;
-        foreach (var img in new[] { BgLeft, BgMid, BgRight }) img.Visibility = Visibility.Collapsed;
+            // 和旧 XAML 同一套外观：图 + 遮罩 + 1px 高光描边 + 18 圆角
+            var box = new Grid
+            {
+                Width = wPx / dpi,
+                Height = hPx / dpi,
+                Clip = new RectangleGeometry(new Rect(0, 0, wPx / dpi, hPx / dpi), 18, 18),
+            };
+            var fill = new Border
+            {
+                CornerRadius = new CornerRadius(18),
+                Background = new ImageBrush(bmp)
+                {
+                    Stretch = Stretch.UniformToFill,
+                    AlignmentX = AlignmentX.Center,
+                    AlignmentY = AlignmentY.Center,
+                    Opacity = opacity,
+                },
+            };
+            var dim = new Border
+            {
+                CornerRadius = new CornerRadius(18),
+                Background = Brushes.Black,
+                Opacity = Math.Clamp(cfg.BarImageDim, 0, 0.85),
+            };
+            var stroke = new Border
+            {
+                CornerRadius = new CornerRadius(18),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x3D, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+            };
+            box.Children.Add(fill);
+            box.Children.Add(dim);
+            box.Children.Add(stroke);
+
+            UploadElementTexture(gpu, DCompDockLayer.TexBarImage, box, wPx, hPx);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("bar image failed " + ex.Message);
+        }
     }
 
     /// <summary>
-    /// 摆放底座三段。左右边界先吸附到整数设备像素：三段首尾精确相接——背景是半透明的，
-    /// 重叠 1px 会叠出一条更深的接缝，留 1px 缝会漏出桌面，所以必须对齐。
+    /// 运行期事实记录（DPI、窗口像素矩形、每个图标中心），供自动化截图脚本定位鼠标。
     /// </summary>
-    private void SetBarBounds(double left, double right)
-    {
-        if (_bgCapPx <= 0) return;
-        var dpi = _bgDpi > 0 ? _bgDpi : 1;
-        var cap = _bgCapPx;
-        var lpx = (int)Math.Round(left * dpi);
-        var rpx = (int)Math.Round(right * dpi);
-        if (rpx - lpx < 2 * cap + 1) rpx = lpx + 2 * cap + 1;
-        if (lpx == _bgLeftPx && rpx == _bgRightPx) return;
-        _bgLeftPx = lpx;
-        _bgRightPx = rpx;
-
-        Canvas.SetLeft(BgLeft, lpx / dpi);
-        Canvas.SetLeft(BgMid, (lpx + cap) / dpi);
-        BgMid.Width = (rpx - lpx - 2 * cap) / dpi;
-        Canvas.SetLeft(BgRight, (rpx - cap) / dpi);
-
-        // 自定义图片：整条一段，跟着当前底座边界走（悬停放大时横向撑开几个百分点，肉眼看不出变形）
-        Canvas.SetLeft(BgImageBox, lpx / dpi);
-        BgImageBox.Width = (rpx - lpx) / dpi;
-        BgImageBox.Height = BarHeight;
-    }
-
-    /// <summary>运行期事实记录（DPI、窗口像素矩形、每个图标中心），供自动化截图脚本定位鼠标。</summary>
     private void WriteRunLog()
     {
         try
@@ -2455,366 +2527,80 @@ public partial class DockWindow : Window
         }
     }
 
-    // ---------------- 波浪放大 ----------------
+    // ---------------- 波浪放大（GPU 渲染层） ----------------
     //
-    // 模型（连续"鱼眼"，和 macOS Dock 一致）：
-    //   把图标行看成一条橡皮带，光标处的局部放大倍数 s(u) = 1 + A·Bell(u)，u = 到光标的距离。
-    //   Bell 是余弦钟形：中心平滑（图标正下方不会有"尖角"）、边缘平滑归零。
-    //   图标位置 = 原位置 + A·∫Bell（对 u 积分，奇函数），于是：
-    //     · 光标正下方那一点永远不动，图标在光标两侧对称地被推开；
-    //     · 间距随放大等比例增长，邻居之间不会被挤到贴在一起（旧版用压缩 gap 保持总宽，最小 1.5px）；
-    //     · 总宽自然变大，底座跟着向两侧撑开，两端的图标不会戳出底座。
-    //   A = (PeakScale-1)·_hover，_hover 是 0..1 的弹簧量：鼠标进入/离开时整体缓入缓出，而不是一进来就"啪"地鼓起来。
-
-    private static double Bell(double u, double radius)
-    {
-        var a = Math.Abs(u);
-        return a >= radius ? 0 : 0.5 * (1 + Math.Cos(Math.PI * a / radius));
-    }
-
-    /// <summary>Bell 从 0 积分到 u（奇函数）。解析解：0.5·a + R/(2π)·sin(πa/R)，a=min(|u|,R)。</summary>
-    private static double BellIntegral(double u, double radius)
-    {
-        var a = Math.Min(Math.Abs(u), radius);
-        var g = 0.5 * a + radius / (2 * Math.PI) * Math.Sin(Math.PI * a / radius);
-        return u < 0 ? -g : g;
-    }
-
-    /// <summary>按当前 (_hover, _cursorX) 一次性算出所有图标的缩放/位移和底座边界，只在值变了才写属性。返回本次是否真的写过。</summary>
-    private bool ApplyWave()
-    {
-        var n = _visuals.Count;
-        if (n == 0) return false;
-
-        var amp = (_peakScale - 1) * _hover;
-        var active = amp > 1e-4;
-        var radius = Influence;
-        var wrote = false;
-
-        // 完全静止时阈值取 0，保证回到"精确的 1.0 / 0px"；动画中取很小的阈值，省掉亚像素级的无效写入
-        var scaleEps = active ? 0.0003 : 0.0;
-        var offsetEps = active ? 0.03 : 0.0;
-
-        for (var i = 0; i < n; i++)
-        {
-            var v = _visuals[i];
-            double scale = 1, offset = 0;
-            if (active)
-            {
-                var u = v.BaseCenter - _cursorX;
-                scale = 1 + amp * Bell(u, radius);
-                offset = amp * BellIntegral(u, radius);
-            }
-            v.CurScale = scale;      // HitIndex / 气泡 / 替身落点读的都是这两个"当前值"
-            v.CurOffset = offset;
-
-            if (Math.Abs(scale - v.WrittenScale) > scaleEps)
-            {
-                v.WrittenScale = scale;
-                v.Scale.ScaleX = scale;
-                v.Scale.ScaleY = scale;
-                wrote = true;
-            }
-            if (Math.Abs(offset - v.WrittenOffset) > offsetEps)
-            {
-                v.WrittenOffset = offset;
-                v.Move.X = offset;
-                v.DotMove.X = offset;   // 运行指示点跟着图标一起被推开
-                wrote = true;
-            }
-        }
-
-        // 底座两端是同一条橡皮带上的两个点，走同一个位移公式
-        var l = _barBaseLeft + (active ? amp * BellIntegral(_barBaseLeft - _cursorX, radius) : 0);
-        var r = _barBaseRight + (active ? amp * BellIntegral(_barBaseRight - _cursorX, radius) : 0);
-        var beforeL = _bgLeftPx;
-        var beforeR = _bgRightPx;
-        SetBarBounds(l, r);
-        if (beforeL != _bgLeftPx || beforeR != _bgRightPx) wrote = true;
-
-        return wrote;
-    }
+    // 模型不变（连续"鱼眼"，和 macOS 一致）：s(u) = 1 + A·Bell(u)、位移 = A·∫Bell，
+    // A = (PeakScale-1)·hover，hover 是 0..1 的临界阻尼弹簧。
+    // 但计算和绘制全部搬进了 DCompDockLayer 的专用渲染线程（vsync 锁帧），
+    // 这边只剩三件事：把光标位置喂过去、按需把渲染线程发布的当前值拉回来、定时核对光标。
 
     /// <summary>
-    /// 拖拽中的布局：被拖图标跟随鼠标（放大 + 上浮，拖出区缩小变淡），
-    /// 其它图标按"插入位置"用弹簧平滑让位——这样拖动时是一串连续的推挤动画，不是跳格。
+    /// 把渲染线程发布的当前值（每个图标的 offset/scale）拉回本地 IconVisual，
+    /// 供 HitIndex / 气泡 / 预览锚点 / 替身落点使用。UI 泵定时调用；读的是整份数组，无撕裂。
     /// </summary>
-    private bool ApplyDragLayout(double dt)
+    private void PullRenderState()
     {
-        var n = _visuals.Count;
-        if (n == 0 || _dragVisual == null || _dragFromIndex < 0) return false;
-
-        // 目标插入位置：鼠标 X 越过了多少个图标中心（跳过被拖项本身、启动台和废纸篓）
-        var target = 0;
-        for (var i = 1; i < n; i++)   // 0 = 启动台，固定不参与排序
+        var gpu = _gpu;
+        if (gpu == null) return;
+        var off = gpu.State.Offsets;
+        var scl = gpu.State.Scales;
+        var items = _visuals;
+        for (var i = 0; i < items.Count && i < off.Length && i < scl.Length; i++)
         {
-            if (i == _dragFromIndex) continue;
-            if (_visuals[i].Entry.IsTrash) continue;   // 废纸篓常驻末位，不能插到它后面
-            if (_dragX > _visuals[i].BaseCenter) target++;
+            items[i].CurOffset = off[i];
+            items[i].CurScale = scl[i];
         }
-        _dragToIndex = target;
-
-        for (var i = 0; i < n; i++)
-        {
-            var v = _visuals[i];
-            if (i == 0) continue;                  // 启动台不动
-            if (i == _dragFromIndex) continue;
-            if (v.Entry.IsTrash) continue;         // 废纸篓也不参与让位，老老实实待在右边
-            // 该图标在"拿掉被拖项"后的索引，再按插入位置决定最终索引
-            var j = i > _dragFromIndex ? i - 1 : i;
-            var finalIndex = j >= target ? j + 1 : j;
-            if (finalIndex < 1) finalIndex = 1;    // 永远给启动台留 0
-            var targetCenter = _barBaseLeft + BarPad + finalIndex * _slot + _iconSize / 2;
-            StepSpring(ref v.DragShift, ref v.DragShiftVel, targetCenter - v.BaseCenter, 34, dt);
-            v.Move.X = v.DragShift;
-            v.DotMove.X = v.DragShift;
-            v.CurScale = 1;
-            v.Scale.ScaleX = v.Scale.ScaleY = 1;
-        }
-
-        var dv = _dragVisual;
-        var follow = _dragX - dv.BaseCenter;
-        dv.Move.X = follow;
-        dv.Move.Y = -8;                       // 拿起来微微上浮
-        dv.DotMove.X = follow;
-        var targetScale = _dragOut ? 0.82 : 1.14;
-        dv.CurScale = targetScale;
-        dv.Scale.ScaleX = dv.Scale.ScaleY = targetScale;
-        dv.Host.Opacity = _dragOut ? 0.62 : 1.0;
-        return true;
     }
 
-    /// <summary>临界阻尼弹簧（解析解，任意 dt 都稳定、不过冲）。</summary>
-    private static void StepSpring(ref double x, ref double v, double target, double omega, double dt)
+    /// <summary>悬停中且波浪没停稳的判据（气泡/预览用，读渲染线程发布的量）。</summary>
+    private bool WaveBusy => Math.Abs(1 - (_gpu?.State.Hover ?? 0)) > 0.05;
+
+    // ---------------- UI 泵：低频把渲染状态拉回来 ----------------
+    //
+    // 波浪动画本体在 GPU 渲染线程里跑，WPF 这边没有任何渲染回调了。
+    // 气泡去重（位置差 <2px 不挪）、预览计时、替身落点都只要"近似当前值"，
+    // 40ms 拉一次足够（鼠标停稳后这些值本来就不动了），悬停期间也不用更高频。
+
+    private DispatcherTimer? _uiPump;
+
+    private void StartUiPump()
     {
-        var delta = x - target;
-        var e = Math.Exp(-omega * dt);
-        var temp = (v + omega * delta) * dt;
-        v = (v - omega * temp) * e;
-        x = target + (delta + temp) * e;
-    }
-
-    /// <summary>放大量是否已经停稳（端点吸附后为精确的 1.0 / 0）。判据和 OnFrame 里的 moving 完全一致。</summary>
-    private bool HoverSettled(bool inside) =>
-        inside ? _hover > 0.9995 && Math.Abs(_hoverVel) < 0.01
-               : _hover < 0.0005 && Math.Abs(_hoverVel) < 0.01;
-
-    /// <summary>平滑光标是否已经追上真实光标（没在 Dock 里就算追上了）。</summary>
-    private bool CursorSettled(bool inside)
-    {
-        var cursor = _mouseX ?? _hoverPin;
-        return !inside || Math.Abs(cursor!.Value - _cursorX) < 0.05;
-    }
-
-    /// <summary>波浪（放大量 + 平滑光标）这一刻是否完全静止。</summary>
-    private bool WaveSettled()
-    {
-        var inside = _mouseX.HasValue || _hoverPin.HasValue;
-        return HoverSettled(inside) && CursorSettled(inside);
-    }
-
-    /// <summary>
-    /// 渲染循环现在到底该不该继续跑。**只按当前状态算**，不读 _movingNow 这种"上一帧的旧值"。
-    ///
-    /// 两个已踩过的坑：
-    /// 1) 旧版两个摘钩子的地方用的都是旧值：鼠标停在图标上、波浪已经收敛（_movingNow=false）时离开 Dock，
-    ///    EnsureFrames() 先把循环接回来，紧接着第一个回调常落在 12ms 限帧窗口里 → 提前退出分支看到
-    ///    _movingNow 还是 false、_mouseX 已清空，就把循环摘了。结果 _hover 停在 1（图标保持放大、
-    ///    底座保持撑开、波浪停在原地），没有任何帧再把它落回去。
-    /// 2) 反过来，"该跑的跑完就摘钩子"也不能留尾巴：气泡显示着（_tipName != null）、预览开着
-    ///    （_previewEntry != null）时以前是故意留着循环的，但这两样一旦静止就没有任何属性会被写，
-    ///    WPF 不再回调 Rendering —— 循环名存实亡，_renderingHooked 却还是 true，之后所有 EnsureFrames
-    ///    全被它挡掉。波浪同样冻在最后一帧。气泡/预览静止后本来就不需要重绘，交给 EnsureFrames 重新叫醒即可。
-    /// </summary>
-    private bool NeedsFrames()
-    {
-        if (_dragging) return true;
-        if (_clock.Elapsed.TotalMilliseconds < _dragSettleUntil) return true;   // 归位动画（WPF 动画在跑）
-        if (_tipPending) return true;                                            // 气泡还在等"停稳"：这几帧必须跑
-        return !WaveSettled();
-    }
-
-    private void EnsureFrames()
-    {
-        if (_renderingHooked)
+        if (_uiPump != null) return;
+        _uiPump = new DispatcherTimer(DispatcherPriority.Background)
         {
-            // 钩子挂着不等于循环在跑：WPF 只在"有东西要画"时才回调 Rendering，静止几帧后它就不再调了，
-            // 而我们这边没法知道。所以每次有人叫 EnsureFrames 都主动失效一次（WPF 会合并到下一帧），
-            // 把静默停住的循环叫醒 —— 否则这个标志位会把后面所有 EnsureFrames 全挡掉，波浪永远不动。
-            InvalidateVisual();
-            return;
-        }
-        _lastFrame = _clock.Elapsed.TotalSeconds;
-        _lastRender = _lastFrame;    // 第一帧的步长要从"现在"算起，否则弹簧会把闲置期间的时间一次性吃掉
-        _fpsMark = _lastFrame;
-        _fpsFrames = 0;
-        _costSum = 0;
-        _dtMax = 0;
-        _hitchCount = 0;
-        CompositionTarget.Rendering += OnFrame;
-        _renderingHooked = true;
-        // 窗口静止时 WPF 不会主动渲染，Rendering 也就不回调；先强制失效一次把渲染循环拉起来
-        InvalidateVisual();
-    }
-
-    private void OnFrame(object? sender, EventArgs e)
-    {
-        var frameStart = _clock.Elapsed.TotalSeconds;
-        var now = frameStart;
-        _lastFrame = now;
-        // 鼠标位置每帧只读一次最新值（_mouseX），不逐个处理 500Hz 的 MouseMove
-
-        // 屏幕只有 60Hz，WPF 的 Rendering 回调偶尔会连着触发（同一个刷新周期内多次），多出来的帧纯属浪费。
-        // 阈值必须小于"回调的正常间隔"：旧值 15.5ms 大于 71Hz 回调的间隔（≈14ms），
-        // 结果是每隔一次回调就被丢掉一次，实际只渲染约 35fps（fps.log 数的是回调数，看不出来）。
-        // 12ms 只会挡掉真正的连发（<12ms），不会误伤 60~80Hz 的正常节奏。
-        if (now - _lastRender < MinFrameInterval)
-        {
-            // 早退时也要能停下来，否则空转。
-            // 判据必须是"现在到底有没有活要干"，不能用 _movingNow 这种上一帧的旧值 —— 就是它把循环
-            // 在鼠标刚离开（_hover 还停在 1）的那一刻摘掉，图标一直保持放大，成了"波浪停住不动"。
-            // NeedsFrames() 只看当前状态：波浪没收敛、气泡有活、预览开着、拖拽/归位中都算有活。
-            if (!NeedsFrames())
-            {
-                CompositionTarget.Rendering -= OnFrame;
-                _renderingHooked = false;
-            }
-            return;
-        }
-
-        // 动画步长必须是"距离上一次真正渲染"的时间。
-        // 旧版用的是"距离上一次回调"：回调 71Hz 而每隔一次被限帧丢掉时，真正渲染的那一帧
-        // 只拿到半个步长（约 14ms 而不是 28ms），整个动画实际上只有设计速度的一半，手感发黏。
-        var gap = now - _lastRender;
-        var dt = Math.Min(0.06, Math.Max(0.001, gap));
-        _lastRender = now;
-
-        // 统计"真正渲染的帧"：回调数不等于渲染数。记录最大帧间隔和 >25ms 的卡顿次数，
-        // 这两个数才是"流不流畅"的真实指标（平均 fps 再高，隔一会儿一个 60ms 的大间隔照样卡）。
-        // 只统计"上一帧还在动"的间隔：波浪收敛后循环会留着等气泡，期间 WPF 没有可画的东西，
-        // 那种长间隔是"本来就没东西可画"，算进 hitches 会把数字搅浑。
-        _fpsFrames++;
-        if (_wasMoving)
-        {
-            if (gap > _dtMax) _dtMax = gap;
-            if (gap > 0.025) _hitchCount++;
-        }
-        if (now - _fpsMark >= 1.0)
-        {
-            _fpsLast = _fpsFrames / (now - _fpsMark);
-            AppendFps(_fpsLast, _costSum / Math.Max(1, _fpsFrames), _dtMax, _hitchCount);
-            _fpsFrames = 0;
-            _costSum = 0;
-            _dtMax = 0;
-            _hitchCount = 0;
-            _fpsMark = now;
-        }
-
-        // ---- 光标 + 放大量 ----
-        // 光标进到窗口预览里时 _mouseX 已经为 null（Dock 收不到 MouseMove），但图标要像 macOS 那样
-        // 保持放大态，所以用 _hoverPin 顶替光标位置。
-        var cursor = _mouseX ?? _hoverPin;
-        var inside = cursor.HasValue;
-        if (inside)
-        {
-            var mx = cursor!.Value;
-            if (!_hoverActive)
-            {
-                _cursorX = mx;          // 刚进入：直接对准光标，别从上次离开的位置"滑"过来
-                _hoverActive = true;
-            }
-            else
-            {
-                _cursorX += (mx - _cursorX) * (1 - Math.Exp(-dt / CursorTau));
-            }
-        }
-        else
-        {
-            _hoverActive = false;       // 离开后光标位置保持不变：Dock 就地缓缓落回去
-        }
-
-        StepSpring(ref _hover, ref _hoverVel, inside ? 1.0 : 0.0, HoverOmega, dt);
-        if (_hover < 0) { _hover = 0; _hoverVel = 0; }
-        if (_hover > 1) { _hover = 1; if (_hoverVel > 0) _hoverVel = 0; }
-
-        var hoverSettled = HoverSettled(inside);
-        if (hoverSettled)
-        {
-            _hover = inside ? 1.0 : 0.0;    // 吸附到端点：静止时必须是精确的 1.0 倍 / 0px
-            _hoverVel = 0;
-        }
-        var cursorSettled = CursorSettled(inside);
-
-        var wrote = false;
-        var moving = false;
-        if (_dragging)
-        {
-            wrote = ApplyDragLayout(dt);
-            moving = true;
-        }
-        else if (_clock.Elapsed.TotalMilliseconds < _dragSettleUntil)
-        {
-            // 拖拽松手后的归位动画（WPF 动画接管 Move.X）：期间不写波浪，保持渲染循环
-            moving = true;
-        }
-        else
-        {
-            wrote = ApplyWave();
-            moving = !(hoverSettled && cursorSettled);
-        }
-        _movingNow = moving;
-        _wasMoving = moving;
-
-        // WPF 只有在有东西变了才会再回调 Rendering。动画还没收敛、或者气泡还在等"停稳"这两帧恰好
-        // 没有任何属性被写（变化量都低于写入阈值）时，手动推一把，免得循环停在半路。
-        if (!wrote && NeedsFrames()) Bar.InvalidateVisual();
-
-        // 气泡是独立的分层窗口，每移动/改字一次就要重绘一次。只在光标停稳、波浪收敛后才切换，
-        // 扫过一排图标时不去折腾它（以前每掠过一个图标间隙就 Hide()+Show() 一次，一路扫过去就是一串卡顿）。
-        UpdateTip(now);
-        UpdatePreview(now);
-        _tipPending = _mouseX.HasValue && _tipWant != _tipName;
-        if (_tipName != null && !moving) PositionTip();
-
-        // 收不收渲染循环：和提前退出分支用同一个判据（NeedsFrames 只看当前状态）。
-        // 少写一个条件，就会出现"这一帧刚好没东西可写 → 循环停了 → 放大量卡在半路"的冻屏。
-        if (!NeedsFrames())
-        {
-            CompositionTarget.Rendering -= OnFrame;
-            _renderingHooked = false;
-        }
-
-        _costSum += _clock.Elapsed.TotalSeconds - frameStart;
-    }
-
-    private void AppendFps(double fps, double costAvg, double maxGap, int hitches)
-    {
-        var line = $"renderedFps={fps:0.0} costMs={costAvg * 1000:0.0} maxGapMs={maxGap * 1000:0.0} " +
-                   $"hitches(>25ms)={hitches} watchdogFixes={_waveWatchdogFixes} " +
-                   $"at={DateTime.Now:HH:mm:ss}{Environment.NewLine}";
-        // 磁盘写交给线程池：以前在 UI 线程同步 AppendAllText，每秒一次，
-        // 杀毒软件/索引服务介入时一次能卡 10ms 以上，正好落在动画帧里。
-        Task.Run(() =>
+            Interval = TimeSpan.FromMilliseconds(40),
+        };
+        _uiPump.Tick += (_, _) =>
         {
             try
             {
-                Directory.CreateDirectory(RunLog.Dir);
-                File.AppendAllText(Path.Combine(RunLog.Dir, "fps.log"), line);
+                if (_mouseX == null) return;    // 没悬停：图标都在静止位，不用拉
+                PullRenderState();
+                SyncTipDiag();
+                UpdateTip(_clock.Elapsed.TotalSeconds);
+                UpdatePreview(_clock.Elapsed.TotalSeconds);
+                if (_tipName != null) PositionTip();
             }
             catch
             {
-                // 统计失败不影响运行
+                // 泵本身绝不能影响 Dock
             }
-        });
+        };
+        _uiPump.Start();
     }
 
-    // ---------------- 渲染循环守护 ----------------
+    /// <summary>慢帧归因字段同步给渲染线程（fly.log 的 hitch 行里带一眼）。</summary>
+    private void SyncTipDiag()
+    {
+        _gpu?.SetDiag($"tip={_tipName ?? "null"} tipPending={_tipPending} " +
+                      $"preview={(_previewEntry?.Name ?? "null")} claim={(_pendingClaim != null)} refreshing={_refreshing}");
+    }
+
+    // ---------------- 渲染状态守护 ----------------
     //
-    // 这套动画只有一个渲染循环（CompositionTarget.Rendering），它靠"没活干就自己摘钩子"省 CPU。
-    // 一旦"摘钩子"的判定和真实状态对不上，波浪就会冻在最后一帧（图标保持放大、底座保持撑开），
-    // 而且再没有任何帧把它落回去 —— 用户看到的就是"波浪停在这里不动"。
-    // 这里每 400ms 用真实光标 + 当前状态核对一次，发现失同步就纠正并把原因写进 fly.log，
-    // 以后万一还有别的触发路径，日志里能直接看到是哪一种。
+    // 旧版要兜"该动却没帧"（WPF Rendering 静默停摆）；GPU 渲染线程有专用循环和事件唤醒，
+    // 这一种已经不存在了。剩下的只有"悬停状态和真实光标不一致"（MouseMove 丢了 / MouseLeave 丢了），
+    // 每 400ms 用全局光标位置核对一次。
 
     private void StartWaveWatchdog()
     {
@@ -2831,25 +2617,10 @@ public partial class DockWindow : Window
     {
         try
         {
-            // (1) 该动却没帧：要么钩子被提前摘了，要么钩子还在但 WPF 已经静默不再回调 Rendering
-            //     （标志位是 true，循环其实死了）。两种情况都重新叫醒它，让弹簧把放大量收完。
-            if (NeedsFrames())
-            {
-                var idleMs = (_clock.Elapsed.TotalSeconds - _lastFrame) * 1000;
-                if (!_renderingHooked || idleMs > 500)
-                {
-                    _waveWatchdogFixes++;
-                    RunLog.AppendFly("wave: watchdog re-arm " +
-                                     $"hook={_renderingHooked} idleMs={idleMs:0} hover={_hover:0.000} vel={_hoverVel:0.00} " +
-                                     $"cursorX={_cursorX:0.0} mouseX={(_mouseX?.ToString("0.0") ?? "null")} " +
-                                     $"pin={(_hoverPin?.ToString("0.0") ?? "null")} " +
-                                     $"tip={_tipName ?? "null"} tipPending={_tipPending} " +
-                                     $"preview={(_previewEntry?.Name ?? "null")} drag={_dragging}");
-                    EnsureFrames();
-                }
-            }
+            if (_gpu == null) return;
+            var state = _gpu.State;
 
-            // (2) 预览窗口已经不在了，_previewEntry/_hoverPin 却还挂着：放大被永久钉在那一个图标上。
+            // (1) 预览窗口已经不在了，_previewEntry/_hoverPin 却还挂着：放大被永久钉在那一个图标上。
             if (_previewEntry != null && !(_preview?.IsOpen ?? false))
             {
                 _waveWatchdogFixes++;
@@ -2859,46 +2630,75 @@ public partial class DockWindow : Window
             else if (_hoverPin != null && _previewEntry == null && !_dragging)
             {
                 _waveWatchdogFixes++;
-                RunLog.AppendFly($"wave: watchdog clear orphan pin={_hoverPin:0.0} hover={_hover:0.000}");
+                RunLog.AppendFly($"wave: watchdog clear orphan pin={_hoverPin:0.0} hover={state.Hover:0.000}");
                 _hoverPin = null;
-                EnsureFrames();
+                _gpu.SetPin(null);
             }
 
-            // (3) MouseLeave 丢了：光标早就离开 Dock，_mouseX 还在 → 放大停在离开时那个图标上。
+            // (2) MouseLeave 丢了：光标早就离开 Dock，_mouseX 还在 → 放大停在离开时那个图标上。
             //     反过来光标明明在 Dock 上、_mouseX 却是 null（MouseMove 丢了）也在这里补回来。
             if (!_dragging && _previewEntry == null)
             {
                 if (_mouseX != null && !CursorOverDock(out var xNow))
                 {
                     _waveWatchdogFixes++;
-                    RunLog.AppendFly($"wave: watchdog drop stale hover mouseX={_mouseX:0.0} " +
-                                     $"hover={_hover:0.000} hook={_renderingHooked}");
+                    RunLog.AppendFly($"wave: watchdog drop stale hover mouseX={_mouseX:0.0} hover={state.Hover:0.000}");
                     LeaveDockHover();
-                    EnsureFrames();
                 }
-                else if (_mouseX == null && _hoverPin == null && _hover < 0.0005
+                else if (_mouseX == null && _hoverPin == null && state.Hover < 0.0005
                          && _clock.Elapsed.TotalMilliseconds > _dragSettleUntil + 300
                          && CursorOverDock(out var xBack))
                 {
-                    // 光标在 Dock 上、_mouseX 却是 null：MouseMove 丢了（放大要晃一下鼠标才出来）。
                     // 只在放大完全收回去时补，避免和拖拽归位/正在收的动画抢状态。
                     _waveWatchdogFixes++;
-                    RunLog.AppendFly($"wave: watchdog restore hover x={xBack:0.0} hover={_hover:0.000}");
+                    RunLog.AppendFly($"wave: watchdog restore hover x={xBack:0.0} hover={state.Hover:0.000}");
                     _mouseX = xBack;
-                    EnsureFrames();
+                    _gpu.SetMouse(xBack * ScreenDpi);
                 }
-                else if (_mouseX != null && CursorOverDock(out var xSync) && Math.Abs(xSync - _mouseX.Value) > 6)
+                else if (_mouseX != null && CursorOverDock(out var xSync) && Math.Abs(xSync - _mouseX.Value) > _slot)
                 {
+                    // 阈值 = 一个槽宽（≈42px）：WPF 对快速移动会合并 MouseMove，UI 侧 _mouseX 天然落后
+                    // ~20px，6px 的阈值会在快速扫动时每秒误报。真正的失步（事件不再送达）漂移会
+                    // 持续累积，1200px/s 的扫速下 35ms 就超一个槽，仍然秒级救回。
                     _waveWatchdogFixes++;
                     RunLog.AppendFly($"wave: watchdog resync mouseX={_mouseX:0.0} -> {xSync:0.0}");
                     _mouseX = xSync;
-                    EnsureFrames();
+                    _gpu.SetMouse(xSync * ScreenDpi);
                 }
             }
+
+            // 修正数随 fps.log 一起落盘
+            _gpu.WatchdogFixes = _waveWatchdogFixes;
         }
         catch
         {
             // 守护逻辑本身绝不能影响 Dock
+        }
+    }
+
+    // ---------------- GPU 渲染层生命周期 ----------------
+
+    /// <summary>创建并启动 Dock 本体的 GPU 渲染层（失败只写日志：宿主窗口照常工作，只是没有画面）。</summary>
+    private void EnsureGpuLayer()
+    {
+        if (_gpuTried) return;
+        _gpuTried = true;
+        try
+        {
+            var layer = new DCompDockLayer();
+            if (!layer.Initialize(_hwnd, Dispatcher))
+            {
+                layer.Dispose();
+                RunLog.AppendFly("dock: gpu layer init FAILED");
+                return;
+            }
+            _gpu = layer;
+            _gpu.WatchdogFixes = 0;
+            RunLog.AppendFly("dock: gpu layer ready (dcomp dock render)");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("dock: gpu layer init exception " + ex.Message);
         }
     }
 
@@ -2926,7 +2726,9 @@ public partial class DockWindow : Window
     private void OnMouseMove(object sender, MouseEventArgs e)
     {
         var p = e.GetPosition(Bar);
+        var gpu = _gpu;
         _hoverPin = null;    // 光标回到 Dock 上：放大重新跟随真实光标
+        gpu?.SetPin(null);
 
         if (_dragArmed && !_dragging)
         {
@@ -2936,18 +2738,17 @@ public partial class DockWindow : Window
                 // 捕获鼠标：拖出区在窗口上方外面，不捕获的话鼠标一离开 Dock 窗口就收不到
                 // MouseMove/ButtonUp，松手既不会移除也不会重排（拖出失效的根因）。
                 CaptureMouse();
-                // 拖拽时停掉启动弹跳（Move.Y 会和拖拽的上浮/归位冲突）
+                // 拖拽时停掉启动弹跳（弹跳的上浮会和拖拽的上浮冲突）
                 if (_dragEntry != null) StopLaunchBounce(_dragEntry);
-                // 拖拽期间冻结波浪和气泡：否则拖着的图标会被放大算法推来推去
-                _hover = 0;
-                _hoverVel = 0;
-                _hoverActive = false;
+                // 拖拽期间冻结波浪和气泡：渲染线程里 dragActive 会压住波浪，这边清 UI 状态即可
                 _mouseX = null;
                 _tipName = null;
                 _tipWant = null;
                 _tipPending = false;
                 _tipProbeX = double.NaN;
                 _tipWindow?.HideTip();
+                gpu?.SetMouse(null);
+                gpu?.UpdateDrag(true, p.X * ScreenDpi, false, _dragFromIndex);
                 RunLog.AppendFly($"drag: start {_dragEntry?.Name} from={_dragFromIndex}");
             }
         }
@@ -2956,19 +2757,18 @@ public partial class DockWindow : Window
         {
             _dragX = p.X;
             _dragOut = p.Y < -DragOutDip;
-            EnsureFrames();
+            gpu?.UpdateDrag(true, p.X * ScreenDpi, _dragOut, _dragFromIndex);
             return;
         }
 
         _mouseX = p.X;
-        EnsureFrames();
+        gpu?.SetMouse(p.X * ScreenDpi);
+        StartUiPump();
     }
 
     /// <summary>
-    /// 气泡状态机（每个渲染帧调用一次）。目标 = 光标最近的图标（间隙里也算，不再因为掠过 10px 的缝隙而消失）。
+    /// 气泡状态机（UI 泵 40ms 一次）。目标 = 光标最近的图标（间隙里也算，不再因为掠过 10px 的缝隙而消失）。
     /// 目标变了：旧气泡立刻收起；光标停稳 TipDelay 且波浪收敛后，才在新图标上方显示。
-    /// 气泡是独立的分层窗口，改字 + 移动都会让 WPF 整窗重绘 + UpdateLayeredWindow，
-    /// 所以绝不在光标扫动、图标还在变大变小的时候去动它。
     /// </summary>
     private void UpdateTip(double now)
     {
@@ -2986,6 +2786,7 @@ public partial class DockWindow : Window
             _tipWant = want;
             _tipWantSince = now;
         }
+        _tipPending = want != _tipName;
 
         if (want == _tipName) return;
 
@@ -2998,9 +2799,10 @@ public partial class DockWindow : Window
         }
 
         if (want == null) return;
-        // "波浪够稳了"的判据比 _movingNow 宽松：放大量到 95%（图标位置误差 <2px，正好是 PositionTip 的去重阈值）、
-        // 平滑光标追上真实光标（<1px）即可。用 _movingNow（要到 99.95% 才算停）会让气泡晚 ~200ms 才出现。
-        var waveBusy = Math.Abs(1 - _hover) > 0.05 || Math.Abs(mx - _cursorX) > 1.0;
+        // "波浪够稳了"：放大量到 95%、平滑光标追上真实光标（读渲染线程发布的量）。
+        var gpu = _gpu;
+        var waveBusy = Math.Abs(1 - (gpu?.State.Hover ?? 0)) > 0.05 ||
+                       Math.Abs(mx - (gpu?.State.CursorX ?? 0) / ScreenDpi) > 1.0;
         if (now - _tipWantSince < TipDelay || waveBusy) return;
 
         _tipName = want;
@@ -3009,13 +2811,10 @@ public partial class DockWindow : Window
 
     private void OnMouseLeave(object sender, MouseEventArgs e)
     {
-        // "假离开"：应用启动/退出会让 Dock 重建图标（IconCanvas 清空重加），鼠标下的元素被换掉，
-        // WPF 就发一次 MouseLeave——但光标其实还停在 Dock 上。以前这里直接把 _mouseX 清空，
-        // 于是鼠标不动的这段时间里放大、气泡、多窗口预览全都不会再出现（要晃一下鼠标才恢复）。
-        if (!_dragging && TryRecoverHoverFromCursor()) { EnsureFrames(); return; }
+        // "假离开"：应用启动/退出会让 Dock 重建图标，WPF 就发一次 MouseLeave——但光标其实还停在 Dock 上。
+        if (!_dragging && TryRecoverHoverFromCursor()) return;
 
         LeaveDockHover();
-        EnsureFrames();     // 放大量要在后续帧里缓缓回落到 0
     }
 
     /// <summary>把"光标在 Dock 上"的悬停状态清干净（真离开、以及守护线程纠正丢失的 MouseLeave 共用）。</summary>
@@ -3028,6 +2827,7 @@ public partial class DockWindow : Window
         _tipPending = false;
         _lastTipX = _lastTipY = -9999;
         _tipWindow?.HideTip();
+        _gpu?.SetMouse(null);      // 渲染线程把放大量缓缓落回 0
     }
 
     /// <summary>
@@ -3063,6 +2863,7 @@ public partial class DockWindow : Window
     {
         if (!CursorOverDock(out var xInBar)) return false;
         _mouseX = xInBar;
+        _gpu?.SetMouse(xInBar * ScreenDpi);
         return true;
     }
 
@@ -3151,8 +2952,10 @@ public partial class DockWindow : Window
             _previewWantSince = now;
         }
 
-        // 和名称气泡同一个判据：波浪到 95%、平滑光标追上真实光标，才算"停稳"
-        var waveBusy = Math.Abs(1 - _hover) > 0.05 || Math.Abs(_mouseX.Value - _cursorX) > 1.0;
+        // 和名称气泡同一个判据：波浪到 95%、平滑光标追上真实光标（读渲染线程发布的量）
+        var gpu = _gpu;
+        var waveBusy = Math.Abs(1 - (gpu?.State.Hover ?? 0)) > 0.05 ||
+                       Math.Abs(_mouseX.Value - (gpu?.State.CursorX ?? 0) / ScreenDpi) > 1.0;
         if (now - _previewWantSince < PreviewDelay || waveBusy) return;
         ShowPreviewFor(entry);
     }
@@ -3186,6 +2989,7 @@ public partial class DockWindow : Window
         _previewOutsideSince = 0;
         // 光标马上要移到预览上（Dock 收不到 MouseMove）：把放大钉在这个图标上
         _hoverPin = v.BaseCenter;
+        _gpu?.SetPin(v.BaseCenter * ScreenDpi);
         _preview.ShowPreview(items, entry.Icon, centerX, iconTop - 8, MonitorRectDip());
         RunLog.AppendFly($"preview: show {entry.Name} cards={items.Count} " +
                          $"total={entry.Windows.Count} skipOpen={skipped} " +
@@ -3470,7 +3274,7 @@ public partial class DockWindow : Window
         _previewTrackTimer?.Stop();
         try { _preview?.HidePreview(); } catch { }
         if (!had) return;
-        EnsureFrames();     // 图标要缓缓落回原大小
+        _gpu?.SetPin(null);     // 渲染线程把放大量缓缓落回 0
     }
 
     /// <summary>点了预览里的某张卡片：激活那个窗口（最小化的走"从图标里长回来"）。</summary>
@@ -3586,10 +3390,8 @@ public partial class DockWindow : Window
             return;
         }
 
-        // 记录松手瞬间每个图标的视觉位置，重排后从旧位置平滑动画到新位置
-        var oldCenters = new Dictionary<DockEntry, double>();
-        foreach (var v in _visuals)
-            oldCenters[v.Entry] = v.BaseCenter + v.DragShift;
+        // 记录松手瞬间的视觉位置：渲染线程换场景时从旧位置平滑归位（PreCaptureSettle 抓快照）
+        _gpu?.PreCaptureSettle();
 
         if (from >= 0 && from < _entries.Count)
         {
@@ -3607,53 +3409,22 @@ public partial class DockWindow : Window
         SavePinned();
 
         RebuildVisuals();
-        LayoutVisuals();
+        LayoutVisuals();        // UpdateScene 消费 settle 快照，图标从旧位置滑到新槽位（200ms ease-out，渲染线程跑）
         _dragSettleUntil = _clock.Elapsed.TotalMilliseconds + 260;
-        foreach (var v in _visuals)
-        {
-            if (!oldCenters.TryGetValue(v.Entry, out var oldC)) continue;
-            var delta = oldC - v.BaseCenter;
-            if (Math.Abs(delta) < 0.5) continue;
-            v.Move.X = delta;
-            v.DotMove.X = delta;
-            var anim = new DoubleAnimation(0, TimeSpan.FromMilliseconds(200))
-            {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-            };
-            anim.Completed += (_, _) =>
-            {
-                v.Move.BeginAnimation(TranslateTransform.XProperty, null);
-                v.DotMove.BeginAnimation(TranslateTransform.XProperty, null);
-                v.Move.X = 0;
-                v.DotMove.X = 0;
-            };
-            v.Move.BeginAnimation(TranslateTransform.XProperty, anim);
-            v.DotMove.BeginAnimation(TranslateTransform.XProperty, anim);
-        }
 
         _mouseX = null;
-        _hover = 0;
-        _hoverVel = 0;
-        EnsureFrames();
+        _gpu?.SetMouse(null);
     }
 
     /// <summary>拖出移除的小动画：缩小 + 淡出，结束后再真正删除条目。</summary>
     private void PlayRemovePulse(IconVisual? v, Action done)
     {
-        if (v == null)
+        if (v == null || _gpu == null)
         {
             done();
             return;
         }
-        var shrink = new DoubleAnimation(0.1, TimeSpan.FromMilliseconds(170))
-        {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
-        };
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(170));
-        shrink.Completed += (_, _) => done();
-        v.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
-        v.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
-        v.Host.BeginAnimation(OpacityProperty, fade);
+        _gpu.RemovePulse(GpuKeyFor(v.Entry), done);
     }
 
     /// <summary>废纸篓永远排在最后一个（运行中应用是追加到末尾的，追加完要把废纸篓换回末位）。</summary>
@@ -3677,9 +3448,7 @@ public partial class DockWindow : Window
         RebuildVisuals();
         LayoutVisuals();
         _mouseX = null;
-        _hover = 0;
-        _hoverVel = 0;
-        EnsureFrames();
+        _gpu?.SetMouse(null);
         RunLog.AppendFly($"dock: entry removed {entry.Name} pinned={entry.Pinned}");
     }
 
@@ -3915,9 +3684,7 @@ public partial class DockWindow : Window
             BounceEntry(last, 2);
         }
         _mouseX = null;
-        _hover = 0;
-        _hoverVel = 0;
-        EnsureFrames();
+        _gpu?.SetMouse(null);
     }
 
     private void QuitApp(DockEntry entry)
@@ -3955,45 +3722,21 @@ public partial class DockWindow : Window
         timer.Start();
     }
 
-    /// <summary>退出效果：图标先微微放大，再缩小淡出；动画结束把状态还原（固定项会继续显示）。</summary>
+    /// <summary>退出效果：图标先微微放大，再缩小淡出；动画结束刷新列表（固定项由场景重建恢复原样）。</summary>
     private void PlayQuitPulse(DockEntry entry)
     {
-        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
-        if (v == null) return;
-
-        var up = new DoubleAnimation(1.14, TimeSpan.FromMilliseconds(90))
+        if (_visuals.All(x => !ReferenceEquals(x.Entry, entry))) return;
+        var gpu = _gpu;
+        if (gpu == null)
         {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-        };
-        var down = new DoubleAnimation(0.12, TimeSpan.FromMilliseconds(200))
-        {
-            BeginTime = TimeSpan.FromMilliseconds(90),
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
-        };
-        var fade = new DoubleAnimation(0.05, TimeSpan.FromMilliseconds(200))
-        {
-            BeginTime = TimeSpan.FromMilliseconds(90)
-        };
-
-        down.Completed += (_, _) => Dispatcher.BeginInvoke(() =>
-        {
-            // 应用真的退掉后条目会被刷新移除；固定项要恢复原样
-            v.Host.BeginAnimation(OpacityProperty, null);
-            v.Host.Opacity = 1;
-            v.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            v.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-            v.Scale.ScaleX = v.Scale.ScaleY = 1;
             RefreshRunning();
-        }, DispatcherPriority.Background);
-
-        up.Completed += (_, _) =>
+            return;
+        }
+        gpu.QuitPulse(GpuKeyFor(entry), () =>
         {
-            v.Host.BeginAnimation(OpacityProperty, fade);
-            v.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, down);
-            v.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, down);
-        };
-        v.Scale.BeginAnimation(ScaleTransform.ScaleXProperty, up);
-        v.Scale.BeginAnimation(ScaleTransform.ScaleYProperty, up);
+            // 应用真的退掉后条目会被刷新移除；固定项在场景重建时恢复原样
+            Dispatcher.BeginInvoke(() => RefreshRunning(), DispatcherPriority.Background);
+        });
     }
 
     private void ActivateEntry(DockEntry entry)
@@ -4080,20 +3823,8 @@ public partial class DockWindow : Window
 
     private void StartLaunchBounce(DockEntry entry)
     {
-        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
-        if (v == null) return;
-        var bounce = new DoubleAnimationUsingKeyFrames
-        {
-            Duration = TimeSpan.FromMilliseconds(560),
-            RepeatBehavior = RepeatBehavior.Forever,
-            FillBehavior = FillBehavior.Stop
-        };
-        bounce.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(-22, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(240)),
-            new QuadraticEase { EasingMode = EasingMode.EaseOut }));
-        bounce.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(540)),
-            new QuadraticEase { EasingMode = EasingMode.EaseIn }));
-        v.Move.BeginAnimation(TranslateTransform.YProperty, bounce);
+        if (_visuals.All(x => !ReferenceEquals(x.Entry, entry))) return;
+        _gpu?.BounceLaunch(GpuKeyFor(entry));
         _launchBounceAt[entry] = _clock.Elapsed.TotalMilliseconds;
         RunLog.AppendFly($"bounce: launch start {entry.Name}");
     }
@@ -4101,12 +3832,7 @@ public partial class DockWindow : Window
     private void StopLaunchBounce(DockEntry entry)
     {
         if (!_launchBounceAt.Remove(entry)) return;
-        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
-        if (v != null)
-        {
-            v.Move.BeginAnimation(TranslateTransform.YProperty, null);
-            v.Move.Y = 0;
-        }
+        _gpu?.StopBounce(GpuKeyFor(entry));
         RunLog.AppendFly($"bounce: launch stop {entry.Name}");
     }
 
@@ -5056,65 +4782,22 @@ public partial class DockWindow : Window
             ClearAppBadge(e);
     }
 
-    /// <summary>把计数画到角标上；0 就藏起来。数字变了轻轻回弹一下（iPhone 那种手感）。</summary>
+    /// <summary>
+    /// 角标更新：计数画进场景快照（PublishScene 时按需重烘位图上传 GPU），渲染线程发现 Badge 变了会回弹一下。
+    /// </summary>
     private void UpdateAppBadge(DockEntry entry)
     {
-        var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
-        if (v?.Badge == null || v.BadgeText == null) return;
-        var n = BadgeOf(entry);
-        if (n <= 0)
-        {
-            v.Badge.Visibility = Visibility.Collapsed;
-            return;
-        }
-        v.BadgeText.Text = n > 99 ? "99+" : n.ToString();
-        v.Badge.Visibility = Visibility.Visible;
-        if (v.BadgeScale == null) return;
-        var pop = new DoubleAnimationUsingKeyFrames
-        {
-            Duration = TimeSpan.FromMilliseconds(220),
-            FillBehavior = FillBehavior.Stop,
-        };
-        pop.KeyFrames.Add(new LinearDoubleKeyFrame(1.35, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        pop.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(200)),
-            new QuadraticEase { EasingMode = EasingMode.EaseOut }));
-        v.BadgeScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
-        v.BadgeScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+        PublishScene();
     }
 
     /// <summary>
-    /// macOS 那种"图标跳一下"：
+    /// macOS 那种"图标跳一下"（GPU 渲染线程里跑，弹跳和波浪互不干扰）：
     ///   · 应用第一次出现在 Dock（新启动）→ 跳 2 下；
-    ///   · 应用请求用户注意（EVENT_SYSTEM_ALERT / HSHELL_FLASH，微信 QQ 来消息就是它）→ 跳 AttentionBounces 下。
-    /// 竖直用 Move.Y（水平 X 被波浪放大占用，两者互不干扰）；幅度 22 DIP 落在 Dock 上方
-    /// 那圈透明留白里，不会被窗口边缘裁掉。
+    ///   · 应用请求用户注意（EVENT_SYSTEM_ALERT / HSHELL_FLASH，微信 QQ 来消息就是它）→ 跳 hops 下 × rounds 轮。
     /// </summary>
     private void BounceIcon(IconVisual v, int hops, int rounds = 1, double roundGapMs = 0)
     {
-        if (hops <= 0 || rounds <= 0) return;
-        const double lift = 22;
-        var roundMs = BounceHopMs * hops;
-        var totalMs = rounds * roundMs + (rounds - 1) * roundGapMs;
-        var frames = new DoubleAnimationUsingKeyFrames
-        {
-            Duration = TimeSpan.FromMilliseconds(totalMs),
-            FillBehavior = FillBehavior.Stop
-        };
-        // 每轮 hops 下，轮与轮之间留 roundGapMs 静止（关键帧值都是 0，停住不动）
-        for (var r = 0; r < rounds; r++)
-        {
-            var roundStart = r * (roundMs + roundGapMs);
-            for (var i = 0; i < hops; i++)
-            {
-                var t0 = roundStart + BounceHopMs * i;
-                frames.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0))));
-                frames.KeyFrames.Add(new EasingDoubleKeyFrame(-lift, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0 + 115)),
-                    new QuadraticEase { EasingMode = EasingMode.EaseOut }));
-                frames.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(t0 + 250)),
-                    new QuadraticEase { EasingMode = EasingMode.EaseIn }));
-            }
-        }
-        v.Move.BeginAnimation(TranslateTransform.YProperty, frames);
+        _gpu?.BounceAttention(GpuKeyFor(v.Entry), hops, rounds, roundGapMs);
     }
 
     private void BounceEntry(DockEntry entry, int hops, int rounds = 1, double roundGapMs = 0)
@@ -5164,24 +4847,27 @@ public partial class DockWindow : Window
     }
 
     /// <summary>
-    /// 自检用：直接问 WPF"图标元素此刻真实画在屏幕哪里"（含放大/位移变换，物理像素）。
-    /// 和 IconScreenRectPx 是两条独立来源，两者对上才说明替身落点真的是图标所在位置。
+    /// 自检用：图标此刻真实画在屏幕哪里（含放大/位移，物理像素）—— GPU 版直接按渲染线程发布的值算，
+    /// 和 IconScreenRectPx 两条独立来源对上，才说明替身落点真的是图标所在位置。
     /// </summary>
     internal Rect? IconVisualRectPx(IntPtr hwnd)
     {
         var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
         var v = entry != null ? _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry)) : null;
-        if (v == null || v.Host.ActualWidth <= 0) return null;
-        try
-        {
-            var tl = v.Host.PointToScreen(new Point(0, 0));
-            var br = v.Host.PointToScreen(new Point(v.Host.ActualWidth, v.Host.ActualHeight));
-            return new Rect(tl, br);
-        }
-        catch
-        {
-            return null;
-        }
+        if (v == null) return null;
+        var gpu = _gpu;
+        var dpi = ScreenDpi;
+        var idx = _visuals.IndexOf(v);
+        var off = gpu?.State.Offsets;
+        var scl = gpu?.State.Scales;
+        if (gpu == null || idx < 0 || idx >= off.Length || idx >= scl.Length) return null;
+        var cx = (Left + v.BaseCenter + off[idx] / dpi) * dpi;
+        var size = _iconSize * scl[idx] * dpi;
+        // 渲染层的公式（DCompDockLayer 波浪循环）：iconBottom = BarTop + (BarHeight - IconSize)/2 + IconSize
+        // 换算到窗口坐标 = Height - BarBottomMargin - (BarHeight - IconSize)/2。之前这里多减了一个
+        // _iconSize，自检里 visual 比 computed 高整整一个图标（delta=(0,56,0) MISMATCH）。
+        var bottom = (Top + Height - BarBottomMargin - (BarHeight - _iconSize) / 2) * dpi;
+        return new Rect(cx - size / 2, bottom - size, size, size);
     }
 
     /// <summary>自检用：不经鼠标（避开 hover 放大把点击带偏），直接触发某个窗口的还原动画。</summary>
@@ -5238,11 +4924,12 @@ public partial class DockWindow : Window
         var idx = _mouseX.HasValue ? HitIndex(_mouseX.Value) : -1;
         var entry = idx >= 0 ? _visuals[idx].Entry : null;
         Native.GetCursorPos(out var pt);
-        return $"cursor={pt.X},{pt.Y} mouseX={(_mouseX?.ToString("0.0") ?? "null")} hover={_hover:0.00} hit={idx} " +
+        var gpu = _gpu;
+        return $"cursor={pt.X},{pt.Y} mouseX={(_mouseX?.ToString("0.0") ?? "null")} hover={(gpu?.State.Hover ?? 0):0.00} hit={idx} " +
                $"entry={(entry?.Name ?? "null")} windows={(entry?.Windows.Count ?? 0)} " +
                $"candidate={(entry != null && IsPreviewCandidate(entry))} " +
                $"want={(_previewWantEntry?.Name ?? "null")} since={(_previewWantSince <= 0 ? 0 : _clock.Elapsed.TotalSeconds - _previewWantSince):0.00} " +
-               $"rendering={_renderingHooked} busy={(_busyRestoring || _busyMinAnim || _animLayerBusy)} " +
+               $"gpuLayer={(_gpu != null ? "on" : "off")} busy={(_busyRestoring || _busyMinAnim || _animLayerBusy)} " +
                $"previewWin={((_preview?.IsOpen ?? false) ? "open" : "closed")}";
     }
 
@@ -5275,40 +4962,10 @@ public partial class DockWindow : Window
     private object? _claimToken;
     /// <summary>认领时的按下点（屏幕像素）：指针一移开就说明是拖动，必须立刻撤掉预盖的替身。</summary>
     private (int X, int Y)? _claimPressPt;
-    // 这次认领的按钮记忆键，按下那一刻就取好（见 RememberButton）
-    private string? _claimKey;
-
-    // "已证实的按钮位置"记忆：只有被 0x16 证实过的最小化位置才吞点击（拦下来自己播 genie）；
-    // 认领失败的位置（点的是 □/✕/工具栏图标）记成"非最小化"，以后同样位置直接放行。
-    // 全部按"距窗口右边缘 / 距窗口顶部"的相对坐标存（不是屏幕坐标）——
-    // 这样既不用读 UIA（会把目标程序卡住），也不用"从右往左数第 3 格"的几何猜测。
-    // 记忆的键 = 程序路径 + 窗口类名 + 是否最大化（见 ButtonMemoryKey）。以前按窗口句柄 + 精确宽高存：
-    // 窗口一缩放、一重开就全部作废，于是每次都当"第一次点"，走"没学过"的认领路径（最容易闪的那条）。
-    // 右上角按钮距右边缘的偏移不随窗口宽高变化；会变的是最大化（按钮贴边/标题栏高度不同），所以只把它放进键里。
-    private readonly Dictionary<string, List<(double DxRight, double DxTop, bool IsMin, double W, double H, DateTime At, int Hits)>>
-        _buttonMemory = new();
-
-    private static string? ButtonMemoryKey(IntPtr hwnd)
-    {
-        try
-        {
-            Native.GetWindowThreadProcessId(hwnd, out var pid);
-            var path = Native.GetProcessPath(pid);
-            if (string.IsNullOrEmpty(path)) return null;
-            var cls = new System.Text.StringBuilder(128);
-            Native.GetClassName(hwnd, cls, 128);
-            return $"{path.ToLowerInvariant()}|{cls}|{(Native.IsZoomed(hwnd) ? 1 : 0)}";
-        }
-        catch
-        {
-            return null;
-        }
-    }
-    // 认领窗口：真最小化的 0x16 实测在点击后 80~300ms 才到（目标 UI 线程忙时更晚），
-    // 150ms 会让一部分真最小化"过期"，退化成系统动画（日志里 198 次事件路径无 genie 的一部分）。
-    // 400ms 覆盖慢响应。替身只在"已经抓好图并真的盖上窗口"之后才出现、系统过渡才关；
-    // 没盖上就不动系统过渡，这段时间屏幕上不会多出任何东西，也不会闪。
-    private const double ClaimWindowMs = 400;
+    // 认领窗口：6683305 的怂版哲学——真正的 0x16 是点击后几毫秒就到，150ms 足够，剩下的都算误判。
+    // 等久了没好处：真最小化几乎立刻确认，等 400ms 只是让"点 ✕/□ 的误判"也拖 400ms 才把系统过渡还回去。
+    // 认领期间没有替身盖上（预盖条件苛刻：3 秒内的前台抓图 + 矩形对得上），屏幕上不会多出任何东西。
+    private const double ClaimWindowMs = 150;
     // 预盖的替身：抓图完成后就把截图盖到窗口上（和窗口画面一样，看不出区别），
     // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
@@ -5444,10 +5101,6 @@ public partial class DockWindow : Window
         {
             _pendingClaim = null;
             _claimToken = null;
-            // 0x16 来了 = 这次点击确实是最小化：记住这个位置，下次直接吞点击（零闪 + genie）。
-            if (_claimPressPt is { } pt && !_claimRectPx.IsEmpty)
-                RememberButton(hwnd, _claimRectPx, pt.X, pt.Y, isMin: true, key: _claimKey);
-            _claimKey = null;
             PlayClaimedMinimize(hwnd, claim.Value.Prep);
             return;
         }
@@ -5535,58 +5188,6 @@ public partial class DockWindow : Window
         Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol &&
         Math.Abs(a.Width - b.Width) <= tol && Math.Abs(a.Height - b.Height) <= tol;
 
-    /// <summary>查这个窗口上"已证实"的按钮位置记忆：命中返回 true=最小化 / false=不是；没命中返回 null。</summary>
-    private bool? LookupButtonMemory(IntPtr hwnd, Rect r, int x, int y)
-    {
-        var key = ButtonMemoryKey(hwnd);
-        if (key == null || !_buttonMemory.TryGetValue(key, out var list)) return null;
-        for (var i = list.Count - 1; i >= 0; i--)
-        {
-            var m = list[i];
-            // 窄到会触发响应式重排的窗口（比记忆时窄一半以上且不到 700px）不信记忆
-            if (r.Width < m.W * 0.5 && r.Width < 700) continue;
-            var dxr = r.Right - x;
-            var dxt = y - r.Top;
-            if (m.IsMin)
-            {
-                if (Math.Abs(dxr - m.DxRight) <= 8 && Math.Abs(dxt - m.DxTop) <= 6) return true;
-                continue;
-            }
-            // "不是最小化"的记忆要保守：误记一次就会把真正的最小化按钮周围封住（点偏几像素 → 记成"不是" →
-            // 之后这一片连认领都不做，只剩系统动画，表现就是"要试好几次、成功那次还没动画"）。
-            // 所以：至少在同一位置确认过 2 次、容差收紧到 4px、只信 2 分钟。
-            if (m.Hits < 2 || DateTime.UtcNow - m.At > TimeSpan.FromMinutes(2)) continue;
-            if (Math.Abs(dxr - m.DxRight) <= 4 && Math.Abs(dxt - m.DxTop) <= 4) return false;
-        }
-        return null;
-    }
-
-    /// <summary>记住一个"已被 0x16 证实"的按钮位置：0x16 来了=最小化，没来=不是（□/✕/工具栏图标）。</summary>
-    private void RememberButton(IntPtr hwnd, Rect r, int x, int y, bool isMin, string? key = null)
-    {
-        // key 由调用方在"按下那一刻"算好传进来。不能在这里现算：0x16 到达时窗口已经在最小化，
-        // 而 IsZoomed 对"最大化着被最小化"的窗口返回 false（项目里 IsPlacementRestoreToMaximized
-        // 就是为这一点才存在的），键会写成 …|0，查询时用的是 …|1，最大化窗口永远学不到这个按钮。
-        key ??= ButtonMemoryKey(hwnd);
-        if (key == null) return;
-        var list = _buttonMemory.TryGetValue(key, out var l) ? l : (_buttonMemory[key] = new());
-        var dxr = r.Right - x;
-        var dxt = y - r.Top;
-        // 同一位置同一结论累计次数；结论变了（尤其是"最小化"推翻"不是"）就重新计数
-        var hits = 1;
-        foreach (var m in list)
-            if (m.IsMin == isMin && Math.Abs(m.DxRight - dxr) <= 4 && Math.Abs(m.DxTop - dxt) <= 4)
-                hits = Math.Max(hits, m.Hits + 1);
-        // 刚被 0x16 证实的最小化位置附近，所有"不是"的旧记忆一并作废
-        list.RemoveAll(m => isMin ? (Math.Abs(m.DxRight - dxr) <= 16 && Math.Abs(m.DxTop - dxt) <= 12)
-                                  : (m.IsMin == isMin && Math.Abs(m.DxRight - dxr) <= 4 && Math.Abs(m.DxTop - dxt) <= 4));
-        list.Add((dxr, dxt, isMin, r.Width, r.Height, DateTime.UtcNow, hits));
-        if (list.Count > 12) list.RemoveAt(0);
-        if (list.Count == 1 || isMin)
-            RunLog.AppendFly($"minhook: remember {(isMin ? "MIN" : "not-min")} hwnd={hwnd} " +
-                             $"dxRight={dxr:0} dTop={dxt:0} win={r.Width:0}x{r.Height:0}");
-    }
-
     /// <summary>
     /// 认领一个"可能是最小化"的点击：抓图 + 临时关掉该窗口的系统过渡。
     /// 之后 0x16 真的来了，说明点中的就是最小化——用这张图播 genie；
@@ -5617,7 +5218,6 @@ public partial class DockWindow : Window
         _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
         _claimRectPx = r;
         _claimPressPt = (x, y);
-        _claimKey = ButtonMemoryKey(root);   // 必须在按下时取：0x16 到达时窗口已在最小化，键就算错了
         // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去。
         // （上一版曾改成"替身盖上之后才关"，结果替身来不及盖的那一类最小化全部退成系统动画，
         //  日志里吸入动画少了三成，已恢复：genie 优先，慢的那一类靠下面的快速兜底把空窗压到最短。）
@@ -5625,86 +5225,29 @@ public partial class DockWindow : Window
         RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
 
         _claimFreshArmed = false;
-
-        // 用"这个窗口自己"的动画快照/预存缩略图先把替身盖上（内存现成的，几毫秒上屏）：
-        // 0x16 到来时替身已经在窗口原来的位置，不会出现"窗口没了、替身晚到"的一帧空窗。
-        // 素材必须是同窗口、同矩形的旧画面——这样点 □/✕/工具栏图标时看到的是同一张画面，
-        // 撤掉时也不闪（以前用"3 秒前的前台抓图"才会闪 148 次）。
-        // 预盖素材用 480px 小图：替身本来就要缩放显示，4K 原图（33MB）上传会拖慢点击。
-        // 优先用预存缩略图（本身就是 480px 小图），没有再把动画快照缩到 480。
-        var stored = RunningApps.GetStoredShots(root, TimeSpan.FromMinutes(30))
-            .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh));
-        var last = RunningApps.GetLastVisibleRect(root, TimeSpan.FromMinutes(30));
-        var snap = RunningApps.GetSnapshotState(root, TimeSpan.FromMinutes(30));
-        if (stored != null && last != null && RectClose(last.Value, r, 4))
+        // 6683305 的预盖条件（刻意苛刻）：只用"3 秒内刚抓过的前台画面"，且矩形和当前窗口对得上
+        // （±4px）。拿不到合格素材就宁可不预盖——屏幕上不会多出任何东西，鼠标也不被挡，
+        // 点到的一直是真窗口。有合格素材才先盖上：0x16 到来时窗口在替身下面消失，看不到"先闪一下"。
+        var recent = RunningApps.GetFreshForeground(root, TimeSpan.FromSeconds(3));
+        if (recent != null &&
+            Math.Abs(recent.Value.RectPx.Left - r.Left) <= 4 && Math.Abs(recent.Value.RectPx.Top - r.Top) <= 4 &&
+            Math.Abs(recent.Value.RectPx.Width - r.Width) <= 4 && Math.Abs(recent.Value.RectPx.Height - r.Height) <= 4)
         {
-            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((stored, last.Value)), token, stale: true);
-        }
-        else if (snap != null && RectClose(snap.Value.RectPx, r, 4))
-        {
-            var small = RunningApps.Downscale(snap.Value.Shot, 480) ?? snap.Value.Shot;
-            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>((small, snap.Value.RectPx)), token, stale: true);
+            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(recent), token, stale: true);
         }
 
         // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
         WarmClaimTexture(root, prep, token);
-
-        // 认领期间每 40ms 看一眼目标窗口：被关掉 / 隐藏 / 挪动 / 最大化还原了，说明这次点的不是最小化
-        // （点 ✕ 关窗口、点 □ 最大化…），替身必须马上撤，不能等满 400ms——
-        // 否则关掉的窗口还以一张静态截图的样子留在屏幕上（"点 ✕ 没有真的关掉"的观感）。
-        var claimStart = _clock.Elapsed.TotalMilliseconds;
-        var poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
-        poll.Tick += (_, _) =>
+        // 150ms 没等到 0x16 就当猜错了：撤替身、把系统过渡还回去。不轮询、不开洞、不记 notmin——
+        // 拿不准就让给系统，系统动画朴素但永不闪、永不吞点击。
+        _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
         {
-            if (!ReferenceEquals(_claimToken, token) || _pendingClaim == null) { poll.Stop(); return; }   // 已兑现 / 已被覆盖
-            var expired = _clock.Elapsed.TotalMilliseconds - claimStart >= ClaimWindowMs;
-            if (!expired && !ClaimTargetChanged(root)) return;
-            poll.Stop();
-            if (!ReferenceEquals(_claimToken, token)) return;
-            if (!expired) RunLog.AppendFly($"minhook: claim dropped, target closed/moved hwnd={root}");
-            DropPendingClaim();
-        };
-        poll.Start();
-    }
-
-    /// <summary>认领期间目标窗口是否已经"不是在最小化路上"：关闭、隐藏、位置/大小变了（最大化/还原/被拖动）。</summary>
-    private bool ClaimTargetChanged(IntPtr hwnd)
-    {
-        if (!Native.IsWindow(hwnd)) return true;
-        if (Native.IsIconic(hwnd)) return false;                 // 正在最小化：等 0x16 来兑现
-        if (!Native.IsWindowVisible(hwnd)) return true;          // 被关闭 / 隐藏到托盘
-        var now = RunningApps.VisibleRectPx(hwnd);
-        return now != null && !_claimRectPx.IsEmpty && !RectClose(now.Value, _claimRectPx, 6);
-    }
-
-    /// <summary>
-    /// 在预盖的替身上、按下点周围挖一个洞（±110 DIP × ±30 DIP，覆盖这一排标题栏按钮），
-    /// 让随后的鼠标抬起落到真窗口上。洞外照常盖着；0x16 到来播动画前会把洞补上。
-    /// </summary>
-    private void ApplyClaimClickHole(DCompFlyLayer layer, Rect windowRectPx, Rect fromRel)
-    {
-        try
-        {
-            if (_claimPressPt is not { } pt) return;
-            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
-            // 替身窗口左上角的屏幕坐标 = 窗口屏幕矩形 - 窗口在替身里的相对矩形
-            var ox = windowRectPx.Left - fromRel.Left;
-            var oy = windowRectPx.Top - fromRel.Top;
-            var halfW = 110 * dpi;
-            var halfH = 30 * dpi;
-            var x = (int)Math.Floor(pt.X - ox - halfW);
-            var y = (int)Math.Floor(pt.Y - oy - halfH);
-            layer.SetClickHole(x, y, (int)Math.Ceiling(halfW * 2), (int)Math.Ceiling(halfH * 2));
-
-            // 自检：按下点此刻命中的是谁？命中替身就说明洞没生效（日志里看这一行就能定位"点不动"）
-            var hit = Native.WindowFromPoint(new Native.POINT { X = pt.X, Y = pt.Y });
-            RunLog.AppendFly($"minhook: claim click-hole at={pt.X},{pt.Y} hit={hit} layer={layer.Hwnd} " +
-                             $"{(hit == layer.Hwnd ? "STILL-ON-LAYER" : "ok")}");
-        }
-        catch (Exception ex)
-        {
-            RunLog.AppendFly("minhook: claim click-hole failed " + ex.Message);
-        }
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!ReferenceEquals(_claimToken, token)) return;   // 已被新的认领覆盖
+                DropPendingClaim();
+            });
+        });
     }
 
     /// <summary>认领没兑现（这次点击不是最小化）：撤掉预盖的替身，把系统过渡还回去。</summary>
@@ -5712,15 +5255,8 @@ public partial class DockWindow : Window
     {
         var c = _pendingClaim;
         if (c == null) return;
-        // 先取按下点/窗口矩形：下面会清空它们，但"认领没兑现"的记忆必须用这两个值。
-        // （之前记录写在清空之后，导致 not-min 永远记不上——日志里 claim expired 25 次、
-        //   remember not-min 0 次，点 □ 每次都重新认领、每次都关掉系统过渡。）
-        var pressPt = _claimPressPt;
-        var pressRect = _claimRectPx;
-        var pressKey = _claimKey;
         _pendingClaim = null;
         _claimPressPt = null;
-        _claimKey = null;
 
         var shown = _claimLayerShown;
         if (shown != null && shown.Value.Hwnd == c.Value.Hwnd)
@@ -5731,10 +5267,6 @@ public partial class DockWindow : Window
         }
 
         EnableTransitions(c.Value.Hwnd);
-        // 0x16 没来 = 这次点的不是最小化（□/✕/工具栏图标）：把位置记成"非最小化"，
-        // 以后同样位置直接放行，不再关系统过渡、不再等 0x16。
-        if (pressPt is { } pt && !pressRect.IsEmpty)
-            RememberButton(c.Value.Hwnd, pressRect, pt.X, pt.Y, isMin: false, key: pressKey);
         RunLog.AppendFly($"minhook: claim expired hwnd={c.Value.Hwnd} (no 0x16)");
     }
 
@@ -5783,8 +5315,6 @@ public partial class DockWindow : Window
 
                 if (!PrepareFly(shot, rectPx, iconPx.Value, 1f, out var fromRel, out var iconRel, out var layer)) return;
                 layer!.PresentStatic(fromRel);
-                // 替身盖上了，但鼠标抬起还没发生：必须让点击穿过去，否则标题栏按钮（最小化/□/✕）点了没反应
-                ApplyClaimClickHole(layer, rectPx, fromRel);
                 _claimLayerShown = (hwnd, fromRel, iconRel);
                 RunLog.AppendFly($"minhook: claim layer armed hwnd={hwnd}{(stale ? " (recent-foreground, fresh shot pending)" : "")}");
             });
@@ -5831,7 +5361,6 @@ public partial class DockWindow : Window
 
                 _selfMinimizing.Add(hwnd);
                 var preLayer = _dcompFly!;
-                preLayer.ClearClickHole();      // 动画期间替身要整块盖着
                 RunLog.AppendFly($"minhook: claimed play prewarmed hwnd={hwnd}");
                 preLayer.PlayAnimation(shown!.Value.FromRel, shown.Value.IconRel, MinDurationMs, 1f, 0f, genie: true, () =>
                 {
@@ -6145,38 +5674,16 @@ public partial class DockWindow : Window
         var customCaption = false;
         if (!isMinButton && (ht == Native.HTCLIENT || ht == Native.HTCAPTION))
         {
-            // 自绘标题栏（Electron/Qt/自绘 WPF）整块返回 HTCLIENT，拿不到 HTMINBUTTON。
-            // 不再按"从右往左第 3 个 46 DIP 槽"猜最小化——MiniCode 的 □ 最大化、浏览器工具栏的
-            // 放大图标都落在这个槽里被当成最小化，真正的最小化反而认不出（用户报的误判就是它）。
-            // 现在只用"被 0x16 证实过的地方"吞点击；没证实过的位置一律放行 + 认领，
-            // 让系统事件证明这次点击到底是不是最小化（证实后记住，下次直接吞）。
-            var r = RunningApps.VisibleRectPx(root) ?? RunningApps.WindowRectPx(root);
-            if (r != null)
+            // 自绘标题栏（Electron/Qt/自绘 WPF）整块返回 HTCLIENT，永远等不到 HTMINBUTTON，
+            // 于是这些应用的最小化一律漏给系统（日志里 ZCode 10 次最小化 0 次拦截）。
+            // 6683305 原版做法：只认"从右往左第 3 个按钮槽"这一小块几何，命中才吞点击；
+            // 没命中一律放行 + 认领，让 0x16 证明这次点击是不是最小化。不记按钮位置。
+            customCaption = HitCustomCaptionMinButton(root, x, y, out var zone);
+            isMinButton = customCaption;
+            if (!isMinButton && zone)
             {
-                var mem = LookupButtonMemory(root, r.Value, x, y);
-                if (mem == true)
-                {
-                    isMinButton = true;
-                    customCaption = true;
-                    RunLog.AppendFly($"minhook: down path=learned-min hwnd={root} ht={ht} at={x},{y}");
-                }
-                else if (mem == false)
-                {
-                    // 已证实不是最小化（□/✕/工具栏图标）：直接放行，连认领都不做
-                    RunLog.AppendFly($"minhook: down path=learned-notmin hwnd={root} ht={ht} at={x},{y}");
-                    return false;
-                }
-                else
-                {
-                    RunLog.AppendFly($"minhook: down path=claim-first hwnd={root} ht={ht} at={x},{y}");
-                    TryClaimMinimize(root, x, y);
-                    return false;
-                }
-            }
-            else
-            {
-                TryClaimMinimize(root, x, y);
-                return false;
+                // 落在"最小化按钮可能的位置"却判定不成：必须留痕，否则这类漏拦永远是静默的
+                RunLog.AppendFly($"minhook: miss hwnd={root} ht={ht} at={x},{y} (caption-right zone, not min-button slot)");
             }
         }
         else if (!isMinButton)
@@ -6185,6 +5692,14 @@ public partial class DockWindow : Window
             // 注意：这里以前写成 `ht != HTMAXBUTTON` 才 return，结果 ht=9（最大化/还原）会漏到
             // 下面的拦截路径，点"最大化/还原"被当成最小化 —— LanChat 就是这样被误最小化的
             // （日志 `down on ... ht=9` 紧跟 `intercept minimize`）。
+            return false;
+        }
+
+        if (!isMinButton)
+        {
+            // 标准按钮和几何都没认出来，但点击确实落在标题条右侧按钮区。
+            // 不再猜"是不是最小化"：一律放行 + 认领，等 0x16 事件证明（见 TryClaimMinimize）。
+            TryClaimMinimize(root, x, y);
             return false;
         }
 

@@ -227,6 +227,24 @@ internal static class VirtualDesktop
         return true;
     }
 
+    /// <summary>
+    /// 窗口是否在指定虚拟桌面上：只查窗口的桌面 id 并和给定值比较，不依赖"当前桌面"缓存，
+    /// 也不管 DWM 遮蔽 —— 切桌面瞬间（遮蔽还没解除、全量枚举拿不到东西时）用它做逐个预筛。
+    /// 查不到时返回 true（保守保留，等全量枚举结算）。
+    /// </summary>
+    public static bool IsWindowOnDesktopId(IntPtr hwnd, Guid desktopId)
+    {
+        var m = Manager();
+        if (m == null || hwnd == IntPtr.Zero || desktopId == Guid.Empty) return true;
+        try
+        {
+            if (m.GetWindowDesktopId(hwnd, out var own) == 0 && own != Guid.Empty)
+                return own == desktopId;
+        }
+        catch { }
+        return true;
+    }
+
     /// <summary>Dock 自己是不是在当前桌面（它被 cloak 就说明用户切走了）。</summary>
     public static bool SelfOnCurrentDesktop()
     {
@@ -450,6 +468,18 @@ internal static class VirtualDesktop
     private static DispatcherTimer? _deskCheckTimer;
     private static Guid _knownDesktopGuid;
 
+    // 最近一次"桌面切换"确认到的新桌面 GUID。只有注册表已更新、且和旧桌面不同才算"确认"；
+    // 没确认（读不到/还没变）时预筛绝不能拿旧 GUID 筛——那会把新桌面的图标误收掉。
+    private static Guid _switchTargetGuid;
+    private static bool _switchTargetFresh;
+
+    /// <summary>本次桌面切换是否已确认目标桌面 GUID（预筛收拢用它；没确认就退回枚举结算）。</summary>
+    public static bool TryGetSwitchTargetDesktop(out Guid id)
+    {
+        id = _switchTargetGuid;
+        return _switchTargetFresh && id != Guid.Empty;
+    }
+
     /// <summary>一簇 cloak/uncloak 事件合并成一次"当前桌面是否变了"的检查；delayMs 给 DWM 留出解除遮蔽的时间。</summary>
     private static void ScheduleDesktopCheck(int delayMs = 30)
     {
@@ -490,10 +520,13 @@ internal static class VirtualDesktop
         if (TryGetCurrentDesktopId(out var cur, forceRefresh: true) && cur != Guid.Empty && cur != _knownDesktopGuid)
         {
             _knownDesktopGuid = cur;
+            _switchTargetGuid = cur;
+            _switchTargetFresh = true;      // 注册表已更新：预筛可以放心用这个 GUID 收拢别桌面图标
             RunLog.AppendFly($"vdesk: 桌面切换 -> {Short(cur)}");
         }
         else
         {
+            _switchTargetFresh = false;     // GUID 没读到/还没变：预筛没有可靠目标，退回枚举结算
             // GUID 还没更新（注册表有一两百毫秒延迟）：不能因为读不到就当没切换 ——
             // 这时枚举会用 cloak 判断（过渡期），照样能算对。
             RunLog.AppendFly("vdesk: 窗口遮蔽变化 -> 按切桌面刷新");

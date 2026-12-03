@@ -16,13 +16,15 @@
         FontFamily="Microsoft YaHei UI, Segoe UI"
         TextOptions.TextFormattingMode="Ideal">
 
+    <!-- 输入宿主：像素全部由 DCompDockLayer（D3D11 + DirectComposition 专用渲染线程）绘制，
+         WPF 内容只剩这块透明的鼠标热区 —— 分层窗口不再有任何 WPF 渲染回调，软件渲染成本归零。
+         Alpha=0.01 的画刷让热区参与命中测试，GDI 截图里不可见。 -->
     <Grid x:Name="Root">
-        <!-- Dock 条本体：半透明深色圆角，贴屏幕底边 -->
         <Border x:Name="Bar"
-                Height="60"
+                Height="66"
                 VerticalAlignment="Bottom"
-                Margin="0,0,0,6"
-                Background="Transparent"
+                Margin="0,0,0,0"
+                Background="#03FFFFFF"
                 BorderThickness="0">
 
             <Border.ContextMenu>
@@ -78,26 +80,6 @@
                     <MenuItem Header="退出 Dock" Click="OnExitClick" />
                 </ContextMenu>
             </Border.ContextMenu>
-
-            <Grid>
-                <!-- 条的背景（圆角 + 渐变 + 描边）预渲染成位图，动画每帧只需 blit。
-                     像 macOS 一样，图标放大时底座会跟着变宽，所以拆成三段：
-                     左圆角 / 1px 中段（横向拉伸）/ 右圆角——圆角永远不会被拉变形。
-                     位置由 DockWindow.SetBarBounds 按设备像素对齐。 -->
-                <Canvas x:Name="BgCanvas" IsHitTestVisible="False" ClipToBounds="False">
-                    <Image x:Name="BgLeft" Stretch="Fill" IsHitTestVisible="False" />
-                    <Image x:Name="BgMid" Stretch="Fill" IsHitTestVisible="False" />
-                    <Image x:Name="BgRight" Stretch="Fill" IsHitTestVisible="False" />
-                    <!-- 设置中心选了自定义背景图时用这一层（整条一个 ImageBrush，圆角靠 Border 裁），
-                         默认隐藏，此时上面三片渐变也隐藏 -->
-                    <Grid x:Name="BgImageBox" Visibility="Collapsed" Height="60" IsHitTestVisible="False">
-                        <Border x:Name="BgImageFill" CornerRadius="18" />
-                        <Border x:Name="BgImageDim" CornerRadius="18" Background="#000000" Opacity="0.35" />
-                        <Border CornerRadius="18" BorderBrush="#3DFFFFFF" BorderThickness="1" />
-                    </Grid>
-                </Canvas>
-                <Canvas x:Name="IconCanvas" ClipToBounds="False" />
-            </Grid>
         </Border>
     </Grid>
 </Window>

@@ -516,65 +516,10 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
-    // ---------------- 点击穿透洞 ----------------
-    //
-    // 这个窗口只有 WS_EX_TRANSPARENT（没有 WS_EX_LAYERED），WM_NCHITTEST 返回 HTTRANSPARENT。
-    // 这个组合只对"同一线程的窗口"穿透——跨进程的应用窗口并不保证收得到点击。实测表现：
-    // 认领期间替身一盖上，鼠标抬起就落在替身上被丢掉，标题栏上的 最小化/□/✕ 点了没反应，
-    // 一过期（400ms）替身撤掉，窗口还在，用户得再点一次（像是"点的是截图，不是真窗口"）。
-    // 不改窗口样式（不敢在没法实测的情况下动 DComp 窗口的 LAYERED），改用窗口区域：
-    // 区域之外的点系统不会当成这个窗口的一部分，命中测试直接落到下面的真窗口，跨进程也成立。
-    // 洞之外的部分照常显示；就算 DWM 没按区域裁剪画面，也只是替身依旧完整盖着、点击仍然能穿过去。
-    private bool _holeSet;
-    private int _showW, _showH;
-
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
-    [DllImport("gdi32.dll")] private static extern int CombineRgn(IntPtr dest, IntPtr src1, IntPtr src2, int mode);
-    [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
-
     public IntPtr Hwnd => _hwnd;
-
-    /// <summary>在替身窗口上挖一个洞（窗口客户区坐标，物理像素），洞里的点击落到下面的真窗口。</summary>
-    public void SetClickHole(int x, int y, int w, int h)
-    {
-        if (_hwnd == IntPtr.Zero || _showW <= 0 || _showH <= 0 || w <= 0 || h <= 0) return;
-        IntPtr full = IntPtr.Zero, hole = IntPtr.Zero;
-        try
-        {
-            full = CreateRectRgn(0, 0, _showW, _showH);
-            hole = CreateRectRgn(x, y, x + w, y + h);
-            if (full == IntPtr.Zero || hole == IntPtr.Zero) return;
-            CombineRgn(full, full, hole, 4 /* RGN_DIFF */);
-            if (SetWindowRgn(_hwnd, full, false) != 0)
-            {
-                full = IntPtr.Zero;         // 设置成功后区域归系统所有，不能再释放
-                _holeSet = true;
-            }
-        }
-        catch (Exception ex)
-        {
-            RunLog.AppendFly("dcomp: SetClickHole failed " + ex.Message);
-        }
-        finally
-        {
-            if (hole != IntPtr.Zero) Native.DeleteObject(hole);
-            if (full != IntPtr.Zero) Native.DeleteObject(full);
-        }
-    }
-
-    /// <summary>去掉洞（恢复整块窗口）。Show() 会自动调用，播动画前也要调。</summary>
-    public void ClearClickHole()
-    {
-        if (!_holeSet || _hwnd == IntPtr.Zero) return;
-        _holeSet = false;
-        try { SetWindowRgn(_hwnd, IntPtr.Zero, false); } catch { /* 失败也只是洞还在，不影响动画 */ }
-    }
 
     public void Show(int x, int y, int w, int h)
     {
-        ClearClickHole();      // 上一次认领留下的洞不能带到下一段动画里
-        _showW = w;
-        _showH = h;
         // 虚拟桌面：宿主窗口是在启动那一刻的桌面上建的，切过桌面后要先搬过来，否则动画画在用户看不见的桌面上。
         VirtualDesktop.EnsureOnCurrentDesktop(_hwnd, "dcomp");
         // 窗口必须覆盖整个目标区域：visual 内容超出窗口矩形会被 DWM 裁剪（降采样时窗口≠swapchain 尺寸）。
