@@ -480,8 +480,12 @@ internal static class RunningApps
 
             lock (SnapshotLock)
             {
-                if (Snapshots.TryGetValue(fg, out var old) && old.FromAnim)
-                    return;   // 动画快照比"随手抓的前台图"更有价值，别覆盖
+                // 动画快照比"随手抓的前台图"更有价值，别覆盖——但前提是它和窗口现在的位置/大小还对得上。
+                // 窗口还原后被挪动或改了大小，旧快照的矩形就是错的：之后用 Win+D / 程序自己最小化，
+                // 还原动画会飞向旧位置，真窗口一出现就"跳"一下（用户看到的"打开界面偶尔闪一下"的来源之一）。
+                if (Snapshots.TryGetValue(fg, out var old) && old.FromAnim &&
+                    RectNear(old.RectPx, state.Value.RectPx, 6))
+                    return;
 
                 Snapshots[fg] = (state.Value.Shot, state.Value.RectPx, DateTime.UtcNow, false);
                 TrimSnapshots();
@@ -539,6 +543,26 @@ internal static class RunningApps
             TrimSnapshots();
         }
     }
+
+    /// <summary>
+    /// 事件路径补拍用：位置没变就保留原来的（可能是动画起手的高质量图），
+    /// 位置/大小变了就换成新的——旧快照的落点已经不对，留着只会在还原时"飞错地方再跳一下"。
+    /// </summary>
+    public static void StoreSnapshotIfBetter(IntPtr hwnd, BitmapSource shot, Rect rectPx)
+    {
+        if (!Validate(shot, rectPx, "StoreSnapshotIfBetter")) return;
+        lock (SnapshotLock)
+        {
+            if (Snapshots.TryGetValue(hwnd, out var old) && IsUsableRect(old.RectPx) && RectNear(old.RectPx, rectPx, 6))
+                return;
+            Snapshots[hwnd] = (shot, rectPx, DateTime.UtcNow, true);
+            TrimSnapshots();
+        }
+    }
+
+    private static bool RectNear(Rect a, Rect b, double tol) =>
+        Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol &&
+        Math.Abs(a.Width - b.Width) <= tol && Math.Abs(a.Height - b.Height) <= tol;
 
     /// <summary>超上限时先淘汰"随手抓的前台图"，动画快照留到最后。</summary>
     private static void TrimSnapshots()
@@ -809,9 +833,17 @@ internal static class RunningApps
     /// （预览要 480 宽就建 480 宽的宿主，比抓 4K 再缩更快更清楚）。
     /// 失败返回 null，调用方继续走原有兜底。
     /// </summary>
+    /// <summary>
+    /// 最近一次 CaptureViaDwm 返回 null 的原因（只在调用线程上读，紧跟着调用读）：
+    /// 1 = DWM 缩略图根本挂不上/查不到尺寸（例如目标是更高权限的窗口）——再试也没用；
+    /// 2 = 挂上了，但这一帧是黑/纯色/残帧——窗口可能还没画完，值得等一会儿再试。
+    /// </summary>
+    [ThreadStatic] public static int LastDwmFailStage;
+
     public static BitmapSource? CaptureViaDwm(IntPtr hwnd, int targetWidth)
     {
-        if (hwnd == IntPtr.Zero) return null;
+        LastDwmFailStage = 0;
+        if (hwnd == IntPtr.Zero) { LastDwmFailStage = 1; return null; }
         var w = Math.Max(64, Math.Min(2560, targetWidth));
         IntPtr host = IntPtr.Zero, thumb = IntPtr.Zero;
         try
@@ -820,11 +852,11 @@ internal static class RunningApps
             host = Native.CreateWindowExW(Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE,
                 "Static", "", Native.WS_POPUP | Native.SS_BLACKRECT,
                 -4000, -4000, 8, 8, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            if (host == IntPtr.Zero) return null;
+            if (host == IntPtr.Zero) { LastDwmFailStage = 1; return null; }
             Native.ShowWindow(host, Native.SW_SHOWNA);     // 要在"显示"状态 DWM 才会往上合成（屏幕外没关系）
 
-            if (IndirectRegister(host, hwnd, out thumb) != 0) return null;
-            if (Native.DwmQueryThumbnailSourceSize(thumb, out var src) != 0 || src.cx <= 0 || src.cy <= 0) return null;
+            if (IndirectRegister(host, hwnd, out thumb) != 0) { LastDwmFailStage = 1; return null; }
+            if (Native.DwmQueryThumbnailSourceSize(thumb, out var src) != 0 || src.cx <= 0 || src.cy <= 0) { LastDwmFailStage = 1; return null; }
 
             // 宿主比例必须和源窗口一致，否则缩略图只能按比例塞进去，四周留一圈黑（= 用户看到的"黑边"）
             var h = (int)Math.Round((double)w * src.cy / src.cx);
@@ -839,7 +871,7 @@ internal static class RunningApps
                 fVisible = true,
                 rcDestination = new Native.RECT { Left = 0, Top = 0, Right = w, Bottom = h },
             };
-            if (Native.DwmUpdateThumbnailProperties(thumb, ref props) != 0) return null;
+            if (Native.DwmUpdateThumbnailProperties(thumb, ref props) != 0) { LastDwmFailStage = 1; return null; }
 
             // 刚建好/刚改过尺寸的宿主，DWM 有时只合成了一部分：拷出来四周是一圈黑底（黑边），
             // 或者整张还是空的黑底。这里先等两帧，再按"外圈一圈全黑 + 中间有内容"判残帧并重试。
@@ -862,12 +894,15 @@ internal static class RunningApps
             if (shot != null && HasBlackEdgeFrame(shot))
             {
                 RunLog.AppendFly($"dwm: reject black-edge frame hwnd={hwnd} {shot.PixelWidth}x{shot.PixelHeight}");
+                LastDwmFailStage = 2;
                 return null;
             }
+            if (shot == null) LastDwmFailStage = 2;     // 挂上了但 PrintHostWindow 判成黑/纯色
             return shot;
         }
         catch
         {
+            LastDwmFailStage = 1;
             return null;
         }
         finally
@@ -1020,6 +1055,132 @@ internal static class RunningApps
         catch
         {
             return -1;
+        }
+    }
+
+    /// <summary>
+    /// 这张画面能不能当"这个窗口"的替身画面（最小化/还原动画的纹理）。
+    /// 为什么需要：DWM 对已最小化窗口给的缩略图不一定是窗口内容——有的应用（UWP / Chromium / Electron / 设置了
+    /// 图标式缩略图的程序）拿到的是"应用图标放在一块纯色底上"，或者尺寸比例根本不是窗口的。
+    /// 它不是全黑、也不是纯色，会通过 IsUnusableShot，直接当纹理拉到窗口大小，看起来就是"应用图标在放大"。
+    /// 这里按两条硬指标挡掉：①比例和该窗口可见矩形差太多；②"四周一圈纯色 + 中间一小块居中内容"（图标式画面）。
+    /// </summary>
+    public static bool IsPlausibleWindowShot(BitmapSource? shot, Rect expectedRectPx, out string reason,
+        bool checkIconLike = true)
+    {
+        reason = "";
+        if (shot == null) { reason = "null"; return false; }
+        if (shot.PixelWidth < 64 || shot.PixelHeight < 48) { reason = $"tiny {shot.PixelWidth}x{shot.PixelHeight}"; return false; }
+
+        if (expectedRectPx.Width > 0 && expectedRectPx.Height > 0)
+        {
+            var a = (double)shot.PixelWidth / shot.PixelHeight;
+            var b = expectedRectPx.Width / expectedRectPx.Height;
+            if (Math.Abs(a / b - 1.0) > 0.15)
+            {
+                reason = $"aspect shot={a:0.00} rect={b:0.00}";
+                return false;
+            }
+        }
+
+        // 屏幕/PrintWindow 抓的真窗口（拦截路径存的快照）不需要这条：小而居中的启动画面类窗口有被误判的可能。
+        // 它只用来挡 DWM 对最小化窗口给的"图标式缩略图"。
+        if (checkIconLike && LooksLikeIconFrame(shot)) { reason = "icon-like"; return false; }
+        return true;
+    }
+
+    /// <summary>
+    /// "图标式画面"检测：在 96x60 的网格上抽样亮度——外圈两格几乎同色（纯色底），
+    /// 而内部有内容、且内容的外接框小、居中、接近方形。真窗口的标题栏/侧栏/文字不会满足这组条件。
+    /// 只读取抽样的 60 行，不会把 4K 大图整张拷出来。
+    /// </summary>
+    public static bool LooksLikeIconFrame(BitmapSource shot)
+    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w < 64 || h < 48) return false;
+
+            const int gx = 96, gy = 60;
+            var luma = new int[gx * gy];
+            var row = new byte[w * 4];
+            for (var j = 0; j < gy; j++)
+            {
+                var y = Math.Min(h - 1, (int)((j + 0.5) * h / gy));
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, w * 4, 0);
+                for (var i = 0; i < gx; i++)
+                {
+                    var x = Math.Min(w - 1, (int)((i + 0.5) * w / gx));
+                    var o = x * 4;
+                    luma[j * gx + i] = (int)(0.114 * row[o] + 0.587 * row[o + 1] + 0.299 * row[o + 2]);
+                }
+            }
+
+            // 外圈（2 格宽）的中位亮度当底色
+            var ring = new List<int>();
+            for (var j = 0; j < gy; j++)
+                for (var i = 0; i < gx; i++)
+                    if (i < 2 || i >= gx - 2 || j < 2 || j >= gy - 2) ring.Add(luma[j * gx + i]);
+            ring.Sort();
+            var bg = ring[ring.Count / 2];
+            var flat = ring.Count(v => Math.Abs(v - bg) <= 8) / (double)ring.Count;
+            if (flat < 0.97) return false;     // 外圈有结构（标题栏/边框/内容）= 真窗口
+
+            int minX = gx, minY = gy, maxX = -1, maxY = -1, n = 0;
+            for (var j = 2; j < gy - 2; j++)
+                for (var i = 2; i < gx - 2; i++)
+                    if (Math.Abs(luma[j * gx + i] - bg) > 14)
+                    {
+                        n++;
+                        if (i < minX) minX = i;
+                        if (i > maxX) maxX = i;
+                        if (j < minY) minY = j;
+                        if (j > maxY) maxY = j;
+                    }
+            if (n < 6) return false;           // 内部也是一片纯色：交给 IsUnusableShot 去判，这里不管
+
+            var bw = (maxX - minX + 1) / (double)gx;          // 外接框占宽比
+            var bh = (maxY - minY + 1) / (double)gy;
+            var cx = (minX + maxX + 1) / 2.0 / gx;
+            var cy = (minY + maxY + 1) / 2.0 / gy;
+            var pxAspect = (bw * w) / Math.Max(1.0, bh * h);   // 外接框的像素宽高比
+
+            return bw <= 0.38 && bh <= 0.55
+                   && Math.Abs(cx - 0.5) <= 0.12 && Math.Abs(cy - 0.5) <= 0.12
+                   && pxAspect >= 0.5 && pxAspect <= 2.0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 排查用：在 %LOCALAPPDATA%\MacDockPrototype\ 下放一个空文件 dump-shots.flag，
+    /// 之后每次最小化/还原用到的画面都会存成 PNG 到 shots\ 目录（只留最近 30 张）。
+    /// 没有这个文件时什么都不做。
+    /// </summary>
+    public static void DumpShot(string tag, BitmapSource? shot)
+    {
+        try
+        {
+            if (shot == null || !File.Exists(Path.Combine(RunLog.Dir, "dump-shots.flag"))) return;
+            var dir = Path.Combine(RunLog.Dir, "shots");
+            Directory.CreateDirectory(dir);
+            var name = $"{DateTime.Now:HHmmss_fff}_{tag}_{shot.PixelWidth}x{shot.PixelHeight}.png";
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(shot));
+            using (var fs = File.Create(Path.Combine(dir, name))) enc.Save(fs);
+            var old = new DirectoryInfo(dir).GetFiles("*.png").OrderBy(f => f.CreationTimeUtc).ToList();
+            for (var i = 0; i < old.Count - 30; i++)
+            {
+                try { old[i].Delete(); } catch { /* 清理失败无所谓 */ }
+            }
+        }
+        catch
+        {
+            // 转储只是排查工具，失败不影响动画
         }
     }
 
