@@ -55,6 +55,9 @@ internal sealed class WindowPreviewWindow : Window
     /// <summary>用户点了某张卡片（Hwnd 就是那个窗口）。</summary>
     public event Action<PreviewItem>? Chosen;
 
+    /// <summary>用户点了卡片上的 ✕：真的关掉那个窗口（走 WM_CLOSE，和点窗口自己的关闭按钮一致）。</summary>
+    public event Action<PreviewItem>? CloseRequested;
+
     public IReadOnlyList<PreviewItem> Items => _items;
     public bool IsOpen { get; private set; }
     public IntPtr Hwnd { get; private set; }
@@ -280,6 +283,42 @@ internal sealed class WindowPreviewWindow : Window
         var thumbHost = new Grid { Height = ThumbHeight };
         thumbHost.Children.Add(placeholder);
         thumbHost.Children.Add(thumbBox);
+
+        // 卡片右上角的 ✕：真的关掉这个窗口（走 WM_CLOSE，和点窗口自己的关闭按钮一样）。
+        // 只吃自己这一下点击，不触发"切换到这个窗口"。
+        var closeBadge = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Background = Frozen(Color.FromArgb(0x66, 0x00, 0x00, 0x00)),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(6),
+            Cursor = Cursors.Hand,
+            ToolTip = "关闭这个窗口",
+            Child = new TextBlock
+            {
+                Text = "✕",
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        var closeBadgeIdle = closeBadge.Background;
+        var closeBadgeHot = Frozen(Color.FromArgb(0xD8, 0xD1, 0x1A, 0x1A));
+        closeBadge.MouseEnter += (_, _) => closeBadge.Background = closeBadgeHot;
+        closeBadge.MouseLeave += (_, _) => closeBadge.Background = closeBadgeIdle;
+        // 按下/抬起都在这里吃掉：卡片自己的"切换窗口"和 Dock 的点击都不该被带起来
+        closeBadge.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        closeBadge.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            CloseRequested?.Invoke(item);
+        };
+        thumbHost.Children.Add(closeBadge);
 
         if (item.Minimized)
         {

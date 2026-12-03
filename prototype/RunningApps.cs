@@ -426,7 +426,9 @@ internal static class RunningApps
         // 非前台窗口的 PrintWindow 图常带透明孔洞（未绘制区域 RGB=0,A=0），贴到不透明的替身层上就是一圈黑边。
         // DWM 那条路是"宿主黑底 + 缩略图铺满"，整张不透明、尺寸也准，所以优先用它；失败再退回 PrintWindow。
         var dwm = CaptureViaDwm(hwnd, 1600);
-        if (dwm != null && wr != null && IsUsableRect(wr.Value)) return (dwm, wr.Value);
+        var dwmTrim = LastDwmTrim;      // 紧跟调用读（线程静态）
+        if (dwm != null && wr != null && IsUsableRect(wr.Value))
+            return (dwm, PairedRect(hwnd, wr.Value, dwm, dwmTrim.L, dwmTrim.T, dwmTrim.R, dwmTrim.B, dwmTrim.SrcW, dwmTrim.SrcH));
         var captured = Capture(hwnd);
         if (captured != null && wr != null && IsUsableRect(wr.Value))
         {
@@ -438,7 +440,11 @@ internal static class RunningApps
                 RunLog.AppendFly($"capture: drop black-edge frame hwnd={hwnd} {captured.PixelWidth}x{captured.PixelHeight}");
                 return null;
             }
-            return (captured, wr.Value);
+            // PrintWindow 按整窗矩形出图（1:1），外围隐形边框同样是黑的：裁掉并重新配矩形
+            var preW = captured.PixelWidth;
+            var preH = captured.PixelHeight;
+            var trimmed = TrimInvisibleBorder(captured, out var cl, out var ct, out var cr, out var cb);
+            return (trimmed, PairedRect(hwnd, wr.Value, trimmed, cl, ct, cr, cb, preW, preH));
         }
         return null;
     }
@@ -840,9 +846,107 @@ internal static class RunningApps
     /// </summary>
     [ThreadStatic] public static int LastDwmFailStage;
 
+    /// <summary>
+    /// 最近一次 CaptureViaDwm 成功出图时裁掉的隐形边框（左/上/右/下，单位是出图前的像素）和出图前的尺寸。
+    /// 只在调用线程上、紧跟着调用读。CaptureWindow 用它把画面和矩形重新配成一对。
+    /// </summary>
+    [ThreadStatic] public static (int L, int T, int R, int B, int SrcW, int SrcH) LastDwmTrim;
+
+    /// <summary>
+    /// 裁掉截图四周"纯黑的隐形边框"。
+    /// Win10/11 的窗口矩形比看得见的窗口每边外扩约 7~8px（左/右/下，是缩放热区，完全透明）。
+    /// DWM 缩略图和 PrintWindow 都按整个窗口矩形出图，这圈透明区在黑底宿主 / 黑底位图里就是纯黑；
+    /// 替身层对窗口截图强制不透明（opaque=true），于是动画里窗口左/右/下三边多出黑条（= "打开动画出现黑边"）。
+    /// HasBlackEdgeFrame 只拦"四周一圈全黑 > 85%"，三边黑条约 68%，会漏过去。
+    /// 每侧最多裁 3% 宽（6~40px）：整行/整列几乎全黑（≥98.5%）才算边框；
+    /// 一路黑到上限说明是真内容（黑色侧栏、黑底画面），这一侧不裁。多裁 1px 去掉缩放产生的半透明过渡。
+    /// </summary>
+    public static BitmapSource TrimInvisibleBorder(BitmapSource shot, out int left, out int top, out int right, out int bottom)
+    {
+        left = top = right = bottom = 0;
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w < 64 || h < 48) return shot;
+            var stride = w * 4;
+            var px = new byte[stride * h];
+            conv.CopyPixels(px, stride, 0);
+            var maxPx = Math.Clamp((int)Math.Ceiling(w * 0.03), 6, 40);
+
+            bool Dark(int i) => px[i] <= 6 && px[i + 1] <= 6 && px[i + 2] <= 6;
+            bool ColDark(int x)
+            {
+                var bad = 0; var limit = (int)(h * 0.015);
+                for (var y = 0; y < h; y++)
+                    if (!Dark(y * stride + x * 4) && ++bad > limit) return false;
+                return true;
+            }
+            bool RowDark(int y)
+            {
+                var bad = 0; var limit = (int)(w * 0.015);
+                var o = y * stride;
+                for (var x = 0; x < w; x++)
+                    if (!Dark(o + x * 4) && ++bad > limit) return false;
+                return true;
+            }
+
+            int Scan(Func<int, bool> dark, int from, int step)
+            {
+                var k = 0;
+                while (k < maxPx && dark(from + step * k)) k++;
+                return k >= maxPx ? 0 : k;      // 一路黑到上限 = 真内容，不裁
+            }
+
+            var l = Scan(ColDark, 0, 1);
+            var r = Scan(ColDark, w - 1, -1);
+            var t = Scan(RowDark, 0, 1);
+            var b = Scan(RowDark, h - 1, -1);
+            if (l > 0) l++;
+            if (r > 0) r++;
+            if (t > 0) t++;
+            if (b > 0) b++;
+            if (l + r >= w / 2 || t + b >= h / 2) return shot;      // 裁得过头，肯定不是边框
+            if (l + t + r + b == 0) return shot;
+
+            var cropped = new CroppedBitmap(shot, new Int32Rect(l, t, w - l - r, h - t - b));
+            cropped.Freeze();
+            left = l; top = t; right = r; bottom = b;
+            return cropped;
+        }
+        catch
+        {
+            left = top = right = bottom = 0;
+            return shot;
+        }
+    }
+
+    /// <summary>
+    /// 把（已裁边的）画面和它对应的屏幕矩形配成一对。优先用 DWM 的可见矩形（比例对得上才用），
+    /// 否则按裁掉的像素从整窗矩形里扣出来——保证"画面画在哪、矩形就在哪"。
+    /// </summary>
+    private static Rect PairedRect(IntPtr hwnd, Rect windowRect, BitmapSource trimmed,
+        int l, int t, int r, int b, int preW, int preH)
+    {
+        var sx = preW > 0 && windowRect.Width > 0 ? preW / windowRect.Width : 1.0;
+        var sy = preH > 0 && windowRect.Height > 0 ? preH / windowRect.Height : 1.0;
+        var byTrim = new Rect(windowRect.Left + l / sx, windowRect.Top + t / sy,
+            Math.Max(1.0, windowRect.Width - (l + r) / sx), Math.Max(1.0, windowRect.Height - (t + b) / sy));
+
+        var vis = VisibleRectPx(hwnd);
+        if (vis != null && IsUsableRect(vis.Value) && trimmed.PixelHeight > 0 && vis.Value.Height > 0)
+        {
+            var a = (double)trimmed.PixelWidth / trimmed.PixelHeight;
+            var v = vis.Value.Width / vis.Value.Height;
+            if (Math.Abs(a / v - 1.0) < 0.03) return vis.Value;
+        }
+        return byTrim;
+    }
+
     public static BitmapSource? CaptureViaDwm(IntPtr hwnd, int targetWidth)
     {
         LastDwmFailStage = 0;
+        LastDwmTrim = default;
         if (hwnd == IntPtr.Zero) { LastDwmFailStage = 1; return null; }
         var w = Math.Max(64, Math.Min(2560, targetWidth));
         IntPtr host = IntPtr.Zero, thumb = IntPtr.Zero;
@@ -897,7 +1001,15 @@ internal static class RunningApps
                 LastDwmFailStage = 2;
                 return null;
             }
-            if (shot == null) LastDwmFailStage = 2;     // 挂上了但 PrintHostWindow 判成黑/纯色
+            if (shot == null) { LastDwmFailStage = 2; return null; }     // 挂上了但 PrintHostWindow 判成黑/纯色
+
+            // 窗口外围的隐形边框在黑底宿主上是纯黑：裁掉，否则动画里窗口三边带黑条
+            var preW = shot.PixelWidth;
+            var preH = shot.PixelHeight;
+            shot = TrimInvisibleBorder(shot, out var tl, out var tt, out var tr, out var tb);
+            LastDwmTrim = (tl, tt, tr, tb, preW, preH);
+            if (tl + tt + tr + tb > 0)
+                RunLog.AppendFly($"dwm: trimmed invisible border hwnd={hwnd} L{tl} T{tt} R{tr} B{tb} of {preW}x{preH}");
             return shot;
         }
         catch

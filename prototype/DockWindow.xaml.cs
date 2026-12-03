@@ -139,6 +139,8 @@ public partial class DockWindow : Window
     private readonly Dictionary<IntPtr, (BitmapSource Shot, double At)> _previewThumbCache = new();
     private WindowPreviewWindow? _preview;
     private DockEntry? _previewEntry;                // 正在为哪个图标显示预览
+    private string? _previewLiveExe;                 // 上一次"悬停时实时枚举窗口"的应用（节流用）
+    private double _previewLiveAt;
     private DockEntry? _previewWantEntry;            // 悬停计时中的目标（停够 PreviewDelay 才真弹）
     private double _previewWantSince;
     private double? _hoverPin;                       // 光标进到预览里时把"放大钉在被悬停的图标上"的位置
@@ -251,6 +253,7 @@ public partial class DockWindow : Window
         _preview = new WindowPreviewWindow();
         _preview.Warmup();
         _preview.Chosen += OnPreviewChosen;
+        _preview.CloseRequested += OnPreviewCloseRequested;
         FlyLayer.EnsureHost();   // 切片版兜底，预热避免首次卡顿
         EnsureDCompFly();        // DComp 替身层（主用）
         BuildFromScratch();
@@ -3163,24 +3166,9 @@ public partial class DockWindow : Window
         // 只把"没开在屏幕上"的窗口放进预览（用户 12-01 明确要求）：
         // 已经打开的窗口——不管是不是前台，只要还在屏幕上都算"已经打开"，一律不进预览；
         // 两个窗口都打开着，预览里就是空的（这时候只弹名称气泡）。预览只收最小化的窗口。
-        var items = new List<PreviewItem>();
-        var skipped = 0;
-        for (var i = 0; i < entry.Windows.Count && items.Count < 8; i++)
-        {
-            var w = entry.Windows[i];
-            if (w.Hwnd == IntPtr.Zero) continue;
-            // 最小化状态用即时查询：entry.Windows 每 1.5s 才刷新一次，刚最小化/还原的窗口
-            // 用缓存值会让卡片状态标错（实测：刚吸入图标就悬停，卡片还是旧状态）
-            var minimized = Native.IsIconic(w.Hwnd);
-            if (!minimized)
-            {
-                skipped++;
-                continue;
-            }
-            var title = string.IsNullOrWhiteSpace(w.Title) ? $"{entry.Name}（窗口 {items.Count + 1}）" : w.Title;
-            items.Add(new PreviewItem { Hwnd = w.Hwnd, Title = title, Minimized = minimized });
-        }
+        var items = BuildPreviewItems(entry, entry.Windows, out var skipped);
         if (items.Count < 1) return;
+        RefreshPreviewItemsSoon(entry);      // entry.Windows 是 4s 前的快照，悬停时再对一次真窗口列表
 
         // 名称气泡让位（它的"位置没变就不动"去重也要重置，否则下次回到同一处出不来）
         _tipName = null;
@@ -3204,6 +3192,82 @@ public partial class DockWindow : Window
                          $"anchor={centerX:0},{iconTop - 8:0} at={_preview.Left:0},{_preview.Top:0}");
         StartPreviewTracking();
         CapturePreviewThumbs(entry, items);
+    }
+
+    /// <summary>
+    /// 从窗口列表里挑"该进预览"的卡片：窗口还在（没被关掉）、还看得见（隐藏到托盘的不算）、已最小化。
+    /// 三个条件都要即时查：<paramref name="windows"/> 可能来自 4 秒前那次刷新，
+    /// 里面既有刚关掉/刚隐藏的窗口（会多出一张卡），也可能缺刚开的新窗口。
+    /// </summary>
+    private static List<PreviewItem> BuildPreviewItems(DockEntry entry, List<AppWindow> windows, out int skipped)
+    {
+        var items = new List<PreviewItem>();
+        skipped = 0;
+        for (var i = 0; i < windows.Count && items.Count < 8; i++)
+        {
+            var w = windows[i];
+            if (w.Hwnd == IntPtr.Zero) continue;
+            if (!Native.IsWindow(w.Hwnd)) continue;            // 已经关掉了
+            if (!Native.IsWindowVisible(w.Hwnd)) continue;     // 隐藏到托盘 / 关窗只是隐藏
+            if (!Native.IsIconic(w.Hwnd)) { skipped++; continue; }   // 还开在屏幕上：不算"最小化预览"
+            var title = string.IsNullOrWhiteSpace(w.Title) ? $"{entry.Name}（窗口 {items.Count + 1}）" : w.Title;
+            items.Add(new PreviewItem { Hwnd = w.Hwnd, Title = title, Minimized = true });
+        }
+        return items;
+    }
+
+    /// <summary>
+    /// 悬停时把"这个应用到底有几个窗口"再对一次真窗口列表，结果不同就立刻重建卡片。
+    /// 为什么需要：entry.Windows 只在刷新时才更新（兜底 4 秒一轮），于是
+    ///  · 刚开的第二个窗口要等下一轮才进列表 → 两个都最小化，预览里却只有一张卡；
+    ///  · 关掉的窗口要等下一轮才消失      → 关了一个，预览里还留着两张。
+    /// 枚举在后台线程做（和 RefreshRunningCore 一样），只在卡片真的变了时才重建，避免抖动。
+    /// </summary>
+    private void RefreshPreviewItemsSoon(DockEntry entry)
+    {
+        var exe = entry.ExePath;
+        if (string.IsNullOrEmpty(exe)) return;
+        var now = _clock.Elapsed.TotalSeconds;
+        if (string.Equals(_previewLiveExe, exe, StringComparison.OrdinalIgnoreCase) &&
+            now - _previewLiveAt < 0.8) return;                  // 0.8s 内已经校正过同一个应用
+        _previewLiveExe = exe;
+        _previewLiveAt = now;
+
+        var self = _hwnd;
+        _ = Task.Run(() =>
+        {
+            List<AppWindow> mine;
+            try
+            {
+                mine = RunningApps.Enumerate(self)
+                    .Where(w => string.Equals(w.ExePath, exe, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+            catch
+            {
+                return;     // 枚举失败就用缓存那份，下一次悬停再校正
+            }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_preview == null || !_preview.IsOpen || !ReferenceEquals(_previewEntry, entry)) return;
+                entry.Windows = mine;    // 顺手把缓存的窗口列表也校正了（Dock 圆点/角标跟着变）
+                var v = _visuals.FirstOrDefault(x => ReferenceEquals(x.Entry, entry));
+                if (v == null) return;
+                var items = BuildPreviewItems(entry, mine, out _);
+                if (items.Count < 1) return;
+                var changed = items.Count != _preview.Items.Count ||
+                              items.Any(i => !_preview.Items.Any(o => o.Hwnd == i.Hwnd));
+                if (!changed) return;
+
+                var barTop = Height - BarBottomMargin - BarHeight;
+                var centerX = Left + v.BaseCenter + v.CurOffset;
+                var iconBottom = Top + barTop + v.CurTop + _iconSize;
+                var iconTop = iconBottom - _iconSize * Math.Max(1.0, v.CurScale);
+                _preview.ShowPreview(items, entry.Icon, centerX, iconTop - 8, MonitorRectDip());
+                RunLog.AppendFly($"preview: refresh {entry.Name} cards={items.Count} (live enumerate)");
+                CapturePreviewThumbs(entry, items);
+            }));
+        });
     }
 
     /// <summary>缩略图在后台并行抓（PrintWindow 一个窗口 100~300ms，串联 3 个窗口要 1 秒，太慢）。</summary>
@@ -3432,6 +3496,35 @@ public partial class DockWindow : Window
             AnimateRestore(entry, win);
         else
             RunningApps.Activate(win.Hwnd);
+    }
+
+    /// <summary>
+    /// 点了预览卡片右上角的 ✕：真的把那个窗口关掉。
+    /// 走 WM_CLOSE（等同于点窗口自己的关闭按钮），所以有未保存内容的应用照样会弹确认，
+    /// 不会像 TerminateProcess 那样把用户的东西直接丢掉。
+    /// </summary>
+    private void OnPreviewCloseRequested(PreviewItem item)
+    {
+        var name = _previewEntry?.Name ?? "?";
+        HidePreview();
+        RunLog.AppendFly($"preview: close {name} hwnd={item.Hwnd} title=\"{item.Title}\" minimized={item.Minimized}");
+        try
+        {
+            Native.PostMessageW(item.Hwnd, (uint)Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("preview: close failed " + ex.Message);
+            return;
+        }
+        // 关了之后图标/卡片要跟着变：给目标一点时间处理 WM_CLOSE（可能弹"未保存"确认框）再刷一次
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            RefreshRunning();
+        };
+        timer.Start();
     }
 
     private void OnMouseUp(object sender, MouseButtonEventArgs e)
@@ -4543,11 +4636,20 @@ public partial class DockWindow : Window
     private const int PaintWaitMaxMs = 380;
 
     /// <summary>
+    /// 到了 PaintWaitMaxMs 还没画好时，替身最多再顶着等到这个时长（ms）。
+    /// 为什么需要：替身手里是"窗口还看得见时"的**真画面**，真窗口这会儿是黑/空的；
+    /// 一超时就淡出，用户看到的就是整块黑屏（实测哔哩哔哩视频窗口 14:51:52、14:53:56 两次都是
+    /// `paint-wait ... result=timeout waited≈460ms`，随后淡出 → 黑屏，且窗口自己后来也不重绘了）。
+    /// 顶着替身最多多花 0.5 秒，比露黑屏好；超过就一直等到硬上限再淡出，绝不无限期挂着。
+    /// </summary>
+    private const int PaintWaitHoldMaxMs = 900;
+
+    /// <summary>
     /// 等还原后的真窗口"画好了"再回调 done（UI 线程）。判据：它的 DWM 缩略图已经不是黑/纯色。
     /// 探测在工作线程上跑（每次几十毫秒），不会卡住 Dock。以下情况不白等，直接回调：
-    ///  · DWM 缩略图根本挂不上（例如更高权限的窗口）——探测不可用；
-    ///  · 动画用的那张画面本身就是黑/纯色（黑底终端之类），"有内容"这个判据对它没意义；
-    ///  · 超过 maxMs。
+    ///  · DWM 缩略图根本挂不上（例如更高权限的窗口）——再试也没用；
+    ///  · 动画用的那张画面本身就是黑/纯色（黑底终端之类），"有内容"这个判据对它没意义。
+    /// 到了 PaintWaitMaxMs 还没画好不立刻放弃，继续顶到 PaintWaitHoldMaxMs 再淡出（避免露黑屏）。
     /// </summary>
     private void WaitUntilPainted(IntPtr hwnd, BitmapSource animShot, int maxMs, Action done)
     {
@@ -4575,7 +4677,13 @@ public partial class DockWindow : Window
                         if (flatAnim) { why = "flat-anim-shot"; break; }
                     }
 
-                    if (sw.ElapsedMilliseconds >= maxMs) break;
+                    // 到点了还没画好：替身继续顶着（它是真画面），别淡出去露黑屏；顶到硬上限才放弃
+                    if (sw.ElapsedMilliseconds >= maxMs)
+                    {
+                        if (sw.ElapsedMilliseconds >= PaintWaitHoldMaxMs) { why = "hold-timeout"; break; }
+                        await Task.Delay(60);
+                        continue;
+                    }
                     await Task.Delay(20);
                 }
             }
@@ -5456,7 +5564,7 @@ public partial class DockWindow : Window
     /// <summary>记住一个"已被 0x16 证实"的按钮位置：0x16 来了=最小化，没来=不是（□/✕/工具栏图标）。</summary>
     private void RememberButton(IntPtr hwnd, Rect r, int x, int y, bool isMin, string? key = null)
     {
-        // key 由调用方在"按下那一刻"算好传进来。不能在这里现算：0x16 到来时窗口已经在最小化，
+        // key 由调用方在"按下那一刻"算好传进来。不能在这里现算：0x16 到达时窗口已经在最小化，
         // 而 IsZoomed 对"最大化着被最小化"的窗口返回 false（项目里 IsPlacementRestoreToMaximized
         // 就是为这一点才存在的），键会写成 …|0，查询时用的是 …|1，最大化窗口永远学不到这个按钮。
         key ??= ButtonMemoryKey(hwnd);
@@ -5509,7 +5617,7 @@ public partial class DockWindow : Window
         _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
         _claimRectPx = r;
         _claimPressPt = (x, y);
-        _claimKey = ButtonMemoryKey(root);   // 必须在按下时取：0x16 到来时窗口已在最小化，键就算错了
+        _claimKey = ButtonMemoryKey(root);   // 必须在按下时取：0x16 到达时窗口已在最小化，键就算错了
         // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去。
         // （上一版曾改成"替身盖上之后才关"，结果替身来不及盖的那一类最小化全部退成系统动画，
         //  日志里吸入动画少了三成，已恢复：genie 优先，慢的那一类靠下面的快速兜底把空窗压到最短。）

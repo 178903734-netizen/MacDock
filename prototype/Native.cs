@@ -56,6 +56,7 @@ internal static class Native
 
     // ---- 最大化按钮点击拦截 ----
     public const int WM_NCHITTEST = 0x0084;
+    public const int WM_CLOSE = 0x0010;   // 和点窗口自己的 ✕ 一样：走正常关闭流程（有未保存内容会弹确认）
     public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
