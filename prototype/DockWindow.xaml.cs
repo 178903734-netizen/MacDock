@@ -83,6 +83,9 @@ public partial class DockWindow : Window
     private readonly HashSet<string> _evictedExe = new(StringComparer.OrdinalIgnoreCase);
     private bool _renderingHooked;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    /// <summary>渲染循环守护：只兜"该动却没帧"和"悬停状态和真实光标不一致"这两种失同步（见 WaveWatchdog）。</summary>
+    private DispatcherTimer? _waveWatchdog;
+    private int _waveWatchdogFixes;          // 本次启动累计纠正次数（fps.log 每秒行里带一眼）
 
     private double _lastFrame;
     private double? _mouseX;
@@ -269,6 +272,7 @@ public partial class DockWindow : Window
         InstallMinimizeHook();
         InstallMouseHook();
         StartFullScreenWatch();
+        StartWaveWatchdog();
 
         // 虚拟桌面（2026-12-02 实测后改）：切桌面的即时信号是 DWM cloak 事件（0x8017），
         // Dock 被 cloak 就说明用户切走了；此刻它还在旧桌面、用户看不见，正好"先算后搬"。
@@ -324,6 +328,7 @@ public partial class DockWindow : Window
         VirtualDesktop.DesktopSwitched -= OnExternalDesktopSwitch;
         VirtualDesktop.BeforeFollow = null;
         _refreshTimer.Stop();
+        _waveWatchdog?.Stop();
         _fullScreenTimer?.Stop();
         CompositionTarget.Rendering -= OnFrame;
         _renderingHooked = false;
@@ -2586,9 +2591,56 @@ public partial class DockWindow : Window
         x = target + (delta + temp) * e;
     }
 
+    /// <summary>放大量是否已经停稳（端点吸附后为精确的 1.0 / 0）。判据和 OnFrame 里的 moving 完全一致。</summary>
+    private bool HoverSettled(bool inside) =>
+        inside ? _hover > 0.9995 && Math.Abs(_hoverVel) < 0.01
+               : _hover < 0.0005 && Math.Abs(_hoverVel) < 0.01;
+
+    /// <summary>平滑光标是否已经追上真实光标（没在 Dock 里就算追上了）。</summary>
+    private bool CursorSettled(bool inside)
+    {
+        var cursor = _mouseX ?? _hoverPin;
+        return !inside || Math.Abs(cursor!.Value - _cursorX) < 0.05;
+    }
+
+    /// <summary>波浪（放大量 + 平滑光标）这一刻是否完全静止。</summary>
+    private bool WaveSettled()
+    {
+        var inside = _mouseX.HasValue || _hoverPin.HasValue;
+        return HoverSettled(inside) && CursorSettled(inside);
+    }
+
+    /// <summary>
+    /// 渲染循环现在到底该不该继续跑。**只按当前状态算**，不读 _movingNow 这种"上一帧的旧值"。
+    ///
+    /// 两个已踩过的坑：
+    /// 1) 旧版两个摘钩子的地方用的都是旧值：鼠标停在图标上、波浪已经收敛（_movingNow=false）时离开 Dock，
+    ///    EnsureFrames() 先把循环接回来，紧接着第一个回调常落在 12ms 限帧窗口里 → 提前退出分支看到
+    ///    _movingNow 还是 false、_mouseX 已清空，就把循环摘了。结果 _hover 停在 1（图标保持放大、
+    ///    底座保持撑开、波浪停在原地），没有任何帧再把它落回去。
+    /// 2) 反过来，"该跑的跑完就摘钩子"也不能留尾巴：气泡显示着（_tipName != null）、预览开着
+    ///    （_previewEntry != null）时以前是故意留着循环的，但这两样一旦静止就没有任何属性会被写，
+    ///    WPF 不再回调 Rendering —— 循环名存实亡，_renderingHooked 却还是 true，之后所有 EnsureFrames
+    ///    全被它挡掉。波浪同样冻在最后一帧。气泡/预览静止后本来就不需要重绘，交给 EnsureFrames 重新叫醒即可。
+    /// </summary>
+    private bool NeedsFrames()
+    {
+        if (_dragging) return true;
+        if (_clock.Elapsed.TotalMilliseconds < _dragSettleUntil) return true;   // 归位动画（WPF 动画在跑）
+        if (_tipPending) return true;                                            // 气泡还在等"停稳"：这几帧必须跑
+        return !WaveSettled();
+    }
+
     private void EnsureFrames()
     {
-        if (_renderingHooked) return;
+        if (_renderingHooked)
+        {
+            // 钩子挂着不等于循环在跑：WPF 只在"有东西要画"时才回调 Rendering，静止几帧后它就不再调了，
+            // 而我们这边没法知道。所以每次有人叫 EnsureFrames 都主动失效一次（WPF 会合并到下一帧），
+            // 把静默停住的循环叫醒 —— 否则这个标志位会把后面所有 EnsureFrames 全挡掉，波浪永远不动。
+            InvalidateVisual();
+            return;
+        }
         _lastFrame = _clock.Elapsed.TotalSeconds;
         _lastRender = _lastFrame;    // 第一帧的步长要从"现在"算起，否则弹簧会把闲置期间的时间一次性吃掉
         _fpsMark = _lastFrame;
@@ -2616,11 +2668,10 @@ public partial class DockWindow : Window
         if (now - _lastRender < MinFrameInterval)
         {
             // 早退时也要能停下来，否则空转。
-            // 判据必须是"现在到底有没有活要干"，不能用 _movingNow/_tipPending 这些上一帧的旧值：
-            // EnsureFrames() 刚把 _lastRender 设成"现在"，下一帧回调往往只差 1ms 就撞上限帧，
-            // 此时 _movingNow 还是 false、_tipWant/_tipName 都还是空 —— 用旧值判断会把渲染循环
-            // 在波浪开始之前就摘掉（动画再也不动）。所以只要光标还在 Dock 里、或气泡有活、或还在动，就留着。
-            if (_mouseX == null && _hoverPin == null && !_movingNow && _tipName == null && !_tipPending)
+            // 判据必须是"现在到底有没有活要干"，不能用 _movingNow 这种上一帧的旧值 —— 就是它把循环
+            // 在鼠标刚离开（_hover 还停在 1）的那一刻摘掉，图标一直保持放大，成了"波浪停住不动"。
+            // NeedsFrames() 只看当前状态：波浪没收敛、气泡有活、预览开着、拖拽/归位中都算有活。
+            if (!NeedsFrames())
             {
                 CompositionTarget.Rendering -= OnFrame;
                 _renderingHooked = false;
@@ -2683,15 +2734,13 @@ public partial class DockWindow : Window
         if (_hover < 0) { _hover = 0; _hoverVel = 0; }
         if (_hover > 1) { _hover = 1; if (_hoverVel > 0) _hoverVel = 0; }
 
-        var hoverSettled = inside
-            ? _hover > 0.9995 && Math.Abs(_hoverVel) < 0.01
-            : _hover < 0.0005 && Math.Abs(_hoverVel) < 0.01;
+        var hoverSettled = HoverSettled(inside);
         if (hoverSettled)
         {
             _hover = inside ? 1.0 : 0.0;    // 吸附到端点：静止时必须是精确的 1.0 倍 / 0px
             _hoverVel = 0;
         }
-        var cursorSettled = !inside || Math.Abs(cursor!.Value - _cursorX) < 0.05;
+        var cursorSettled = CursorSettled(inside);
 
         var wrote = false;
         var moving = false;
@@ -2713,9 +2762,9 @@ public partial class DockWindow : Window
         _movingNow = moving;
         _wasMoving = moving;
 
-        // WPF 只有在有东西变了才会再回调 Rendering。动画还没收敛但这一帧恰好没有任何属性被写
-        //（变化量都低于写入阈值）时，手动推一把，免得循环停在半路。
-        if (moving && !wrote) Bar.InvalidateVisual();
+        // WPF 只有在有东西变了才会再回调 Rendering。动画还没收敛、或者气泡还在等"停稳"这两帧恰好
+        // 没有任何属性被写（变化量都低于写入阈值）时，手动推一把，免得循环停在半路。
+        if (!wrote && NeedsFrames()) Bar.InvalidateVisual();
 
         // 气泡是独立的分层窗口，每移动/改字一次就要重绘一次。只在光标停稳、波浪收敛后才切换，
         // 扫过一排图标时不去折腾它（以前每掠过一个图标间隙就 Hide()+Show() 一次，一路扫过去就是一串卡顿）。
@@ -2724,7 +2773,9 @@ public partial class DockWindow : Window
         _tipPending = _mouseX.HasValue && _tipWant != _tipName;
         if (_tipName != null && !moving) PositionTip();
 
-        if (!moving && _tipName == null && !_tipPending && _previewEntry == null)
+        // 收不收渲染循环：和提前退出分支用同一个判据（NeedsFrames 只看当前状态）。
+        // 少写一个条件，就会出现"这一帧刚好没东西可写 → 循环停了 → 放大量卡在半路"的冻屏。
+        if (!NeedsFrames())
         {
             CompositionTarget.Rendering -= OnFrame;
             _renderingHooked = false;
@@ -2736,7 +2787,8 @@ public partial class DockWindow : Window
     private void AppendFps(double fps, double costAvg, double maxGap, int hitches)
     {
         var line = $"renderedFps={fps:0.0} costMs={costAvg * 1000:0.0} maxGapMs={maxGap * 1000:0.0} " +
-                   $"hitches(>25ms)={hitches} at={DateTime.Now:HH:mm:ss}{Environment.NewLine}";
+                   $"hitches(>25ms)={hitches} watchdogFixes={_waveWatchdogFixes} " +
+                   $"at={DateTime.Now:HH:mm:ss}{Environment.NewLine}";
         // 磁盘写交给线程池：以前在 UI 线程同步 AppendAllText，每秒一次，
         // 杀毒软件/索引服务介入时一次能卡 10ms 以上，正好落在动画帧里。
         Task.Run(() =>
@@ -2751,6 +2803,100 @@ public partial class DockWindow : Window
                 // 统计失败不影响运行
             }
         });
+    }
+
+    // ---------------- 渲染循环守护 ----------------
+    //
+    // 这套动画只有一个渲染循环（CompositionTarget.Rendering），它靠"没活干就自己摘钩子"省 CPU。
+    // 一旦"摘钩子"的判定和真实状态对不上，波浪就会冻在最后一帧（图标保持放大、底座保持撑开），
+    // 而且再没有任何帧把它落回去 —— 用户看到的就是"波浪停在这里不动"。
+    // 这里每 400ms 用真实光标 + 当前状态核对一次，发现失同步就纠正并把原因写进 fly.log，
+    // 以后万一还有别的触发路径，日志里能直接看到是哪一种。
+
+    private void StartWaveWatchdog()
+    {
+        if (_waveWatchdog != null) return;
+        _waveWatchdog = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(400),
+        };
+        _waveWatchdog.Tick += (_, _) => WaveWatchdog();
+        _waveWatchdog.Start();
+    }
+
+    private void WaveWatchdog()
+    {
+        try
+        {
+            // (1) 该动却没帧：要么钩子被提前摘了，要么钩子还在但 WPF 已经静默不再回调 Rendering
+            //     （标志位是 true，循环其实死了）。两种情况都重新叫醒它，让弹簧把放大量收完。
+            if (NeedsFrames())
+            {
+                var idleMs = (_clock.Elapsed.TotalSeconds - _lastFrame) * 1000;
+                if (!_renderingHooked || idleMs > 500)
+                {
+                    _waveWatchdogFixes++;
+                    RunLog.AppendFly("wave: watchdog re-arm " +
+                                     $"hook={_renderingHooked} idleMs={idleMs:0} hover={_hover:0.000} vel={_hoverVel:0.00} " +
+                                     $"cursorX={_cursorX:0.0} mouseX={(_mouseX?.ToString("0.0") ?? "null")} " +
+                                     $"pin={(_hoverPin?.ToString("0.0") ?? "null")} " +
+                                     $"tip={_tipName ?? "null"} tipPending={_tipPending} " +
+                                     $"preview={(_previewEntry?.Name ?? "null")} drag={_dragging}");
+                    EnsureFrames();
+                }
+            }
+
+            // (2) 预览窗口已经不在了，_previewEntry/_hoverPin 却还挂着：放大被永久钉在那一个图标上。
+            if (_previewEntry != null && !(_preview?.IsOpen ?? false))
+            {
+                _waveWatchdogFixes++;
+                RunLog.AppendFly($"wave: watchdog preview closed without cleanup entry={_previewEntry.Name} pin={_hoverPin:0.0}");
+                HidePreview();
+            }
+            else if (_hoverPin != null && _previewEntry == null && !_dragging)
+            {
+                _waveWatchdogFixes++;
+                RunLog.AppendFly($"wave: watchdog clear orphan pin={_hoverPin:0.0} hover={_hover:0.000}");
+                _hoverPin = null;
+                EnsureFrames();
+            }
+
+            // (3) MouseLeave 丢了：光标早就离开 Dock，_mouseX 还在 → 放大停在离开时那个图标上。
+            //     反过来光标明明在 Dock 上、_mouseX 却是 null（MouseMove 丢了）也在这里补回来。
+            if (!_dragging && _previewEntry == null)
+            {
+                if (_mouseX != null && !CursorOverDock(out var xNow))
+                {
+                    _waveWatchdogFixes++;
+                    RunLog.AppendFly($"wave: watchdog drop stale hover mouseX={_mouseX:0.0} " +
+                                     $"hover={_hover:0.000} hook={_renderingHooked}");
+                    LeaveDockHover();
+                    EnsureFrames();
+                }
+                else if (_mouseX == null && _hoverPin == null && _hover < 0.0005
+                         && _clock.Elapsed.TotalMilliseconds > _dragSettleUntil + 300
+                         && CursorOverDock(out var xBack))
+                {
+                    // 光标在 Dock 上、_mouseX 却是 null：MouseMove 丢了（放大要晃一下鼠标才出来）。
+                    // 只在放大完全收回去时补，避免和拖拽归位/正在收的动画抢状态。
+                    _waveWatchdogFixes++;
+                    RunLog.AppendFly($"wave: watchdog restore hover x={xBack:0.0} hover={_hover:0.000}");
+                    _mouseX = xBack;
+                    EnsureFrames();
+                }
+                else if (_mouseX != null && CursorOverDock(out var xSync) && Math.Abs(xSync - _mouseX.Value) > 6)
+                {
+                    _waveWatchdogFixes++;
+                    RunLog.AppendFly($"wave: watchdog resync mouseX={_mouseX:0.0} -> {xSync:0.0}");
+                    _mouseX = xSync;
+                    EnsureFrames();
+                }
+            }
+        }
+        catch
+        {
+            // 守护逻辑本身绝不能影响 Dock
+        }
     }
 
     // ---------------- 鼠标 ----------------
@@ -2865,6 +3011,13 @@ public partial class DockWindow : Window
         // 于是鼠标不动的这段时间里放大、气泡、多窗口预览全都不会再出现（要晃一下鼠标才恢复）。
         if (!_dragging && TryRecoverHoverFromCursor()) { EnsureFrames(); return; }
 
+        LeaveDockHover();
+        EnsureFrames();     // 放大量要在后续帧里缓缓回落到 0
+    }
+
+    /// <summary>把"光标在 Dock 上"的悬停状态清干净（真离开、以及守护线程纠正丢失的 MouseLeave 共用）。</summary>
+    private void LeaveDockHover()
+    {
         _mouseX = null;
         _tipName = null;
         _tipWant = null;
@@ -2872,15 +3025,15 @@ public partial class DockWindow : Window
         _tipPending = false;
         _lastTipX = _lastTipY = -9999;
         _tipWindow?.HideTip();
-        EnsureFrames();     // 放大量要在后续帧里缓缓回落到 0
     }
 
     /// <summary>
-    /// 光标真的还在 Dock 条上吗？在的话把 _mouseX 按真实光标位置恢复（离开事件的"假离开"就靠它区分）。
+    /// 光标此刻（按全局光标，不信 WPF 的进入/离开事件）是否落在 Dock 条上；在的话给出条内 X（DIP）。
     /// 只认"落在条的高度范围内且横向在窗口内"，光标进到预览卡片里（条上方）不算。
     /// </summary>
-    private bool TryRecoverHoverFromCursor()
+    private bool CursorOverDock(out double xInBar)
     {
+        xInBar = 0;
         try
         {
             if (!Native.GetCursorPos(out var pt)) return false;
@@ -2891,13 +3044,23 @@ public partial class DockWindow : Window
             var barTop = Top + Height - BarBottomMargin - BarHeight;
             if (yDip < barTop || yDip > Top + Height) return false;
             if (xDip < Left || xDip > Left + Width) return false;
-            _mouseX = xDip - Left;
+            xInBar = xDip - Left;
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 光标真的还在 Dock 条上吗？在的话把 _mouseX 按真实光标位置恢复（离开事件的"假离开"就靠它区分）。
+    /// </summary>
+    private bool TryRecoverHoverFromCursor()
+    {
+        if (!CursorOverDock(out var xInBar)) return false;
+        _mouseX = xInBar;
+        return true;
     }
 
     /// <param name="loose">true=按"整个槽位"判定（图标 + 两侧各半个间隙），用于气泡：光标掠过缝隙时仍算在邻近图标上。

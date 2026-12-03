@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "dev",
+      "label": "运行（dotnet run）",
+      "group": "dev",
+      "description": "编译并以 Release 启动 Dock（常驻 GUI，会隐藏 Windows 任务栏，退出时恢复）。停止任务即关闭。",
+      "command": "dotnet run --project prototype/MacDockPrototype.csproj -c Release",
+      "platforms": ["win32"],
+      "persistent": true,
+      "concurrencyKey": "macdock-build"
+    },
+    {
+      "id": "build",
+      "label": "编译（Release）",
+      "group": "build",
+      "description": "只编译检查，不产出发布包；看到 0 error 即通过，产物在 prototype/bin/Release。",
+      "command": "dotnet build prototype/MacDockPrototype.csproj -c Release --nologo",
+      "platforms": ["win32"],
+      "timeoutMs": 600000,
+      "concurrencyKey": "macdock-build"
+    },
+    {
+      "id": "installer",
+      "label": "打包安装版（Setup.exe）",
+      "group": "package",
+      "description": "主流程：走 prototype/installer/build-installer.ps1，主程序发布 → payload.zip → 卸载程序 → 内嵌安装界面的 setup.exe。会先停掉运行中的实例（否则 publish 被 exe 锁住）。产物约 8.7 MB，双击可安装。",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-Process MacDockPrototype -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Seconds 2; & 'prototype/installer/build-installer.ps1'; exit $LASTEXITCODE\"",
+      "platforms": ["win32"],
+      "timeoutMs": 1800000,
+      "concurrencyKey": "macdock-build",
+      "artifacts": ["prototype/installer/dist/MacDock-Setup-1.0.0.exe"]
+    },
+    {
+      "id": "package-portable",
+      "label": "打包免安装 exe（约 28MB，需运行时）",
+      "group": "package",
+      "description": "不装直接用：先停进程，再发布「依赖 .NET 8 桌面运行时」的单文件到 publish-out。和安装版是同一份代码，只是形态不同。",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-Process MacDockPrototype -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Seconds 2; dotnet publish prototype/MacDockPrototype.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish-out --nologo; exit $LASTEXITCODE\"",
+      "platforms": ["win32"],
+      "timeoutMs": 1800000,
+      "concurrencyKey": "macdock-build",
+      "artifacts": ["publish-out/MacDockPrototype.exe"]
+    }
+  ]
+}

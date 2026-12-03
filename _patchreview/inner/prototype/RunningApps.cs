@@ -1,0 +1,1243 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace MacDockPrototype;
+
+internal sealed record AppWindow(IntPtr Hwnd, string ExePath, string Title, bool Minimized);
+
+/// <summary>枚举"任务栏里会出现"的顶层窗口，按可执行文件归组，并负责激活/还原/抓图。</summary>
+internal static class RunningApps
+{
+    private static readonly string[] SkipClasses =
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI", "ForegroundStaging",
+        "ApplicationManager_DesktopShellWindow", "MultitaskingViewFrame",
+        "XamlExplorerHostIslandWindow", "Windows.Internal.Shell.TabProxyWindow",
+        // 第三方输入法的候选窗/状态窗类名（CiceroUIWndFrame 是 TSF 输入法窗口）
+        "CiceroUIWndFrame", "SogouInputUI", "SogouPY", "SoPY_Status", "SoPY_Comp",
+        "QQPinyinUI", "QQPinyinStatus", "BaiduIME", "WeChatInputUI"
+    };
+
+    /// <summary>
+    /// 输入法进程不进 Dock：输入时它们会弹出候选/状态窗口，被当成"应用"塞进 Dock。
+    /// Dock 只画应用，不画输入法（输入法状态在顶栏菜单栏里）。
+    /// </summary>
+    private static readonly HashSet<string> SkipProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // 微信输入法（WeType）
+        "wetype_renderer", "wetype_server", "wetype_service", "wetype_update", "WeType", "WeChatIME",
+        "SogouInput", "SGTool", "SogouImeBroker", "SogouCloud",
+        "QQPinyin", "QQPinyinDaemon", "QQPinyinInstall", "QQPinyinUpdate",
+        "BaiduPinyin", "BaiduIME", "BaiduImeBroker",
+        "WeChatInput", "WeChatAppEx",
+        "WeaselServer", "WeaselDeployer", "rime", "fcitx",
+        "ChsIME", "InputMethodHost", "TextInputHost", "XunfeiIME", "iFlyInput",
+        "logioptionsplus_agent",
+    };
+
+    /// <summary>
+    /// 通用输入法判定：不枚举具体产品，按进程名前缀 + 安装路径特征识别。
+    /// 覆盖微信输入法(wetype)、搜狗、QQ拼音、百度、小狼毫/Weasel、Rime、ChsIME、讯飞等。
+    /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex InputMethodName =
+        new(@"^(wetype|sogou|qqpinyin|baidu|wechatime|wechatinput|weasel|rime|fcitx|chsime|textinput|inputmethod|xunfei|ifly)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static bool IsInputMethodProcess(string path)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        if (string.IsNullOrEmpty(name)) return false;
+        if (InputMethodName.IsMatch(name)) return true;
+        if (SkipProcesses.Contains(name)) return true;
+        return path.Contains(@"\Tencent\WeType\", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"SogouInput", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\Baidu\BaiduPinyin", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"Microsoft Shared\IME", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\Rime\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>上一次 Enumerate 里有多少窗口因为"不在当前虚拟桌面"被过滤掉（诊断用）。</summary>
+    public static int LastDesktopSkipped;
+
+    /// <summary>
+    /// 所有桌面上"像应用窗口"的进程路径（不做虚拟桌面/图标过滤）。
+    /// 用途：切桌面时新桌面的应用第一次出现要提取图标，而图标提取是几十毫秒一个 —— 那会让
+    /// "先算后搬"的列表提交超时（实测超时后退化成先搬后算，用户就又能看到图标跳动）。
+    /// 启动后拿这个列表在后台把图标全部预热进 _iconCache，切桌面时零提取。
+    /// </summary>
+    public static List<string> AllWindowExes(IntPtr exclude)
+    {
+        var self = Environment.ProcessPath;
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            Native.EnumWindows((h, _) =>
+            {
+                try
+                {
+                    if (h == exclude || !Native.IsWindowVisible(h)) return true;
+                    Native.GetWindowThreadProcessId(h, out var pid);
+                    if (pid == 0) return true;
+                    var path = Native.GetProcessPath(pid);
+                    if (string.IsNullOrEmpty(path)) return true;
+                    if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (IsInputMethodProcess(path)) return true;
+                    if (seen.Add(path)) result.Add(path);
+                }
+                catch
+                {
+                    // 单个窗口访问失败不影响其它
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch
+        {
+            // 枚举失败就只预热拿到的这些
+        }
+        return result;
+    }
+
+    public static List<AppWindow> Enumerate(params IntPtr[] exclude)
+    {
+        LastDesktopSkipped = 0;
+        // 只做"绝对不该显示"的排除，其余先收进候选，最后按进程挑主窗口。
+        // 以前这里对每个窗口硬过滤（TOOLWINDOW / 标题为空 / 尺寸<160x120），
+        // 结果把 Mini-Code Pro 的主窗(1295x729 但带 WS_EX_TOOLWINDOW)、便签日历(56x56、标题空)
+        // 这类整窗丢掉；再叠加"漏一次就从 Dock 删条目"，表现就是图标有时显示有时不显示。
+        var candidates = new List<(AppWindow Win, long Score, long Area, bool Tool, int TitleLen)>();
+        var self = Environment.ProcessPath;
+
+        Native.EnumWindows((h, _) =>
+        {
+            try
+            {
+                if (exclude.Contains(h)) return true;
+                if (!Native.IsWindowVisible(h)) return true;
+
+                var ex = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
+                var cls = new StringBuilder(256);
+                Native.GetClassName(h, cls, 256);
+                var clsName = cls.ToString();
+                if (SkipClasses.Contains(clsName)) return true;
+                // 输入法候选/状态窗：类名里带 IME / InputMethod 的一律不进 Dock
+                if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
+                    clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
+
+                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
+                    && cloaked != 0)
+                    return true;
+
+                // 虚拟桌面：只收"现在这个桌面"上的窗口。别的桌面上开着的应用不该出现在当前 Dock 上
+                // （它们有的不是 cloaked —— 最小化窗口、部分自绘窗口 —— 光靠上面的 cloak 判断挡不住）。
+                if (!VirtualDesktop.IsWindowOnCurrentDesktop(h))
+                {
+                    LastDesktopSkipped++;
+                    return true;
+                }
+
+                Native.GetWindowThreadProcessId(h, out var pid);
+                if (pid == 0) return true;
+                var path = Native.GetProcessPath(pid);
+                if (string.IsNullOrEmpty(path)) return true;
+                if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                if (IsInputMethodProcess(path)) return true;
+
+                var title = new StringBuilder(512);
+                Native.GetWindowText(h, title, 512);
+
+                // 输入法候选/状态窗的典型组合：不可激活 + 工具窗 + 无标题
+                if ((ex & 0x08000000L) != 0 && (ex & Native.WS_EX_TOOLWINDOW) != 0 && title.Length == 0) return true;
+
+                // 最小化窗口的 GetWindowRect 是 -32000，不能用它判断；给最高优先级，保证它一定留在列表里
+                // （否则 entry.Windows 会漏掉最小化窗口，Running 判断也就错了）
+                var iconic = Native.IsIconic(h);
+                long score;
+                long area = 0;
+                var tool = (ex & Native.WS_EX_TOOLWINDOW) != 0;
+                if (iconic)
+                {
+                    score = 900_000;
+                }
+                else
+                {
+                    var rect = WindowRectPx(h);
+                    if (rect == null) return true;
+                    // 记下"可见时真正的可见矩形"：还原时快照丢失/被判非法，这是唯一正确的落点来源
+                    var vis = VisibleRectPx(h);
+                    if (vis != null) RememberVisibleRect(h, vis.Value);
+                    area = (long)(rect.Value.Width * rect.Value.Height);
+                    // 只排除真正的小挂件/气泡/工具条（56x56 图标块、280x40 状态条、114x114 输入法框）
+                    if (area < 40_000 && rect.Value.Width < 200) return true;
+                    score = area + (tool ? 0 : 300_000) + (title.Length > 0 ? 150_000 : 0);
+                }
+
+                candidates.Add((new AppWindow(h, path!, title.ToString(), iconic), score, area, tool, title.Length));
+            }
+            catch
+            {
+                // 单个窗口访问失败不影响其它窗口
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        // 同一进程往往还有一堆辅助窗（点击穿透层、悬浮球、输入法候选、阴影窗），要过滤掉。
+        //
+        // 以前只按"得分 >= 最高分 0.6 倍"过滤，而得分主要由**窗口面积**决定 ——
+        // 于是"把一个窗口放大/最大化，同进程另一个正常窗口"会被判成分数不够直接丢掉：
+        // 8.4M(最大化) × 0.6 = 5.0M，另一个 700k 的窗口必然出局。
+        // 表现就是用户反馈的"点开其中一个窗口后，Dock 悬停预览里另一个窗口不见了"。
+        // 现在：真实窗口（有标题、不是工具窗）按性质保留，相对分数只用来兜底过滤可疑的辅助窗。
+        var result = new List<AppWindow>();
+        foreach (var g in candidates.GroupBy(c => c.Win.ExePath, StringComparer.OrdinalIgnoreCase))
+        {
+            var max = g.Max(x => x.Score);
+            foreach (var c in g)
+            {
+                var realWindow = c.Win.Minimized || (c.TitleLen > 0 && !c.Tool);
+                if (realWindow || c.Score >= max * 0.6)
+                {
+                    result.Add(c.Win);
+                    continue;
+                }
+                LogFilteredWindow(c.Win, c.Area);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>被"辅助窗"启发式过滤掉的窗口留痕（同一个 exe+标题 30 秒内只记一次，别把日志刷爆）。</summary>
+    private static void LogFilteredWindow(AppWindow win, long area)
+    {
+        try
+        {
+            var key = win.ExePath + "|" + win.Title;
+            var now = Environment.TickCount64;
+            lock (FilteredLock)
+            {
+                if (FilteredLog.TryGetValue(key, out var at) && now - at < 30_000) return;
+                FilteredLog[key] = now;
+                if (FilteredLog.Count > 200) FilteredLog.Clear();
+            }
+            RunLog.AppendFly($"apps: filter-drop exe={Path.GetFileName(win.ExePath)} \"{win.Title}\" area={area}");
+        }
+        catch
+        {
+            // 留痕失败不影响枚举
+        }
+    }
+
+    private static readonly Dictionary<string, long> FilteredLog = new();
+    private static readonly object FilteredLock = new();
+
+    /// <summary>还原并置前；SetForegroundWindow 受前台锁限制时用 AttachThreadInput 绕过。</summary>
+    public static void Activate(IntPtr hwnd)
+    {
+        var wasHidden = !Native.IsWindowVisible(hwnd);
+        var wasIconic = Native.IsIconic(hwnd);
+        if (wasIconic) Native.ShowWindow(hwnd, Native.SW_RESTORE);
+        else if (wasHidden) Native.ShowWindow(hwnd, Native.SW_SHOWNORMAL);   // 托盘/后台驻留的隐藏窗口
+
+        var fg = Native.GetForegroundWindow();
+        var fgThread = Native.GetWindowThreadProcessId(fg, out _);
+        var curThread = Native.GetCurrentThreadId();
+        var attached = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != curThread)
+                attached = Native.AttachThreadInput(curThread, fgThread, true);
+            Native.SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attached) Native.AttachThreadInput(curThread, fgThread, false);
+        }
+
+        // 从"隐藏/最小化"状态拉起来的后台窗口，很多（托盘应用、Electron 应用）保存的矩形就是
+        // 左上角一小块（实测：VoiceDock normal=0,3 960x680、另一个应用 1,6 1020x695），
+        // 一还原就"界面跑到左上角还变小了"。只在这种"顶到屏幕左上角且明显偏小"的情况下纠一次位；
+        // 用户本来就摆好的可见窗口一律不动。
+        if (wasHidden || wasIconic) FixSmallHiddenWindow(hwnd);
+    }
+
+    /// <summary>隐藏窗口拉起来后如果挤在左上角一小块 / 大半在屏幕外，按工作区居中摆成正常大小。</summary>
+    private static void FixSmallHiddenWindow(IntPtr hwnd)
+    {
+        try
+        {
+            if (Native.IsIconic(hwnd) || Native.IsZoomed(hwnd)) return;
+            if (!Native.GetWindowRect(hwnd, out var r)) return;
+            var w = r.Width;
+            var h = r.Height;
+            if (w <= 0 || h <= 0) return;
+
+            var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+            if (!Native.GetMonitorInfoW(mon, ref info)) return;
+            var work = info.rcWork;
+            if (work.Width <= 0 || work.Height <= 0) return;
+
+            // 只认"确实离谱的小"（600px 宽的正常窗口不能动），嫌疑交给 pinnedTopLeft 那条
+            var tiny = w < 480 || h < 320;
+            var outside = r.Right <= work.Left + 8 || r.Bottom <= work.Top + 8 ||
+                          r.Left >= work.Right - 8 || r.Top >= work.Bottom - 8;
+            // "顶死在左上角 + 面积明显小于工作区"= 后台窗口默认 placement 的典型特征
+            var pinnedTopLeft = r.Left <= work.Left + 16 && r.Top <= work.Top + 16 &&
+                                (long)w * h < (long)work.Width * work.Height * 7 / 10;
+            if (!tiny && !outside && !pinnedTopLeft) return;
+
+            var nw = Math.Min(work.Width - 40, Math.Max(w, (int)(work.Width * 0.78)));
+            var nh = Math.Min(work.Height - 40, Math.Max(h, (int)(work.Height * 0.78)));
+            var nx = work.Left + (work.Width - nw) / 2;
+            var ny = work.Top + (work.Height - nh) / 2;
+            Native.SetWindowPos(hwnd, IntPtr.Zero, nx, ny, nw, nh,
+                0x0004 /*SWP_NOZORDER*/ | 0x0010 /*SWP_NOACTIVATE*/);
+            RunLog.AppendFly($"activate: fixed small hidden window {w}x{h}@{r.Left},{r.Top} -> " +
+                             $"{nw}x{nh}@{nx},{ny} (tiny={tiny} outside={outside} pinnedTopLeft={pinnedTopLeft})");
+        }
+        catch
+        {
+            // 纠位失败不影响把窗口拉到前台
+        }
+    }
+
+    /// <summary>最小化窗口还原后的屏幕矩形（物理像素）。最小化状态下 GetWindowRect 是 -32000，必须用 placement。</summary>
+    public static Rect? RestoreRectPx(IntPtr hwnd)
+    {
+        var placement = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf<Native.WINDOWPLACEMENT>() };
+        if (!Native.GetWindowPlacement(hwnd, ref placement)) return null;
+
+        // 关键：rcNormalPosition 是"非最大化"时的位置。
+        // 窗口本来是最大化（最大化后再最小化）时，还原后是满屏，
+        // 用 rcNormalPosition 会让替身飞向小矩形，动画结束窗口铺满 → 位置跳变（闪一下换位置）。
+        if (placement.showCmd == 3 /* SW_SHOWMAXIMIZED */)
+        {
+            var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+            if (Native.GetMonitorInfoW(mon, ref info))
+            {
+                var work = info.rcWork;
+                if (work.Width > 0 && work.Height > 0)
+                    return new Rect(work.Left, work.Top, work.Width, work.Height);
+            }
+        }
+
+        var r = placement.rcNormalPosition;
+        if (r.Width <= 0 || r.Height <= 0) return null;
+        return new Rect(r.Left, r.Top, r.Width, r.Height);
+    }
+
+    public static Rect? WindowRectPx(IntPtr hwnd)
+    {
+        if (!Native.GetWindowRect(hwnd, out var r)) return null;
+        if (r.Width <= 0 || r.Height <= 0) return null;
+        return new Rect(r.Left, r.Top, r.Width, r.Height);
+    }
+
+    // ---------------- 矩形合法性 / 可见矩形记忆 ----------------
+    //
+    // 最小化窗口在 Windows 里被搬到屏幕外停放（约 -31989,-32000，尺寸剩 254x45 这类"标题条"大小）。
+    // 这个矩形对替身动画毫无意义：拿它当落点就是"还原飞到左下角"，拿这块坐标抓图只会得到全黑。
+    // 所以从这里开始，任何进入快照/落点的矩形都必须先过 IsUsableRect。
+
+    /// <summary>是不是最小化窗口的"停靠矩形"（-32000 区域）。</summary>
+    public static bool IsParkedRect(Rect r) => r.Left <= -30000 || r.Top <= -30000;
+
+    /// <summary>能不能当快照/落点用：有面积、不在停靠区、并且和虚拟屏有交集。</summary>
+    public static bool IsUsableRect(Rect r)
+    {
+        if (r.Width < 16 || r.Height < 16) return false;
+        if (IsParkedRect(r)) return false;
+        var vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+        var vy = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+        var vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
+        var vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
+        var virtualScreen = new Rect(vx, vy, vw, vh);
+        virtualScreen.Inflate(16, 16);
+        return virtualScreen.IntersectsWith(r);
+    }
+
+    // 窗口"上一次可见时的真实矩形"。最小化之后 DWM 只给停靠矩形，GetWindowPlacement 只给含不可见边框的矩形，
+    // 这份记忆是最后一个正确来源（窗口可见时每 1.5s 刷新一次，足够新）。
+    private static readonly Dictionary<IntPtr, (Rect Rect, DateTime At)> VisibleRects = new();
+    private static readonly object VisibleRectsLock = new();
+
+    public static void RememberVisibleRect(IntPtr hwnd, Rect rectPx)
+    {
+        if (!IsUsableRect(rectPx)) return;
+        lock (VisibleRectsLock) VisibleRects[hwnd] = (rectPx, DateTime.UtcNow);
+    }
+
+    public static Rect? GetLastVisibleRect(IntPtr hwnd, TimeSpan maxAge)
+    {
+        lock (VisibleRectsLock)
+        {
+            if (!VisibleRects.TryGetValue(hwnd, out var e)) return null;
+            if (DateTime.UtcNow - e.At > maxAge) return null;
+            return IsUsableRect(e.Rect) ? e.Rect : null;
+        }
+    }
+
+    /// <summary>
+    /// 窗口"真实可见矩形"（物理像素）。GetWindowRect 在 Win10+ 会多出约 8px 的不可见 resize 边框，
+    /// 拿它当替身动画的起点/落点，画面就会比真窗口大一圈：动画结束真窗口一出现就"往里缩一下"，
+    /// 用户看到的就是"返回位置不对"。EXTENDED_FRAME_BOUNDS 才是肉眼看到的那块。
+    /// </summary>
+    public static Rect? VisibleRectPx(IntPtr hwnd)
+    {
+        if (Native.DwmGetWindowAttributeRect(hwnd, Native.DWMWA_EXTENDED_FRAME_BOUNDS,
+                out var r, Marshal.SizeOf<Native.RECT>()) == 0
+            && r.Width > 0 && r.Height > 0)
+            return new Rect(r.Left, r.Top, r.Width, r.Height);
+
+        return WindowRectPx(hwnd);
+    }
+
+    /// <summary>
+    /// 窗口还在屏幕上时，抓"画面 + 它对应的屏幕矩形"这一对。
+    /// 替身动画必须用成对数据：画面尺寸和矩形不一致 → 拉伸变形 / 落点偏移。
+    /// preferScreen=true（窗口在前台）走屏幕抓取，最忠实；
+    /// 窗口被别的程序压着时（非前台）改走 PrintWindow，否则会抓到压在它上面的别的画面。
+    /// </summary>
+    public static (BitmapSource Shot, Rect RectPx)? CaptureWindow(IntPtr hwnd, bool preferScreen = true)
+    {
+        // 已经最小化：屏幕上是没有它的，抓到的只会是停靠矩形/残影/黑块。
+        // 以前这里会"抓成功"并把 -31989,-32000 存成落点，还原时窗口就往左下角飞。
+        if (Native.IsIconic(hwnd)) return null;
+
+        if (preferScreen)
+        {
+            var vis = VisibleRectPx(hwnd);
+            if (vis != null && IsUsableRect(vis.Value))
+            {
+                var screen = CaptureScreen(vis.Value);
+                if (screen != null) return (screen, vis.Value);
+            }
+        }
+
+        var wr = WindowRectPx(hwnd);
+        // 非前台窗口的 PrintWindow 图常带透明孔洞（未绘制区域 RGB=0,A=0），贴到不透明的替身层上就是一圈黑边。
+        // DWM 那条路是"宿主黑底 + 缩略图铺满"，整张不透明、尺寸也准，所以优先用它；失败再退回 PrintWindow。
+        var dwm = CaptureViaDwm(hwnd, 1600);
+        if (dwm != null && wr != null && IsUsableRect(wr.Value)) return (dwm, wr.Value);
+        var captured = Capture(hwnd);
+        if (captured != null && wr != null && IsUsableRect(wr.Value))
+        {
+            // PrintWindow 常把未绘制区域留成 RGB=0（=黑），贴到不透明替身上就是一圈黑边
+            // （日志里 40 次 DWM 残帧之外，这是另一条独立的黑边来源）。边缘发黑的帧直接丢，
+            // 交给调用方走预存缩略图 / 系统还原，别让它进最小化/还原动画。
+            if (HasBlackEdgeFrame(captured))
+            {
+                RunLog.AppendFly($"capture: drop black-edge frame hwnd={hwnd} {captured.PixelWidth}x{captured.PixelHeight}");
+                return null;
+            }
+            return (captured, wr.Value);
+        }
+        return null;
+    }
+
+    // 窗口可见时抓下的快照。最小化那一刻窗口已经不在了，PrintWindow 只能拿到黑图，
+    // 所以必须在它还看得见的时候存下来（这是"最小化黑一下"的根因）。
+    // 存的是"画面 + 对应屏幕可见矩形 + 时间"三元组：还原时必须用同一对，否则落点会偏。
+    // FromAnim=true 表示是"真的播过最小化动画"那一次存的，淘汰时优先保住它——
+    // 否则前台窗口每 1.5s 换一次，动画快照很快被挤掉，还原就退化成小图标放大。
+    private static readonly Dictionary<IntPtr, (BitmapSource Shot, Rect RectPx, DateTime At, bool FromAnim)> Snapshots = new();
+    private static readonly object SnapshotLock = new();
+    private const int MaxSnapshots = 24;
+
+    public static void RefreshForegroundSnapshot(IntPtr exclude)
+    {
+        try
+        {
+            var fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero || fg == exclude) return;
+            if (!Native.IsWindowVisible(fg) || Native.IsIconic(fg)) return;
+
+            Native.GetWindowThreadProcessId(fg, out var pid);
+            var path = Native.GetProcessPath(pid);
+            if (string.IsNullOrEmpty(path)) return;
+
+            var state = CaptureWindow(fg);
+            if (state == null) return;
+
+            // 同时存一张小缩略图：之后它被 Win+D / 程序自己最小化时，悬停预览有张刚拍的图可用
+            StoreLiveThumb(fg, state.Value.Shot);
+
+            // 最近一次前台抓图单独留一份（只留 1 张）：上面的 Snapshots 对"播过最小化动画"的窗口不再更新，
+            // 而自绘标题栏窗口最小化时要拿"刚刚的画面"提前盖替身，不能用很久以前的动画快照。
+            if (KeepLastForeground)
+            {
+                lock (SnapshotLock)
+                    _lastForeground = (fg, state.Value.Shot, state.Value.RectPx, DateTime.UtcNow);
+            }
+
+            lock (SnapshotLock)
+            {
+                // 动画快照比"随手抓的前台图"更有价值，别覆盖——但前提是它和窗口现在的位置/大小还对得上。
+                // 窗口还原后被挪动或改了大小，旧快照的矩形就是错的：之后用 Win+D / 程序自己最小化，
+                // 还原动画会飞向旧位置，真窗口一出现就"跳"一下（用户看到的"打开界面偶尔闪一下"的来源之一）。
+                if (Snapshots.TryGetValue(fg, out var old) && old.FromAnim &&
+                    RectNear(old.RectPx, state.Value.RectPx, 6))
+                    return;
+
+                Snapshots[fg] = (state.Value.Shot, state.Value.RectPx, DateTime.UtcNow, false);
+                TrimSnapshots();
+            }
+        }
+        catch
+        {
+            // 快照失败不影响主流程
+        }
+    }
+
+    /// <summary>
+    /// 存一张快照。最小化动画手里本来就有正确画面，存下来供还原时用，
+    /// 否则还原只能重新抓图（窗口已最小化抓不到）→ 退化成 48px 图标放大，看起来"图标变成应用"。
+    /// rectPx 是这张画面在屏幕上占据的矩形，还原时替身要落到这里。
+    /// </summary>
+    public static void StoreSnapshot(IntPtr hwnd, BitmapSource shot, Rect rectPx)
+    {
+        if (!Validate(shot, rectPx, "StoreSnapshot")) return;
+        lock (SnapshotLock)
+        {
+            Snapshots[hwnd] = (shot, rectPx, DateTime.UtcNow, true);
+            TrimSnapshots();
+        }
+    }
+
+    /// <summary>快照入库前统一闸门：画面和矩形必须成对且可信，否则还原时的落点就是垃圾。</summary>
+    private static bool Validate(BitmapSource shot, Rect rectPx, string from)
+    {
+        if (shot.PixelWidth < 8 || shot.PixelHeight < 8)
+        {
+            RunLog.AppendFly($"snapshot: reject {from} shot-empty {shot.PixelWidth}x{shot.PixelHeight}");
+            return false;
+        }
+        if (!IsUsableRect(rectPx))
+        {
+            RunLog.AppendFly($"snapshot: reject {from} rect={rectPx.Left:0},{rectPx.Top:0} " +
+                             $"{rectPx.Width:0}x{rectPx.Height:0} (parked/offscreen)");
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 事件路径（Win+D/程序自己最小化）补拍：只在没有快照时存。
+    /// 拦截路径存的快照是动画起手的高质量画面，不能被系统动画途中抓的残影覆盖。
+    /// </summary>
+    public static void StoreSnapshotIfAbsent(IntPtr hwnd, BitmapSource shot, Rect rectPx)
+    {
+        if (!Validate(shot, rectPx, "StoreSnapshotIfAbsent")) return;
+        lock (SnapshotLock)
+        {
+            if (Snapshots.ContainsKey(hwnd)) return;
+            Snapshots[hwnd] = (shot, rectPx, DateTime.UtcNow, true);
+            TrimSnapshots();
+        }
+    }
+
+    /// <summary>
+    /// 事件路径补拍用：位置没变就保留原来的（可能是动画起手的高质量图），
+    /// 位置/大小变了就换成新的——旧快照的落点已经不对，留着只会在还原时"飞错地方再跳一下"。
+    /// </summary>
+    public static void StoreSnapshotIfBetter(IntPtr hwnd, BitmapSource shot, Rect rectPx)
+    {
+        if (!Validate(shot, rectPx, "StoreSnapshotIfBetter")) return;
+        lock (SnapshotLock)
+        {
+            if (Snapshots.TryGetValue(hwnd, out var old) && IsUsableRect(old.RectPx) && RectNear(old.RectPx, rectPx, 6))
+                return;
+            Snapshots[hwnd] = (shot, rectPx, DateTime.UtcNow, true);
+            TrimSnapshots();
+        }
+    }
+
+    private static bool RectNear(Rect a, Rect b, double tol) =>
+        Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol &&
+        Math.Abs(a.Width - b.Width) <= tol && Math.Abs(a.Height - b.Height) <= tol;
+
+    /// <summary>超上限时先淘汰"随手抓的前台图"，动画快照留到最后。</summary>
+    private static void TrimSnapshots()
+    {
+        if (Snapshots.Count <= MaxSnapshots) return;
+        var victims = Snapshots.OrderBy(kv => kv.Value.FromAnim ? 1 : 0)
+            .ThenBy(kv => kv.Value.At)
+            .Take(Snapshots.Count - MaxSnapshots)
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var key in victims) Snapshots.Remove(key);
+    }
+
+    public static BitmapSource? GetSnapshot(IntPtr hwnd, TimeSpan maxAge) =>
+        GetSnapshotState(hwnd, maxAge)?.Shot;
+
+    /// <summary>连画面和它对应的屏幕矩形一起取，替身还原必须用这一对。</summary>
+    public static (BitmapSource Shot, Rect RectPx)? GetSnapshotState(IntPtr hwnd, TimeSpan maxAge)
+    {
+        lock (SnapshotLock)
+        {
+            if (!Snapshots.TryGetValue(hwnd, out var entry)) return null;
+            if (DateTime.UtcNow - entry.At > maxAge) return null;
+            return (entry.Shot, entry.RectPx);
+        }
+    }
+
+    /// <summary>
+    /// 实验开关（2026-12-01）：预存缩略图轮询。关掉后预览只能靠 DWM / 动画快照取图。
+    /// 用户反馈"偶尔点最小化没反应"，先停这套 PrintWindow 观察；确认没问题再删代码。
+    /// </summary>
+    public static readonly bool EnableLiveThumbPolling = false;
+
+    /// <summary>
+    /// 实验开关（2026-12-01）：是否保留"最近一次前台抓图"。它的唯一用途是给认领式最小化"预盖"替身，
+    /// 而预盖会先把窗口盖住，万一这次点击最后不是最小化，窗口会僵在那里一会儿（= 点了没反应）。
+    /// 现在最小化取图已经走 DWM（几十毫秒），不预盖也来得及，所以先停掉。
+    /// </summary>
+    private static readonly bool KeepLastForeground = false;
+
+    private static (IntPtr Hwnd, BitmapSource Shot, Rect RectPx, DateTime At)? _lastForeground;
+
+    /// <summary>这个窗口最近 maxAge 内的前台抓图（画面 + 当时的可见矩形）；没有或太旧返回 null。</summary>
+    public static (BitmapSource Shot, Rect RectPx)? GetFreshForeground(IntPtr hwnd, TimeSpan maxAge)
+    {
+        lock (SnapshotLock)
+        {
+            if (_lastForeground is not { } f || f.Hwnd != hwnd) return null;
+            if (DateTime.UtcNow - f.At > maxAge) return null;
+            return (f.Shot, f.RectPx);
+        }
+    }
+
+    public static void DropSnapshot(IntPtr hwnd)
+    {
+        lock (SnapshotLock) Snapshots.Remove(hwnd);
+    }
+
+    // ---------------- 预览缩略图的"预存"----------------
+    //
+    // 最小化窗口抓不到画面（系统不再合成，PrintWindow 只有停靠小条/黑图），所以缩略图必须在窗口
+    // 还看得见的时候存好。这份存的是 480px 宽的小图（不是 4K 原图），几十张也不占内存。
+    // 来源：前台窗口的屏幕快照（RefreshForegroundSnapshot 顺手存）+ 空闲时对其它可见窗口轮流 PrintWindow。
+
+    private const int LiveThumbWidth = 480;
+    private const int MaxLiveThumbs = 48;
+    private static readonly Dictionary<IntPtr, (BitmapSource Shot, DateTime At)> LiveThumbs = new();
+    private static readonly Dictionary<IntPtr, DateTime> LiveAttempts = new();
+    private static readonly object LiveThumbLock = new();
+
+    /// <summary>缩到指定宽度并真正落成新位图（TransformedBitmap 会一直拽着原图不放，4K 原图 33MB）。</summary>
+    public static BitmapSource? Downscale(BitmapSource shot, int targetWidth)
+    {
+        try
+        {
+            if (shot.PixelWidth <= targetWidth) return shot;
+            var scale = (double)targetWidth / shot.PixelWidth;
+            var tb = new TransformedBitmap(shot, new ScaleTransform(scale, scale));
+            var bytesPerPixel = Math.Max(1, tb.Format.BitsPerPixel / 8);
+            var stride = tb.PixelWidth * bytesPerPixel;
+            var pixels = new byte[stride * tb.PixelHeight];
+            tb.CopyPixels(pixels, stride, 0);
+            var copy = BitmapSource.Create(tb.PixelWidth, tb.PixelHeight, 96, 96, tb.Format, null, pixels, stride);
+            copy.Freeze();
+            return copy;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>窗口可见时存一张缩略图。全黑/纯色的帧不入库，也不会顶掉库里原有的好图。</summary>
+    public static void StoreLiveThumb(IntPtr hwnd, BitmapSource shot)
+    {
+        var small = Downscale(shot, LiveThumbWidth);
+        if (small == null || IsUnusableShot(small)) return;
+        lock (LiveThumbLock)
+        {
+            LiveThumbs[hwnd] = (small, DateTime.UtcNow);
+            if (LiveThumbs.Count > MaxLiveThumbs)
+            {
+                foreach (var k in LiveThumbs.OrderBy(kv => kv.Value.At)
+                             .Take(LiveThumbs.Count - MaxLiveThumbs).Select(kv => kv.Key).ToList())
+                    LiveThumbs.Remove(k);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 悬停预览取图用：这个窗口所有存过的画面（动画快照 + 预存缩略图），新的在前。
+    /// 调用方按顺序挑第一张可用的——"新"比"来源"重要：窗口还原又改了内容，旧的动画快照就过期了。
+    /// </summary>
+    public static List<BitmapSource> GetStoredShots(IntPtr hwnd, TimeSpan maxAge)
+    {
+        var found = new List<(BitmapSource Shot, DateTime At)>();
+        lock (SnapshotLock)
+        {
+            if (Snapshots.TryGetValue(hwnd, out var s) && DateTime.UtcNow - s.At <= maxAge)
+                found.Add((s.Shot, s.At));
+        }
+        lock (LiveThumbLock)
+        {
+            if (LiveThumbs.TryGetValue(hwnd, out var l) && DateTime.UtcNow - l.At <= maxAge)
+                found.Add((l.Shot, l.At));
+        }
+        return found.OrderByDescending(x => x.At).Select(x => x.Shot).ToList();
+    }
+
+    /// <summary>
+    /// 空闲时每个周期给一个"最久没抓过"的可见窗口补一张缩略图（PrintWindow，不碰屏幕 BitBlt，不拖 DWM）。
+    /// 抓失败的窗口也记一次尝试，避免永远抓不了的那个把后面的窗口饿死。
+    /// </summary>
+    public static void RefreshLiveThumbs(IEnumerable<IntPtr> visibleWindows)
+    {
+        try
+        {
+            var fg = Native.GetForegroundWindow();     // 前台窗口由 RefreshForegroundSnapshot 负责
+            var pick = IntPtr.Zero;
+            var oldest = DateTime.MaxValue;
+            lock (LiveThumbLock)
+            {
+                foreach (var h in visibleWindows)
+                {
+                    if (h == fg) continue;
+                    var at = LiveAttempts.TryGetValue(h, out var t) ? t : DateTime.MinValue;
+                    if (at < oldest) { oldest = at; pick = h; }
+                }
+                if (LiveAttempts.Count > 200) LiveAttempts.Clear();
+                if (pick == IntPtr.Zero || DateTime.UtcNow - oldest < TimeSpan.FromSeconds(4)) return;
+                LiveAttempts[pick] = DateTime.UtcNow;
+            }
+
+            if (!Native.IsWindowVisible(pick) || Native.IsIconic(pick)) return;
+            var wr = WindowRectPx(pick);
+            if (wr == null || wr.Value.Width < 120 || wr.Value.Height < 80) return;
+            var shot = Capture(pick);
+            if (shot != null) StoreLiveThumb(pick, shot);
+        }
+        catch
+        {
+            // 预存失败不影响主流程：悬停时退回"没有图就显示应用图标"
+        }
+    }
+
+    /// <summary>
+    /// 从屏幕直接抓指定矩形。窗口可见时这是最可靠的方式：
+    /// PrintWindow 会把客户区外/未绘制区域留成 RGB=0,A=0，之后一旦强制 opaque 就变成黑边。
+    /// </summary>
+    public static BitmapSource? CaptureScreen(Rect rectPx)
+    {
+        // 停靠矩形（最小化窗口停在 -32000 附近）整块在屏外，BitBlt 照样返回成功但内容是黑的，
+        // 以前就是靠这个"假成功"把落点写成 -31989,-32000 的。
+        if (IsParkedRect(rectPx)) return null;
+
+        var x = (int)Math.Floor(rectPx.Left);
+        var y = (int)Math.Floor(rectPx.Top);
+        var w = (int)Math.Ceiling(rectPx.Width);
+        var h = (int)Math.Ceiling(rectPx.Height);
+        if (w <= 0 || h <= 0) return null;
+
+        var screenDc = Native.GetDC(IntPtr.Zero);
+        var memDc = Native.CreateCompatibleDC(screenDc);
+        var bmp = Native.CreateCompatibleBitmap(screenDc, w, h);
+        var old = Native.SelectObject(memDc, bmp);
+        BitmapSource? result = null;
+        try
+        {
+            if (Native.BitBlt(memDc, 0, 0, w, h, screenDc, x, y, Native.SRCCOPY))
+            {
+                result = Imaging.CreateBitmapSourceFromHBitmap(bmp, IntPtr.Zero, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                result.Freeze();
+                // 全黑 = 抓错了地方（屏外/已最小化），当失败处理，不能拿去当替身画面
+                if (IsMostlyBlack(result)) result = null;
+            }
+        }
+        catch
+        {
+            result = null;
+        }
+        finally
+        {
+            Native.SelectObject(memDc, old);
+            Native.DeleteObject(bmp);
+            Native.DeleteDC(memDc);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+        return result;
+    }
+
+    /// <summary>抓当前窗口画面（含 DWM 合成内容），失败返回 null。</summary>
+    public static BitmapSource? Capture(IntPtr hwnd)
+    {
+        var rect = WindowRectPx(hwnd);
+        // 最小化窗口的 GetWindowRect 是停在 -32000 的 160x28 小条：按它建位图，抓到的就是一张小条
+        // （悬停预览里"缩略图不对"的根因之一）。改按还原后的尺寸建位图，让窗口按完整大小把自己画出来。
+        if (Native.IsIconic(hwnd))
+        {
+            var restore = RestoreRectPx(hwnd);
+            if (restore != null && restore.Value.Width >= 120 && restore.Value.Height >= 80) rect = restore;
+        }
+        if (rect == null) return null;
+        var w = (int)rect.Value.Width;
+        var h = (int)rect.Value.Height;
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return null;
+
+        var screenDc = Native.GetDC(IntPtr.Zero);
+        var memDc = Native.CreateCompatibleDC(screenDc);
+        var bmp = Native.CreateCompatibleBitmap(screenDc, w, h);
+        var old = Native.SelectObject(memDc, bmp);
+        BitmapSource? result = null;
+        try
+        {
+            if (Native.PrintWindow(hwnd, memDc, Native.PW_RENDERFULLCONTENT))
+            {
+                result = Imaging.CreateBitmapSourceFromHBitmap(bmp, IntPtr.Zero, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                result.Freeze();
+            }
+        }
+        catch
+        {
+            result = null;
+        }
+        finally
+        {
+            Native.SelectObject(memDc, old);
+            Native.DeleteObject(bmp);
+            Native.DeleteDC(memDc);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        // 只排除"全黑"（该程序拒绝 PrintWindow）。注意**不能**在这里连"发白/纯色"一起排除：
+        // 这个函数的产物也是最小化/还原动画的替身画面（CaptureWindow 的兜底路径），
+        // 白底窗口被判死会让动画退回深色占位块 —— 表现就是"最小化时出现黑边/黑块"（已踩过）。
+        // "白板帧"的过滤只放在预览缩略图那一侧（DockWindow.CapturePreviewThumbs 调 IsUnusableShot）。
+        if (result != null && IsMostlyBlack(result)) return null;
+        return result;
+    }
+
+    /// <summary>
+    /// 用 DWM 缩略图取"窗口最后一帧"的位图：屏幕外建一个小宿主窗口 → 把目标窗口的缩略图挂上去 →
+    /// PrintWindow 这个宿主窗口自己，把系统合成出来的画面拷成位图。
+    /// 为什么不用 PrintWindow 直接抓目标窗口：最小化窗口不再重绘（拿到的常是黑帧/小条），
+    /// 自绘标题栏的大窗口又要 100~300ms（"吸入时闪一下"的一个来源）。
+    /// DWM 这条路读的是系统保留的合成帧：最小化窗口也有画面、几毫秒出图，尺寸还能由我们自己定
+    /// （预览要 480 宽就建 480 宽的宿主，比抓 4K 再缩更快更清楚）。
+    /// 失败返回 null，调用方继续走原有兜底。
+    /// </summary>
+    /// <summary>
+    /// 最近一次 CaptureViaDwm 返回 null 的原因（只在调用线程上读，紧跟着调用读）：
+    /// 1 = DWM 缩略图根本挂不上/查不到尺寸（例如目标是更高权限的窗口）——再试也没用；
+    /// 2 = 挂上了，但这一帧是黑/纯色/残帧——窗口可能还没画完，值得等一会儿再试。
+    /// </summary>
+    [ThreadStatic] public static int LastDwmFailStage;
+
+    public static BitmapSource? CaptureViaDwm(IntPtr hwnd, int targetWidth)
+    {
+        LastDwmFailStage = 0;
+        if (hwnd == IntPtr.Zero) { LastDwmFailStage = 1; return null; }
+        var w = Math.Max(64, Math.Min(2560, targetWidth));
+        IntPtr host = IntPtr.Zero, thumb = IntPtr.Zero;
+        try
+        {
+            // 必须是"不透明"的普通窗口（分层窗口上 DWM 贴不了缩略图），先建小尺寸再按源比例调大小
+            host = Native.CreateWindowExW(Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE,
+                "Static", "", Native.WS_POPUP | Native.SS_BLACKRECT,
+                -4000, -4000, 8, 8, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (host == IntPtr.Zero) { LastDwmFailStage = 1; return null; }
+            Native.ShowWindow(host, Native.SW_SHOWNA);     // 要在"显示"状态 DWM 才会往上合成（屏幕外没关系）
+
+            if (IndirectRegister(host, hwnd, out thumb) != 0) { LastDwmFailStage = 1; return null; }
+            if (Native.DwmQueryThumbnailSourceSize(thumb, out var src) != 0 || src.cx <= 0 || src.cy <= 0) { LastDwmFailStage = 1; return null; }
+
+            // 宿主比例必须和源窗口一致，否则缩略图只能按比例塞进去，四周留一圈黑（= 用户看到的"黑边"）
+            var h = (int)Math.Round((double)w * src.cy / src.cx);
+            h = Math.Max(32, Math.Min(2560, h));
+            Native.SetWindowPos(host, IntPtr.Zero, -4000, -4000, w, h,
+                Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+
+            var props = new Native.DWM_THUMBNAIL_PROPERTIES
+            {
+                dwFlags = Native.DWM_TNP_RECTDESTINATION | Native.DWM_TNP_VISIBLE | Native.DWM_TNP_OPACITY,
+                opacity = 255,
+                fVisible = true,
+                rcDestination = new Native.RECT { Left = 0, Top = 0, Right = w, Bottom = h },
+            };
+            if (Native.DwmUpdateThumbnailProperties(thumb, ref props) != 0) { LastDwmFailStage = 1; return null; }
+
+            // 刚建好/刚改过尺寸的宿主，DWM 有时只合成了一部分：拷出来四周是一圈黑底（黑边），
+            // 或者整张还是空的黑底。这里先等两帧，再按"外圈一圈全黑 + 中间有内容"判残帧并重试。
+            Native.DwmFlush();
+            Thread.Sleep(12);
+            Native.DwmFlush();
+
+            var shot = PrintHostWindow(host, w, h);
+            for (var attempt = 0; attempt < 2 && (shot == null || HasBlackEdgeFrame(shot)); attempt++)
+            {
+                if (shot != null)
+                    RunLog.AppendFly($"dwm: black-edge frame hwnd={hwnd} {shot.PixelWidth}x{shot.PixelHeight} attempt={attempt + 1}");
+                Thread.Sleep(attempt == 0 ? 30 : 60);
+                Native.DwmFlush();
+                var retry = PrintHostWindow(host, w, h);
+                if (retry != null) shot = retry;
+            }
+            // 重试预算用完还是残帧：宁可返回 null 走别的兜底（预存缩略图 / 系统还原），
+            // 也不要把"四周一圈黑"的画面交给替身动画 —— 那就是"打开界面出现黑边"的直接来源。
+            if (shot != null && HasBlackEdgeFrame(shot))
+            {
+                RunLog.AppendFly($"dwm: reject black-edge frame hwnd={hwnd} {shot.PixelWidth}x{shot.PixelHeight}");
+                LastDwmFailStage = 2;
+                return null;
+            }
+            if (shot == null) LastDwmFailStage = 2;     // 挂上了但 PrintHostWindow 判成黑/纯色
+            return shot;
+        }
+        catch
+        {
+            LastDwmFailStage = 1;
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (thumb != IntPtr.Zero) Native.DwmUnregisterThumbnail(thumb);
+                if (host != IntPtr.Zero) Native.DestroyWindow(host);
+            }
+            catch
+            {
+                // 清理失败不影响调用方
+            }
+        }
+    }
+
+    private static int IndirectRegister(IntPtr host, IntPtr src, out IntPtr thumb) =>
+        Native.DwmRegisterThumbnail(host, src, out thumb);
+
+    /// <summary>
+    /// 这一帧是不是"只合成了一半"的残帧：外圈 2px 一圈几乎全黑、而中间有内容。
+    /// 黑底宿主（SS_BLACKRECT）在缩略图还没完全铺上去时拷出来就是这种图，
+    /// 直接拿去当还原动画的画面 → 窗口四周一圈黑边。
+    /// 正常深色界面（终端、暗色主题）也可能边缘偏暗，所以只在"中间明显有内容"时才判成残帧，
+    /// 且调用方只重试有限次数、失败也接受最后一张，不会因此丢掉真画面。
+    /// </summary>
+    public static bool HasBlackEdgeFrame(BitmapSource shot)
+    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var px = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(px, stride, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w < 16 || h < 16) return false;
+
+            int edgeDark = 0, edgeTotal = 0;
+            void Count(int x, int y)
+            {
+                var i = y * stride + x * 4;
+                edgeTotal++;
+                if (px[i] < 16 && px[i + 1] < 16 && px[i + 2] < 16) edgeDark++;
+            }
+            for (var ring = 0; ring < 2; ring++)
+            {
+                for (var x = 0; x < w; x++) { Count(x, ring); Count(x, h - 1 - ring); }
+                for (var y = 0; y < h; y++) { Count(ring, y); Count(w - 1 - ring, y); }
+            }
+
+            long sum = 0; var n = 0;
+            for (var y = h / 4; y < h * 3 / 4; y += 3)
+                for (var x = w / 4; x < w * 3 / 4; x += 3)
+                {
+                    var i = y * stride + x * 4;
+                    sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
+                    n++;
+                }
+            var centerMean = n == 0 ? 0 : (double)sum / n;
+            var edgeDarkRatio = edgeTotal == 0 ? 0 : (double)edgeDark / edgeTotal;
+            return edgeDarkRatio > 0.85 && centerMean > 30;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>把宿主窗口自己打印成位图（PW_RENDERFULLCONTENT 才会带上 DWM 贴上去的缩略图）。</summary>
+    private static BitmapSource? PrintHostWindow(IntPtr host, int w, int h)
+    {
+        var screenDc = Native.GetDC(IntPtr.Zero);
+        var memDc = Native.CreateCompatibleDC(screenDc);
+        var bmp = Native.CreateCompatibleBitmap(screenDc, w, h);
+        var old = Native.SelectObject(memDc, bmp);
+        BitmapSource? result = null;
+        try
+        {
+            if (Native.PrintWindow(host, memDc, Native.PW_RENDERFULLCONTENT))
+            {
+                result = Imaging.CreateBitmapSourceFromHBitmap(bmp, IntPtr.Zero, Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                result.Freeze();
+                if (IsUnusableShot(result)) result = null;   // 全黑/纯色 = 没合成上
+            }
+        }
+        catch
+        {
+            result = null;
+        }
+        finally
+        {
+            Native.SelectObject(memDc, old);
+            Native.DeleteObject(bmp);
+            Native.DeleteDC(memDc);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+        return result;
+    }
+
+    /// <summary>抓一块屏幕矩形算平均亮度（抽样），返回 -1 表示抓取失败。自检用来判断有没有黑帧。</summary>
+    /// <summary>
+    /// 抓到的画面整体的平均亮度。Electron/Chrome 类窗口的第一次 PrintWindow/DWM 抓图
+    /// 经常返回黑帧（第一次最小化"闪一下"就是这张黑图被盖到窗口上），用它可以先验一遍再决定盖不盖。
+    /// </summary>
+    public static double SampleLuma(BitmapSource? shot)
+    {
+        if (shot == null || shot.PixelWidth < 8 || shot.PixelHeight < 8) return -1;
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var px = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(px, stride, 0);
+            long sum = 0;
+            var n = 0;
+            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            {
+                sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
+                n++;
+            }
+            return n == 0 ? -1 : (double)sum / n;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    public static double SampleLuma(Rect rectPx)
+    {
+        if (rectPx.Width < 8 || rectPx.Height < 8) return -1;
+        var shot = CaptureScreen(rectPx);
+        if (shot == null) return -1;
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var px = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(px, stride, 0);
+            long sum = 0;
+            var n = 0;
+            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            {
+                sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
+                n++;
+            }
+            return n == 0 ? -1 : (double)sum / n;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// 这张画面能不能当"这个窗口"的替身画面（最小化/还原动画的纹理）。
+    /// 为什么需要：DWM 对已最小化窗口给的缩略图不一定是窗口内容——有的应用（UWP / Chromium / Electron / 设置了
+    /// 图标式缩略图的程序）拿到的是"应用图标放在一块纯色底上"，或者尺寸比例根本不是窗口的。
+    /// 它不是全黑、也不是纯色，会通过 IsUnusableShot，直接当纹理拉到窗口大小，看起来就是"应用图标在放大"。
+    /// 这里按两条硬指标挡掉：①比例和该窗口可见矩形差太多；②"四周一圈纯色 + 中间一小块居中内容"（图标式画面）。
+    /// </summary>
+    public static bool IsPlausibleWindowShot(BitmapSource? shot, Rect expectedRectPx, out string reason,
+        bool checkIconLike = true)
+    {
+        reason = "";
+        if (shot == null) { reason = "null"; return false; }
+        if (shot.PixelWidth < 64 || shot.PixelHeight < 48) { reason = $"tiny {shot.PixelWidth}x{shot.PixelHeight}"; return false; }
+
+        if (expectedRectPx.Width > 0 && expectedRectPx.Height > 0)
+        {
+            var a = (double)shot.PixelWidth / shot.PixelHeight;
+            var b = expectedRectPx.Width / expectedRectPx.Height;
+            if (Math.Abs(a / b - 1.0) > 0.15)
+            {
+                reason = $"aspect shot={a:0.00} rect={b:0.00}";
+                return false;
+            }
+        }
+
+        // 屏幕/PrintWindow 抓的真窗口（拦截路径存的快照）不需要这条：小而居中的启动画面类窗口有被误判的可能。
+        // 它只用来挡 DWM 对最小化窗口给的"图标式缩略图"。
+        if (checkIconLike && LooksLikeIconFrame(shot)) { reason = "icon-like"; return false; }
+        return true;
+    }
+
+    /// <summary>
+    /// "图标式画面"检测：在 96x60 的网格上抽样亮度——外圈两格几乎同色（纯色底），
+    /// 而内部有内容、且内容的外接框小、居中、接近方形。真窗口的标题栏/侧栏/文字不会满足这组条件。
+    /// 只读取抽样的 60 行，不会把 4K 大图整张拷出来。
+    /// </summary>
+    public static bool LooksLikeIconFrame(BitmapSource shot)
+    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w < 64 || h < 48) return false;
+
+            const int gx = 96, gy = 60;
+            var luma = new int[gx * gy];
+            var row = new byte[w * 4];
+            for (var j = 0; j < gy; j++)
+            {
+                var y = Math.Min(h - 1, (int)((j + 0.5) * h / gy));
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, w * 4, 0);
+                for (var i = 0; i < gx; i++)
+                {
+                    var x = Math.Min(w - 1, (int)((i + 0.5) * w / gx));
+                    var o = x * 4;
+                    luma[j * gx + i] = (int)(0.114 * row[o] + 0.587 * row[o + 1] + 0.299 * row[o + 2]);
+                }
+            }
+
+            // 外圈（2 格宽）的中位亮度当底色
+            var ring = new List<int>();
+            for (var j = 0; j < gy; j++)
+                for (var i = 0; i < gx; i++)
+                    if (i < 2 || i >= gx - 2 || j < 2 || j >= gy - 2) ring.Add(luma[j * gx + i]);
+            ring.Sort();
+            var bg = ring[ring.Count / 2];
+            var flat = ring.Count(v => Math.Abs(v - bg) <= 8) / (double)ring.Count;
+            if (flat < 0.97) return false;     // 外圈有结构（标题栏/边框/内容）= 真窗口
+
+            int minX = gx, minY = gy, maxX = -1, maxY = -1, n = 0;
+            for (var j = 2; j < gy - 2; j++)
+                for (var i = 2; i < gx - 2; i++)
+                    if (Math.Abs(luma[j * gx + i] - bg) > 14)
+                    {
+                        n++;
+                        if (i < minX) minX = i;
+                        if (i > maxX) maxX = i;
+                        if (j < minY) minY = j;
+                        if (j > maxY) maxY = j;
+                    }
+            if (n < 6) return false;           // 内部也是一片纯色：交给 IsUnusableShot 去判，这里不管
+
+            var bw = (maxX - minX + 1) / (double)gx;          // 外接框占宽比
+            var bh = (maxY - minY + 1) / (double)gy;
+            var cx = (minX + maxX + 1) / 2.0 / gx;
+            var cy = (minY + maxY + 1) / 2.0 / gy;
+            var pxAspect = (bw * w) / Math.Max(1.0, bh * h);   // 外接框的像素宽高比
+
+            return bw <= 0.38 && bh <= 0.55
+                   && Math.Abs(cx - 0.5) <= 0.12 && Math.Abs(cy - 0.5) <= 0.12
+                   && pxAspect >= 0.5 && pxAspect <= 2.0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 排查用：在 %LOCALAPPDATA%\MacDockPrototype\ 下放一个空文件 dump-shots.flag，
+    /// 之后每次最小化/还原用到的画面都会存成 PNG 到 shots\ 目录（只留最近 30 张）。
+    /// 没有这个文件时什么都不做。
+    /// </summary>
+    public static void DumpShot(string tag, BitmapSource? shot)
+    {
+        try
+        {
+            if (shot == null || !File.Exists(Path.Combine(RunLog.Dir, "dump-shots.flag"))) return;
+            var dir = Path.Combine(RunLog.Dir, "shots");
+            Directory.CreateDirectory(dir);
+            var name = $"{DateTime.Now:HHmmss_fff}_{tag}_{shot.PixelWidth}x{shot.PixelHeight}.png";
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(shot));
+            using (var fs = File.Create(Path.Combine(dir, name))) enc.Save(fs);
+            var old = new DirectoryInfo(dir).GetFiles("*.png").OrderBy(f => f.CreationTimeUtc).ToList();
+            for (var i = 0; i < old.Count - 30; i++)
+            {
+                try { old[i].Delete(); } catch { /* 清理失败无所谓 */ }
+            }
+        }
+        catch
+        {
+            // 转储只是排查工具，失败不影响动画
+        }
+    }
+
+    /// <summary>
+    /// 这一帧能不能当**预览缩略图**：全黑、或"画面是平的"（纯白/纯色）都算失败。
+    /// 窗口刚最小化时 PrintWindow 常返回一张全白/全黑的重定向面，直接显示就是用户说的"卡片发白/发黑"。
+    /// 判据：抽样像素的亮度标准差极小 = 没有任何内容。
+    /// 只给预览卡片用：动画替身画面不能用它筛（白底窗口是正常的，会被误杀成占位块）。
+    /// </summary>
+    public static bool IsUnusableShot(BitmapSource src)
+    {
+        if (IsMostlyBlack(src)) return true;
+        try
+        {
+            var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var px = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(px, stride, 0);
+            long sum = 0, sum2 = 0;
+            var n = 0;
+            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            {
+                double v = (px[i] + px[i + 1] + px[i + 2]) / 3.0;
+                sum += (long)v;
+                sum2 += (long)(v * v);
+                n++;
+            }
+            if (n < 40) return false;
+            var mean = (double)sum / n;
+            var variance = Math.Max(0, (double)sum2 / n - mean * mean);
+            var stdev = Math.Sqrt(variance);
+            return stdev < 2.0;      // 亮度标准差 <2 = 几乎纯色（全白/全黑/一片灰）
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsMostlyBlack(BitmapSource src)    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            var stride = conv.PixelWidth * 4;
+            var pixels = new byte[stride * conv.PixelHeight];
+            conv.CopyPixels(pixels, stride, 0);
+            long bright = 0;
+            for (var i = 0; i < pixels.Length; i += 4 * 97)
+            {
+                if (pixels[i] > 12 || pixels[i + 1] > 12 || pixels[i + 2] > 12) bright++;
+            }
+            var samples = pixels.Length / (4 * 97);
+            return samples > 40 && bright < samples / 200;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}

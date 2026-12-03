@@ -24,12 +24,6 @@
         <SolidColorBrush x:Key="HoverBg" Color="#26FFFFFF" />
         <SolidColorBrush x:Key="Accent" Color="#0A84FF" />
 
-        <Style x:Key="SectionTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="11.5" />
-            <Setter Property="Foreground" Value="{StaticResource W45}" />
-            <Setter Property="Margin" Value="4,0,0,8" />
-        </Style>
-
         <Style x:Key="RowLabel" TargetType="TextBlock">
             <Setter Property="FontSize" Value="13" />
             <Setter Property="Foreground" Value="{StaticResource W90}" />
@@ -350,8 +344,6 @@
                         </Grid>
 
                         <StackPanel Grid.Row="1" Margin="10,0,10,0">
-                            <TextBlock Text="设置" FontSize="10.5" Foreground="{StaticResource W45}"
-                                       Margin="11,0,0,6" />
                             <RadioButton x:Name="NavAppearance" Style="{StaticResource NavItem}" GroupName="Nav"
                                          Content="外观" IsChecked="True" Checked="OnNavChecked" Tag="appearance" />
                             <RadioButton x:Name="NavTopBar" Style="{StaticResource NavItem}" GroupName="Nav"
@@ -401,23 +393,31 @@
 
                             <!-- ========== 外观 ========== -->
                             <StackPanel x:Name="PanelAppearance">
-                                <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 背景" />
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel>
-                                        <TextBlock Style="{StaticResource RowLabel}" Text="背景样式" />
-                                        <TextBlock Style="{StaticResource RowHint}"
-                                                   Text="深色是默认；自定义图片会存到设置目录，原图移动也不影响" />
-
-                                        <UniformGrid Columns="4" Margin="0,12,0,0">
-                                            <RadioButton x:Name="StyleDark" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                                         Content="深色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="dark" />
-                                            <RadioButton x:Name="StyleLight" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                                         Content="浅色" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="light" />
-                                            <RadioButton x:Name="StyleGraphite" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                                         Content="石墨" Margin="0,0,4,0" Checked="OnStyleChecked" Tag="graphite" />
-                                            <RadioButton x:Name="StyleImage" GroupName="BarStyle" Style="{StaticResource Segment}"
-                                                         Content="图片" Checked="OnStyleChecked" Tag="image" />
-                                        </UniformGrid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="背景样式" />
+                                                <TextBlock Style="{StaticResource RowHint}"
+                                                           Text="深色是默认；自定义图片会存到设置目录，原图移动也不影响" />
+                                            </StackPanel>
+                                            <Border Grid.Column="1" Style="{StaticResource SegmentBox}" VerticalAlignment="Center">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="StyleDark" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                                 Content="深色" Checked="OnStyleChecked" Tag="dark" />
+                                                    <RadioButton x:Name="StyleLight" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                                 Content="浅色" Checked="OnStyleChecked" Tag="light" />
+                                                    <RadioButton x:Name="StyleGraphite" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                                 Content="石墨" Checked="OnStyleChecked" Tag="graphite" />
+                                                    <RadioButton x:Name="StyleImage" GroupName="BarStyle" Style="{StaticResource Segment}"
+                                                                 Content="图片" Checked="OnStyleChecked" Tag="image" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Grid>
 
                                         <StackPanel x:Name="ImagePanel" Margin="0,14,0,0" Visibility="Collapsed">
                                             <Border x:Name="ImagePreview" Height="74" CornerRadius="9" Background="#1FFFFFFF"
@@ -447,12 +447,8 @@
                                                     SmallChange="0.05" LargeChange="0.1" ValueChanged="OnDimChanged" />
                                             <TextBlock Style="{StaticResource RowHint}" Text="图片太亮时把图标压暗一点，放大气泡才看得清" />
                                         </StackPanel>
-                                    </StackPanel>
-                                </Border>
 
-                                <TextBlock Style="{StaticResource SectionTitle}" Text="DOCK 外观" />
-                                <Border Style="{StaticResource Card}">
-                                    <StackPanel>
+                                        <Border Style="{StaticResource Divider}" />
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
@@ -466,7 +462,9 @@
                                                 Margin="0,6,0,0" />
                                         <TextBlock Style="{StaticResource RowHint}" Text="调低后桌面能透上来，越接近 0 越透明" />
 
-                                        <Grid Margin="0,16,0,0">
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
@@ -484,7 +482,9 @@
                                             </Border>
                                         </Grid>
 
-                                        <Grid Margin="0,16,0,0">
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
@@ -510,13 +510,9 @@
 
                             <!-- ========== 顶栏 ========== -->
                             <StackPanel x:Name="PanelTopBar" Visibility="Collapsed">
-                                <TextBlock Style="{StaticResource SectionTitle}" Text="顶栏显示哪些图标" />
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel>
-                                        <TextBlock Style="{StaticResource RowHint}" Margin="0,0,0,4"
-                                                   Text="勾掉哪个，顶栏上立刻就不显示它（只影响顶栏，不影响 Dock 和右键菜单）。" />
-
-                                        <Grid Margin="0,8,0,0">
+                                        <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
@@ -654,7 +650,6 @@
 
                             <!-- ========== 系统 ========== -->
                             <StackPanel x:Name="PanelSystem" Visibility="Collapsed">
-                                <TextBlock Style="{StaticResource SectionTitle}" Text="系统" />
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel>
                                         <Grid>
@@ -690,7 +685,6 @@
 
                             <!-- ========== 关于 ========== -->
                             <StackPanel x:Name="PanelAbout" Visibility="Collapsed">
-                                <TextBlock Style="{StaticResource SectionTitle}" Text="关于" />
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel>
                                         <TextBlock x:Name="AboutText" Style="{StaticResource RowHint}" Text="" />
