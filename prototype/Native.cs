@@ -275,6 +275,9 @@ internal static class Native
     public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
 
     [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
     [DllImport("user32.dll")]

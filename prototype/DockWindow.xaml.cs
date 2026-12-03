@@ -5167,6 +5167,8 @@ public partial class DockWindow : Window
     private object? _claimToken;
     /// <summary>认领时的按下点（屏幕像素）：指针一移开就说明是拖动，必须立刻撤掉预盖的替身。</summary>
     private (int X, int Y)? _claimPressPt;
+    // 这次认领的按钮记忆键，按下那一刻就取好（见 RememberButton）
+    private string? _claimKey;
 
     // "已证实的按钮位置"记忆：只有被 0x16 证实过的最小化位置才吞点击（拦下来自己播 genie）；
     // 认领失败的位置（点的是 □/✕/工具栏图标）记成"非最小化"，以后同样位置直接放行。
@@ -5175,7 +5177,7 @@ public partial class DockWindow : Window
     // 记忆的键 = 程序路径 + 窗口类名 + 是否最大化（见 ButtonMemoryKey）。以前按窗口句柄 + 精确宽高存：
     // 窗口一缩放、一重开就全部作废，于是每次都当"第一次点"，走"没学过"的认领路径（最容易闪的那条）。
     // 右上角按钮距右边缘的偏移不随窗口宽高变化；会变的是最大化（按钮贴边/标题栏高度不同），所以只把它放进键里。
-    private readonly Dictionary<string, List<(double DxRight, double DxTop, bool IsMin, double W, double H, DateTime At)>>
+    private readonly Dictionary<string, List<(double DxRight, double DxTop, bool IsMin, double W, double H, DateTime At, int Hits)>>
         _buttonMemory = new();
 
     private static string? ButtonMemoryKey(IntPtr hwnd)
@@ -5203,10 +5205,6 @@ public partial class DockWindow : Window
     // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
     private Rect _claimRectPx;   // 认领时窗口的屏幕矩形（up 时用它判断窗口有没有被拖动）
-    // 这次认领的按钮记忆键，在按下那一刻取好。不能等 0x16 再算：那时窗口已经在最小化，
-    // IsZoomed 对"最大化着被最小化"的窗口也返回 false，记进去的键和查的时候（最大化=1）对不上，
-    // 最大化窗口就永远学不到这个按钮（每次都退化成系统动画）。
-    private string? _claimKey;
     private bool _claimFreshArmed;   // 本次认领已经用"新抓图"预盖过了（预盖用的旧图不能再盖回去）
 
     // 启动/退出序列：任务栏截图替身 + Dock 滑动
@@ -5439,10 +5437,18 @@ public partial class DockWindow : Window
             var m = list[i];
             // 窄到会触发响应式重排的窗口（比记忆时窄一半以上且不到 700px）不信记忆
             if (r.Width < m.W * 0.5 && r.Width < 700) continue;
-            // "不是最小化"的记忆只信 10 分钟：万一某次最小化的 0x16 来得太慢被误记成"不是"，不会永久挡住学习
-            if (!m.IsMin && DateTime.UtcNow - m.At > TimeSpan.FromMinutes(10)) continue;
-            if (Math.Abs((r.Right - x) - m.DxRight) <= 8 && Math.Abs((y - r.Top) - m.DxTop) <= 6)
-                return m.IsMin;
+            var dxr = r.Right - x;
+            var dxt = y - r.Top;
+            if (m.IsMin)
+            {
+                if (Math.Abs(dxr - m.DxRight) <= 8 && Math.Abs(dxt - m.DxTop) <= 6) return true;
+                continue;
+            }
+            // "不是最小化"的记忆要保守：误记一次就会把真正的最小化按钮周围封住（点偏几像素 → 记成"不是" →
+            // 之后这一片连认领都不做，只剩系统动画，表现就是"要试好几次、成功那次还没动画"）。
+            // 所以：至少在同一位置确认过 2 次、容差收紧到 4px、只信 2 分钟。
+            if (m.Hits < 2 || DateTime.UtcNow - m.At > TimeSpan.FromMinutes(2)) continue;
+            if (Math.Abs(dxr - m.DxRight) <= 4 && Math.Abs(dxt - m.DxTop) <= 4) return false;
         }
         return null;
     }
@@ -5450,14 +5456,23 @@ public partial class DockWindow : Window
     /// <summary>记住一个"已被 0x16 证实"的按钮位置：0x16 来了=最小化，没来=不是（□/✕/工具栏图标）。</summary>
     private void RememberButton(IntPtr hwnd, Rect r, int x, int y, bool isMin, string? key = null)
     {
-        // key 由调用方在"按下那一刻"算好传进来；没传就用当前状态现算（兜底，可能会撞上状态已变的情况）
+        // key 由调用方在"按下那一刻"算好传进来。不能在这里现算：0x16 到来时窗口已经在最小化，
+        // 而 IsZoomed 对"最大化着被最小化"的窗口返回 false（项目里 IsPlacementRestoreToMaximized
+        // 就是为这一点才存在的），键会写成 …|0，查询时用的是 …|1，最大化窗口永远学不到这个按钮。
         key ??= ButtonMemoryKey(hwnd);
         if (key == null) return;
         var list = _buttonMemory.TryGetValue(key, out var l) ? l : (_buttonMemory[key] = new());
         var dxr = r.Right - x;
         var dxt = y - r.Top;
-        list.RemoveAll(m => Math.Abs(m.DxRight - dxr) <= 8 && Math.Abs(m.DxTop - dxt) <= 6);
-        list.Add((dxr, dxt, isMin, r.Width, r.Height, DateTime.UtcNow));
+        // 同一位置同一结论累计次数；结论变了（尤其是"最小化"推翻"不是"）就重新计数
+        var hits = 1;
+        foreach (var m in list)
+            if (m.IsMin == isMin && Math.Abs(m.DxRight - dxr) <= 4 && Math.Abs(m.DxTop - dxt) <= 4)
+                hits = Math.Max(hits, m.Hits + 1);
+        // 刚被 0x16 证实的最小化位置附近，所有"不是"的旧记忆一并作废
+        list.RemoveAll(m => isMin ? (Math.Abs(m.DxRight - dxr) <= 16 && Math.Abs(m.DxTop - dxt) <= 12)
+                                  : (m.IsMin == isMin && Math.Abs(m.DxRight - dxr) <= 4 && Math.Abs(m.DxTop - dxt) <= 4));
+        list.Add((dxr, dxt, isMin, r.Width, r.Height, DateTime.UtcNow, hits));
         if (list.Count > 12) list.RemoveAt(0);
         if (list.Count == 1 || isMin)
             RunLog.AppendFly($"minhook: remember {(isMin ? "MIN" : "not-min")} hwnd={hwnd} " +
@@ -5494,12 +5509,11 @@ public partial class DockWindow : Window
         _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
         _claimRectPx = r;
         _claimPressPt = (x, y);
-        _claimKey = ButtonMemoryKey(root);      // 必须在按下时取：0x16 到来时窗口已经在最小化，键就算错了
-        // 系统过渡不在这里关，只有"替身已经真的盖在窗口上"之后（WarmClaimTexture 里）才关。
-        // 以前一点下去就关：0x16 到来时如果替身还没上屏（换尺寸要 ResizeBuffers、4K 图上传各要几十到上百毫秒），
-        // 窗口瞬间消失、桌面露出来，过一会儿替身才在原位置重新出现、再缩进图标——就是"闪一下才最小化"。
-        // 现在没盖上就让系统自己的最小化动画播一次（这次没有 genie，但不闪），
-        // 按钮位置会被记住，下次点同一个按钮直接走拦截路径（零闪 + genie）。
+        _claimKey = ButtonMemoryKey(root);   // 必须在按下时取：0x16 到来时窗口已在最小化，键就算错了
+        // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去。
+        // （上一版曾改成"替身盖上之后才关"，结果替身来不及盖的那一类最小化全部退成系统动画，
+        //  日志里吸入动画少了三成，已恢复：genie 优先，慢的那一类靠下面的快速兜底把空窗压到最短。）
+        DisableTransitions(root);
         RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
 
         _claimFreshArmed = false;
@@ -5527,14 +5541,62 @@ public partial class DockWindow : Window
         // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
         WarmClaimTexture(root, prep, token);
 
-        _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
+        // 认领期间每 40ms 看一眼目标窗口：被关掉 / 隐藏 / 挪动 / 最大化还原了，说明这次点的不是最小化
+        // （点 ✕ 关窗口、点 □ 最大化…），替身必须马上撤，不能等满 400ms——
+        // 否则关掉的窗口还以一张静态截图的样子留在屏幕上（"点 ✕ 没有真的关掉"的观感）。
+        var claimStart = _clock.Elapsed.TotalMilliseconds;
+        var poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+        poll.Tick += (_, _) =>
         {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (!ReferenceEquals(_claimToken, token)) return;   // 已被新的认领覆盖
-                DropPendingClaim();
-            });
-        });
+            if (!ReferenceEquals(_claimToken, token) || _pendingClaim == null) { poll.Stop(); return; }   // 已兑现 / 已被覆盖
+            var expired = _clock.Elapsed.TotalMilliseconds - claimStart >= ClaimWindowMs;
+            if (!expired && !ClaimTargetChanged(root)) return;
+            poll.Stop();
+            if (!ReferenceEquals(_claimToken, token)) return;
+            if (!expired) RunLog.AppendFly($"minhook: claim dropped, target closed/moved hwnd={root}");
+            DropPendingClaim();
+        };
+        poll.Start();
+    }
+
+    /// <summary>认领期间目标窗口是否已经"不是在最小化路上"：关闭、隐藏、位置/大小变了（最大化/还原/被拖动）。</summary>
+    private bool ClaimTargetChanged(IntPtr hwnd)
+    {
+        if (!Native.IsWindow(hwnd)) return true;
+        if (Native.IsIconic(hwnd)) return false;                 // 正在最小化：等 0x16 来兑现
+        if (!Native.IsWindowVisible(hwnd)) return true;          // 被关闭 / 隐藏到托盘
+        var now = RunningApps.VisibleRectPx(hwnd);
+        return now != null && !_claimRectPx.IsEmpty && !RectClose(now.Value, _claimRectPx, 6);
+    }
+
+    /// <summary>
+    /// 在预盖的替身上、按下点周围挖一个洞（±110 DIP × ±30 DIP，覆盖这一排标题栏按钮），
+    /// 让随后的鼠标抬起落到真窗口上。洞外照常盖着；0x16 到来播动画前会把洞补上。
+    /// </summary>
+    private void ApplyClaimClickHole(DCompFlyLayer layer, Rect windowRectPx, Rect fromRel)
+    {
+        try
+        {
+            if (_claimPressPt is not { } pt) return;
+            var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            // 替身窗口左上角的屏幕坐标 = 窗口屏幕矩形 - 窗口在替身里的相对矩形
+            var ox = windowRectPx.Left - fromRel.Left;
+            var oy = windowRectPx.Top - fromRel.Top;
+            var halfW = 110 * dpi;
+            var halfH = 30 * dpi;
+            var x = (int)Math.Floor(pt.X - ox - halfW);
+            var y = (int)Math.Floor(pt.Y - oy - halfH);
+            layer.SetClickHole(x, y, (int)Math.Ceiling(halfW * 2), (int)Math.Ceiling(halfH * 2));
+
+            // 自检：按下点此刻命中的是谁？命中替身就说明洞没生效（日志里看这一行就能定位"点不动"）
+            var hit = Native.WindowFromPoint(new Native.POINT { X = pt.X, Y = pt.Y });
+            RunLog.AppendFly($"minhook: claim click-hole at={pt.X},{pt.Y} hit={hit} layer={layer.Hwnd} " +
+                             $"{(hit == layer.Hwnd ? "STILL-ON-LAYER" : "ok")}");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("minhook: claim click-hole failed " + ex.Message);
+        }
     }
 
     /// <summary>认领没兑现（这次点击不是最小化）：撤掉预盖的替身，把系统过渡还回去。</summary>
@@ -5581,7 +5643,7 @@ public partial class DockWindow : Window
             var (shot, rectPx) = t.Result.Value;
 
             // Electron / Chromium 的第一次抓图常是全黑帧：盖上去就是一块黑板（也是"闪一下"）。
-            // 新抓图是黑的就不盖，保留已经盖好的旧画面（没有就让系统动画播）。
+            // 新抓图是黑的就不盖，保留已经盖好的旧画面；没有旧画面的话，0x16 到时 PlayClaimedMinimize 会再凑别的画面补 genie。
             if (!stale)
             {
                 var luma = RunningApps.SampleLuma(shot);
@@ -5611,24 +5673,10 @@ public partial class DockWindow : Window
                 var iconPx = entry != null ? IconScreenRectPx(entry) : null;
                 if (entry == null || iconPx == null) return;
 
-                // 窗口已经开始最小化（点击已到达、系统过渡已经在播）：这时再盖只会和系统动画叠成两次，放弃
-                if (Native.IsIconic(hwnd))
-                {
-                    RunLog.AppendFly($"minhook: claim cover too late (already iconic), skipped hwnd={hwnd}");
-                    return;
-                }
-
                 if (!PrepareFly(shot, rectPx, iconPx.Value, 1f, out var fromRel, out var iconRel, out var layer)) return;
                 layer!.PresentStatic(fromRel);
-                if (Native.IsIconic(hwnd))
-                {
-                    // 准备替身的这几十毫秒里窗口已经被最小化了：撤掉，别让一张静态图停在屏幕上
-                    RunSafely(() => _dcompFly?.Hide());
-                    RunLog.AppendFly($"minhook: claim cover finished too late, withdrawn hwnd={hwnd}");
-                    return;
-                }
-                // 替身已经真的盖在窗口上：这时才关系统过渡，真最小化会在替身下面瞬间完成，用户看不到空窗
-                DisableTransitions(hwnd);
+                // 替身盖上了，但鼠标抬起还没发生：必须让点击穿过去，否则标题栏按钮（最小化/□/✕）点了没反应
+                ApplyClaimClickHole(layer, rectPx, fromRel);
                 _claimLayerShown = (hwnd, fromRel, iconRel);
                 RunLog.AppendFly($"minhook: claim layer armed hwnd={hwnd}{(stale ? " (recent-foreground, fresh shot pending)" : "")}");
             });
@@ -5636,29 +5684,25 @@ public partial class DockWindow : Window
     }
 
     /// <summary>
-    /// 认领成立（0x16 已到：这次点击确实是最小化）。
-    ///  · 替身此前已经盖在窗口上、系统过渡也已关闭 → 窗口在替身下面瞬间消失，这里直接播 genie；
-    ///  · 替身没来得及盖上 → 这次最小化是系统自己在播动画，我们不再补：补了要么和系统动画叠成两次，
-    ///    要么窗口先消失、替身晚到又在原位置重现（= "闪一下才最小化"）。只把抓到的画面存给还原用。
-    ///    这个按钮位置已被记住，下次点它会走拦截路径（零闪 + genie）。
+    /// 认领成立（0x16 已到：这次点击确实是最小化；系统过渡在认领时就关了，窗口已经瞬间消失）。
+    ///  · 替身已经预盖在窗口上 → 直接播 genie（不等抓图，替身此刻是静止的）；
+    ///  · 没预盖上 → 以最快的方式凑一张"像这个窗口"的画面补 genie：
+    ///    刚抓好的图 > 同位置的动画快照/预存缩略图 > 再等抓图最多 150ms > DWM 现取（过校验才用）。
+    ///    窗口已经没了，任何真画面都好过"凭空消失"。
     /// </summary>
-    private void PlayClaimedMinimize(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?>? prep)
+    private async void PlayClaimedMinimize(IntPtr hwnd, Task<(BitmapSource Shot, Rect RectPx)?>? prep)
     {
         var shown = _claimLayerShown;
         var armed = shown != null && shown.Value.Hwnd == hwnd && _dcompFly != null;
-        if (!armed)
-        {
-            RunLog.AppendFly($"minhook: claimed, cover not ready -> system animation only hwnd={hwnd}");
-            EnableTransitions(hwnd);          // 本来就没关，保险
-            KeepClaimShotForRestore(hwnd, prep);
-            return;
-        }
-        _claimLayerShown = null;
 
         if (!BeginMinAnim(hwnd))
         {
-            // 忙碌（上一段动画还没收尾 / 同一窗口 900ms 内重复）：替身撤掉，窗口交回系统，别让静态图停在屏幕上
-            RunSafely(() => _dcompFly?.Hide());
+            // 点击已经放行、窗口已经被最小化且过渡已关：补不了动画。预盖的替身必须撤掉，别让静态图停在屏幕上。
+            if (armed)
+            {
+                _claimLayerShown = null;
+                RunSafely(() => _dcompFly?.Hide());
+            }
             EnableTransitions(hwnd);
             Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
             RunLog.AppendFly($"minhook: anim busy -> minimize without animation hwnd={hwnd}");
@@ -5667,23 +5711,94 @@ public partial class DockWindow : Window
 
         try
         {
-            // 新抓图已经好了就用它存给还原；没好也不让替身干等（它此刻是静止的、窗口已经不在了），后台好了再存
-            (BitmapSource Shot, Rect RectPx)? state = null;
-            if (prep != null && prep.IsCompletedSuccessfully) state = prep.Result;
-            else KeepClaimShotForRestore(hwnd, prep);
-
-            // 新抓图是黑帧：只是不拿它存快照，替身手里盖着的画面照常播 genie
-            if (state != null && ShotTooDark(state.Value.Shot, hwnd, "claimed-prewarmed")) state = null;
-            if (state != null) RunningApps.StoreSnapshot(hwnd, state.Value.Shot, state.Value.RectPx);
-
-            _selfMinimizing.Add(hwnd);
-            var preLayer = _dcompFly!;
-            RunLog.AppendFly($"minhook: claimed play prewarmed hwnd={hwnd}");
-            preLayer.PlayAnimation(shown!.Value.FromRel, shown.Value.IconRel, MinDurationMs, 1f, 0f, genie: true, () =>
+            if (armed)
             {
-                RunSafely(preLayer.Hide);
+                _claimLayerShown = null;
+                // 新抓图已经好了就存给还原用；没好就后台好了再存，替身不用干等
+                (BitmapSource Shot, Rect RectPx)? fresh = null;
+                if (prep != null && prep.IsCompletedSuccessfully) fresh = prep.Result;
+                else KeepClaimShotForRestore(hwnd, prep);
+                if (fresh != null && ShotTooDark(fresh.Value.Shot, hwnd, "claimed-prewarmed")) fresh = null;
+                if (fresh != null) RunningApps.StoreSnapshot(hwnd, fresh.Value.Shot, fresh.Value.RectPx);
+
+                _selfMinimizing.Add(hwnd);
+                var preLayer = _dcompFly!;
+                preLayer.ClearClickHole();      // 动画期间替身要整块盖着
+                RunLog.AppendFly($"minhook: claimed play prewarmed hwnd={hwnd}");
+                preLayer.PlayAnimation(shown!.Value.FromRel, shown.Value.IconRel, MinDurationMs, 1f, 0f, genie: true, () =>
+                {
+                    RunSafely(preLayer.Hide);
+                    EndMinAnim(hwnd);
+                }, Dispatcher);
+                return;
+            }
+
+            // ---- 没预盖上：窗口已经没了，尽快凑一张画面 ----
+            var last = RunningApps.GetLastVisibleRect(hwnd, TimeSpan.FromMinutes(30));
+            (BitmapSource Shot, Rect RectPx)? state = null;
+
+            bool Usable((BitmapSource Shot, Rect RectPx) c, string where) =>
+                !ShotTooDark(c.Shot, hwnd, where);
+
+            if (prep != null && prep.IsCompletedSuccessfully && prep.Result is { } done0 && Usable(done0, "claimed"))
+                state = done0;
+
+            if (state == null && last != null && RunningApps.IsUsableRect(last.Value))
+            {
+                var snap = RunningApps.GetSnapshotState(hwnd, TimeSpan.FromMinutes(30));
+                if (snap != null && RunningApps.IsUsableRect(snap.Value.RectPx) && RectClose(snap.Value.RectPx, last.Value, 4))
+                {
+                    state = snap;
+                }
+                else
+                {
+                    var lastRect = last.Value;
+                    var stored = RunningApps.GetStoredShots(hwnd, TimeSpan.FromMinutes(30))
+                        .FirstOrDefault(sh => !RunningApps.IsUnusableShot(sh) &&
+                                              RunningApps.IsPlausibleWindowShot(sh, lastRect, out _));
+                    if (stored != null) state = (stored, lastRect);
+                }
+            }
+
+            if (state == null && prep != null && !prep.IsCompleted)
+            {
+                var finished = await Task.WhenAny(prep, Task.Delay(150));
+                if (ReferenceEquals(finished, prep) && prep.Status == TaskStatus.RanToCompletion &&
+                    prep.Result is { } done1 && Usable(done1, "claimed-late"))
+                    state = done1;
+            }
+
+            if (state == null && last != null && RunningApps.IsUsableRect(last.Value))
+            {
+                // 最后手段：DWM 现取最后一帧（工作线程，别卡 UI），过了"像这个窗口"的校验才用
+                var lastRect = last.Value;
+                var dwm = await Task.Run(() => RunningApps.CaptureViaDwm(hwnd, 1280));
+                var dwmWhy = "";
+                if (dwm != null && RunningApps.IsPlausibleWindowShot(dwm, lastRect, out dwmWhy) &&
+                    !ShotTooDark(dwm, hwnd, "claimed-dwm"))
+                    state = (dwm, lastRect);
+                else if (dwm != null)
+                    RunLog.AppendFly($"minhook: claimed dwm shot rejected hwnd={hwnd} ({dwmWhy})");
+            }
+
+            var entry = _entries.FirstOrDefault(e => e.Windows.Any(w => w.Hwnd == hwnd));
+            var iconPx = entry != null ? IconScreenRectPx(entry) : null;
+            if (entry == null || iconPx == null || state == null)
+            {
+                RunLog.AppendFly($"minhook: claimed no anim hwnd={hwnd} entry={entry != null} icon={iconPx != null} shot={state != null}");
+                EnableTransitions(hwnd);
                 EndMinAnim(hwnd);
-            }, Dispatcher);
+                return;
+            }
+
+            var (shot, rectPx) = state.Value;
+            RunningApps.StoreSnapshot(hwnd, shot, rectPx);
+            _selfMinimizing.Add(hwnd);
+            RunLog.AppendFly($"minhook: claimed play hwnd={hwnd} from={rectPx.Left:0},{rectPx.Top:0} " +
+                             $"{rectPx.Width:0}x{rectPx.Height:0} to={iconPx.Value.Left:0},{iconPx.Value.Top:0} " +
+                             $"{iconPx.Value.Width:0}x{iconPx.Value.Height:0}");
+            // 真窗口此刻已经被系统最小化了（点击已放行），这里只补替身，不再动窗口
+            PlayMinimizeFly(hwnd, shot, rectPx, iconPx.Value, null);
         }
         catch (Exception ex)
         {
