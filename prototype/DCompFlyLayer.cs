@@ -92,6 +92,9 @@ float4 PSMain(VSOut i) : SV_Target
     private int _width;
     private int _height;
     private int _frame;
+
+    /// <summary>最近一次 Show 的时刻（TickCount64）。PresentStatic 用它判断"窗口是不是刚显示出来"。</summary>
+    private long _shownAtTick;
     private ID3D11Texture2D? _backBuffer;
     private ID3D11RenderTargetView? _backRtv;
     private bool _loggedPresentFailure;
@@ -526,6 +529,7 @@ float4 PSMain(VSOut i) : SV_Target
         // NOREDIRECTIONBITMAP 窗口没有位图内存，窗口大不产生像素开销；贵的是 swapchain 填充，那才是被降采样的。
         Native.SetWindowPos(_hwnd, new IntPtr(-1), x, y, w, h, 0x0010 | 0x0040);
         Native.ShowWindow(_hwnd, Native.SW_SHOWNA);
+        _shownAtTick = Environment.TickCount64;
         _frame = 0;
     }
 
@@ -552,7 +556,23 @@ float4 PSMain(VSOut i) : SV_Target
     public void PresentStatic(WRect rect, float alpha = 1f)
     {
         RenderStatic(rect, alpha);
-        try { Native.DwmFlush(); } catch { /* 没有合成器时忽略 */ }
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            Native.DwmFlush();
+            // 一次 DwmFlush 只保证"返回时 DWM 刚做完一轮合成"，不保证替身窗口已经算进那一轮：
+            // 替身刚 Show 出来时，"窗口显示"和"swapchain 帧"是两条独立的异步通道，
+            // 落在正在进行的那一帧之后就要再等一帧才真正上屏。
+            // 调用方紧接着就要让真窗口消失——这一帧要是没盖住就是"闪一下"，
+            // 而且取决于点击相对 vsync 的相位，所以"有时候有、有时候没有"。
+            // 刚显示（250ms 内）的替身多等一帧（≤17ms），之后真窗口再动。
+            if (Environment.TickCount64 - _shownAtTick < 250)
+            {
+                Native.DwmFlush();
+                RunLog.AppendFly($"dcomp: present-static double-flush waited={sw.ElapsedMilliseconds}ms");
+            }
+        }
+        catch { /* 没有合成器时忽略 */ }
     }
 
     public void Hide()

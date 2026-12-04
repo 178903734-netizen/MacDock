@@ -88,7 +88,10 @@ internal sealed class LaunchpadWindow : Window
     private double _gridStartX;
     private double _gridStartY;
     private readonly Func<string, string?, string, bool> _launch;
-    private static readonly Dictionary<string, ImageSource?> IconCache = new(StringComparer.OrdinalIgnoreCase);
+    // 图标本体已收敛到 Shortcuts.SharedIconCache（Dock/启动台/顶栏共用一份，不再各存一份 256px）。
+    // 这里只留"被判为白纸图标"的 key 集合：共享缓存存的是原图，启动台要按自己的标准把白纸图标换成字母图标。
+    // 只存字符串，几乎不占内存。
+    private static readonly HashSet<string> BlankIconKeys = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object CacheLock = new();
 
     private double _dpi = 1;
@@ -1330,14 +1333,16 @@ internal sealed class LaunchpadWindow : Window
         {
             var key = slot.App.Exe ?? slot.App.Path;
             ImageSource? cached;
-            bool hit;
-            lock (CacheLock) hit = IconCache.TryGetValue(key, out cached);
+            bool hit = Shortcuts.TryGetCachedIcon(key, out cached);
             if (!hit)
             {
                 pending.Add(slot);
                 continue;
             }
-            var src = cached ?? LetterIcon(slot.App.Name, 256);
+            // 共享缓存里是原图；白纸图标要按启动台的标准换成字母图标。
+            bool blank;
+            lock (CacheLock) blank = BlankIconKeys.Contains(key);
+            var src = (cached == null || blank) ? LetterIcon(slot.App.Name, 256) : cached;
             slot.App.Icon = src;
             slot.Img.Source = src;
             cachedHits++;
@@ -1360,14 +1365,13 @@ internal sealed class LaunchpadWindow : Window
                 ImageSource? icon = null;
                 try
                 {
+                    // 图标本体进共享缓存；白纸判定结果单独记，启动台读的时候自己换字母图标。
+                    icon = Shortcuts.IconForPathCached(key);
+                    bool blank = icon != null && IsBlankIcon(icon);
                     lock (CacheLock)
                     {
-                        if (!IconCache.TryGetValue(key, out icon))
-                        {
-                            icon = Shortcuts.IconForPath(key);
-                            if (icon != null && IsBlankIcon(icon)) icon = null;
-                            IconCache[key] = icon;
-                        }
+                        if (blank) { BlankIconKeys.Add(key); icon = null; }
+                        else BlankIconKeys.Remove(key);
                     }
                 }
                 catch (Exception ex)
@@ -1418,18 +1422,21 @@ internal sealed class LaunchpadWindow : Window
             var sw = Stopwatch.StartNew();
             Parallel.ForEach(keys, new ParallelOptions { MaxDegreeOfParallelism = 4 }, key =>
             {
-                lock (CacheLock)
-                {
-                    if (IconCache.ContainsKey(key!)) return;
-                }
-                ImageSource? icon = null;
+                // 已被别处（Dock/顶栏）提取过就直接复用，不再重复调 SHGetFileInfo。
+                if (Shortcuts.TryGetCachedIcon(key!, out _)) return;
                 try
                 {
-                    icon = Shortcuts.IconForPath(key!);
-                    if (icon != null && IsBlankIcon(icon)) icon = null;
+                    var icon = Shortcuts.IconForPathCached(key!);
+                    if (icon != null && IsBlankIcon(icon))
+                    {
+                        lock (CacheLock) BlankIconKeys.Add(key!);
+                    }
+                    else
+                    {
+                        lock (CacheLock) BlankIconKeys.Remove(key!);
+                    }
                 }
                 catch { /* 单个失败不影响其它 */ }
-                lock (CacheLock) IconCache[key!] = icon;
             });
             RunLog.AppendFly($"launchpad: prewarm {keys.Count} icons in {sw.ElapsedMilliseconds}ms");
         });

@@ -22,6 +22,11 @@ internal static class Native
     public const int SW_SHOWMAXIMIZED = 3;
     public const int SW_SHOWNORMAL = 1;
 
+    // 系统菜单命令：还原/最小化。任务栏点按钮走的就是这条路，跨进程（含跨权限）可用
+    public const uint WM_SYSCOMMAND = 0x0112;
+    public const int SC_RESTORE = 0xF120;
+    public const int SC_MINIMIZE = 0xF020;
+
     // WINDOWPLACEMENT.flags：最小化前是最大化，SW_RESTORE 会回到最大化而不是普通矩形
     public const int WPF_RESTORETOMAXIMIZED = 0x0002;
 
@@ -305,6 +310,71 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
+    /// <summary>
+    /// 还原窗口（等同"从任务栏点一下"）。返回 true 表示窗口确实不再是最小化状态。
+    ///
+    /// 为什么不能只用 ShowWindow：目标窗口属于更高完整性级别的进程时（提权程序：任务管理器、
+    /// 管理员 PowerShell、罗技 Options+ 的提权实例），ShowWindow 会被 UIPI **静默丢弃** ——
+    /// 不抛错、窗口也纹丝不动；而同一台机器上对同级窗口一次就成。这种"还原没生效"以前没人发现，
+    /// 于是替身动画照常淡出，用户看到的就是"窗口弹出来一下、闪一下没了"。
+    /// 实测（本机，Medium 进程还原 High 完整性窗口）：ShowWindow 1.5 秒后窗口仍最小化，
+    /// 换成 WM_SYSCOMMAND/SC_RESTORE 立即还原 —— 所以这里按 ShowWindow → SendMessage → PostMessage
+    /// 三级兜底：消息通道就是任务栏用的那条，不受 UIPI 限制。
+    /// </summary>
+    public static bool RestoreWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if (!IsIconic(hwnd)) return true;
+
+        ShowWindow(hwnd, SW_RESTORE);
+        if (!IsIconic(hwnd)) return true;
+
+        // 用 SendMessageTimeout（带 SMTO_ABORTIFHUNG）：目标线程卡住也不会把 Dock 的 UI 线程拖住。
+        // 超时给 150ms —— 这条调用会出现在动画结束回调（UI 线程）和 paint-wait 循环里，
+        // 给 500ms 的话目标一卡就是肉眼可见的顿挫。
+        SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, new IntPtr(SC_RESTORE), IntPtr.Zero,
+            SMTO_ABORTIFHUNG, 150, out _);
+        if (!IsIconic(hwnd)) return true;
+
+        // 最后一级是异步的：发完要短等待再判，否则必然记成 failed，排查时误导。
+        PostMessageW(hwnd, WM_SYSCOMMAND, new IntPtr(SC_RESTORE), IntPtr.Zero);
+        return WaitIconic(hwnd, false, 60);
+    }
+
+    /// <summary>
+    /// 最小化窗口 —— 和 <see cref="RestoreWindow"/> 对称。提权窗口上 ShowWindow(SW_MINIMIZE) 同样会被
+    /// UIPI 静默丢弃：点击已经被拦下来了，吸入动画也播完了，窗口却还原地不动。
+    /// 所以这里也补 WM_SYSCOMMAND/SC_MINIMIZE 这条系统消息通道。
+    /// </summary>
+    public static bool MinimizeWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if (IsIconic(hwnd)) return true;
+
+        ShowWindow(hwnd, SW_MINIMIZE);
+        if (IsIconic(hwnd)) return true;
+
+        SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, new IntPtr(SC_MINIMIZE), IntPtr.Zero,
+            SMTO_ABORTIFHUNG, 150, out _);
+        if (IsIconic(hwnd)) return true;
+
+        PostMessageW(hwnd, WM_SYSCOMMAND, new IntPtr(SC_MINIMIZE), IntPtr.Zero);
+        return WaitIconic(hwnd, true, 60);
+    }
+
+    /// <summary>短轮询等窗口进入/离开最小化状态（PostMessage 是异步的，发完立刻判会误报失败）。</summary>
+    private static bool WaitIconic(IntPtr hwnd, bool wantIconic, int timeoutMs)
+    {
+        if (IsIconic(hwnd) == wantIconic) return true;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            System.Threading.Thread.Sleep(10);
+            if (IsIconic(hwnd) == wantIconic) return true;
+        }
+        return IsIconic(hwnd) == wantIconic;
+    }
+
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
@@ -412,6 +482,89 @@ internal static class Native
 
     public const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
+    // ---- 完整性级别（判断"提权窗口"用）----
+    private const int TOKEN_QUERY = 0x0008;
+    private const int TokenIntegrityLevel = 25;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass,
+        IntPtr tokenInformation, int tokenInformationLength, out int returnLength);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    /// <summary>令牌完整性级别 RID（Medium=0x2000，High=0x3000，System=0x4000）；失败返回 -1。pid=0 取自身。</summary>
+    private static int IntegrityRidOf(uint pid)
+    {
+        var own = pid == 0;
+        var h = own ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return -1;
+        try
+        {
+            if (!OpenProcessToken(h, TOKEN_QUERY, out var token)) return -1;
+            try
+            {
+                GetTokenInformation(token, TokenIntegrityLevel, IntPtr.Zero, 0, out var need);
+                if (need <= 0) return -1;
+                var buf = Marshal.AllocHGlobal(need);
+                try
+                {
+                    if (!GetTokenInformation(token, TokenIntegrityLevel, buf, need, out _)) return -1;
+                    var sid = Marshal.ReadIntPtr(buf);                    // TOKEN_MANDATORY_LABEL.Label
+                    var count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                    if (count <= 0) return -1;
+                    return Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1));
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            finally { CloseHandle(token); }
+        }
+        finally
+        {
+            if (!own) CloseHandle(h);
+        }
+    }
+
+    private static int? _selfRid;
+
+    /// <summary>
+    /// 目标窗口是否属于"比自己权限更高"的进程 —— 也就是提权窗口（任务管理器、管理员 PowerShell、
+    /// 罗技 Options+ 的提权实例）。
+    ///
+    /// 这类窗口上实测：ShowWindow 被 UIPI 静默丢弃（窗口纹丝不动），
+    /// DwmSetWindowAttribute(TRANSITIONS_FORCEDISABLED) 返回 0x80070006（E_HANDLE）关不掉系统过渡。
+    /// 也就是说系统自己的还原动画一定会播，我们没法关 —— 这时候再叠一段截图替身，
+    /// 用户看到的就是"替换一下、闪一下"。所以这类窗口应当直接交回系统还原（等同从任务栏点一下）。
+    ///
+    /// 判断失败时返回 false：行为退回老路子，不会因为读不到权限就把动画全关掉。
+    /// </summary>
+    public static bool IsWindowHigherIntegrity(IntPtr hwnd)
+    {
+        try
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            if (_selfRid == null) _selfRid = IntegrityRidOf(0);
+            if (_selfRid is not { } selfRid || selfRid < 0) return false;
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == 0) return false;
+            var rid = IntegrityRidOf(pid);
+            return rid > selfRid;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static string? GetProcessPath(uint pid)
     {
         var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -456,7 +609,7 @@ internal static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandleW(string? moduleName);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("gdi32.dll")]

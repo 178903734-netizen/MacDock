@@ -365,6 +365,9 @@ internal static class TrayIcons
         return false;
     }
 
+    /// <summary>这个进程当前的可见窗口集合（调用方用点击前后对比判断"程序有没有反应"）。</summary>
+    public static HashSet<IntPtr> VisibleWindowSet(uint pid) => VisibleWindowsOf(pid);
+
     static HashSet<IntPtr> VisibleWindowsOf(uint pid)
     {
         var set = new HashSet<IntPtr>();
@@ -447,6 +450,11 @@ internal static class TrayIcons
             }
             else
             {
+                // 系统和程序约定的点法：发它注册的回调消息，LOWORD(lParam)=WM_LBUTTONUP（和右键 ① 同一协议）。
+                // 以前只发裸 WM_LBUTTONDOWN/UP、坐标还是 (0,0)：OneDrive / 便签日历 / 腾讯视频这类
+                // 只认回调消息的程序会当没点，表现就是"顶栏图标点了没反应"。
+                if (icon.CallbackMessage != 0)
+                    PostMessageW(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id, (IntPtr)(WM_LBUTTONUP & 0xFFFF));
                 PostMessageW(icon.TrayHwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
                 PostMessageW(icon.TrayHwnd, WM_LBUTTONUP, IntPtr.Zero, lp);
             }

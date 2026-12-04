@@ -124,7 +124,7 @@ internal sealed class MenuBarWindow : Window
     /// <summary>清除动画进行中：这段时间不要重建面板，否则动画元素被丢掉，看着就是"闪一下"。</summary>
     bool _notifClearing;
     readonly HashSet<string> _hiddenApps = new(StringComparer.OrdinalIgnoreCase);
-    readonly Dictionary<string, ImageSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+    // 应用图标已收敛到 Shortcuts.SharedIconCache（Dock/启动台/顶栏共用一份），这里不再单独存。
     StackPanel _appIconsPanel = null!;
     bool _notifAllowed;
     bool _tsfNullLogged;
@@ -3733,7 +3733,7 @@ internal sealed class MenuBarWindow : Window
         miActivate.Click += (_, _) => ActivateApp(app.Hwnd);
 
         var miMin = new MenuItem { Header = "最小化" };
-        miMin.Click += (_, _) => { Native.ShowWindow(app.Hwnd, Native.SW_MINIMIZE); ClosePanel(); };
+        miMin.Click += (_, _) => { Native.MinimizeWindow(app.Hwnd); ClosePanel(); };
 
         var miMax = new MenuItem { Header = Native.IsZoomed(app.Hwnd) ? "向下还原" : "最大化" };
         miMax.Click += (_, _) =>
@@ -3819,14 +3819,8 @@ internal sealed class MenuBarWindow : Window
         return list;
     }
 
-    /// <summary>图标只提取一次：SHGetFileInfo 每次几十毫秒，面板每次重开会明显卡顿。</summary>
-    ImageSource? CachedIcon(string exe)
-    {
-        if (_iconCache.TryGetValue(exe, out var cached)) return cached;
-        var src = Shortcuts.IconForPath(exe);
-        _iconCache[exe] = src;
-        return src;
-    }
+    /// <summary>图标只提取一次：SHGetFileInfo 每次几十毫秒，面板每次重开会明显卡顿。走 Shortcuts 共享缓存。</summary>
+    ImageSource? CachedIcon(string exe) => Shortcuts.IconForPathCached(exe);
 
     void RebuildAppIcons()
     {
@@ -4132,17 +4126,50 @@ internal sealed class MenuBarWindow : Window
 
         ClosePanel();
         ClearDockBadge(exe: icon.Exe);       // 从面板进这个应用 = 看过了，Dock 上的未读角标清掉
-        // 左键：优先"进入应用"（用户要的"点击也能进入应用"），再补一次托盘左键
+
+        // 左键：优先"进入应用"（用户要的"点击也能进入应用"），没有主窗口就转发托盘左键。
+        // 但转发不保证程序响应：OneDrive 认回调消息，便签日历 / 腾讯视频 这类不认（NotifyIcon 协议版本不同），
+        // 点完屏幕可能毫无变化。所以记下点击前的可见窗口，稍后确认"到底有没有反应"，
+        // 没反应就退回"直接启动它的 exe"——这是"点哪个图标就能打开哪个应用"的最后一道。
+        var before = TrayIcons.VisibleWindowSet(icon.Pid);
         if (icon.MainWindow != IntPtr.Zero)
         {
             TryActivate(icon.MainWindow);
-            RunLog.AppendFly($"menubar: tray left -> window app={icon.Name}");
-            return;
+            RunLog.AppendFly($"menubar: tray left -> window app={icon.Name} hwnd=0x{icon.MainWindow.ToInt64():X}");
         }
-        TryActivate(icon.MainWindow);
-        RunLog.AppendFly($"menubar: tray left app={icon.Name} (no window)");
-        var ok = TrayIcons.Invoke(icon, rightClick, x, y);
-        RunLog.AppendFly($"menubar: tray left app={icon.Name} ok={ok}");
+        else
+        {
+            var ok = TrayIcons.Invoke(icon, rightClick, x, y);
+            RunLog.AppendFly($"menubar: tray left app={icon.Name} ok={ok} cb=0x{icon.CallbackMessage:X}");
+        }
+
+        var pid = icon.Pid;
+        var exe = icon.Exe;
+        var name = icon.Name;
+        _ = Task.Delay(800).ContinueWith(_ => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (TrayClickTookEffect(pid, before)) return;
+            if (TryLaunchExe(exe, name)) return;
+            RunLog.AppendFly($"menubar: tray left no effect app={name}");
+        })));
+    }
+
+    /// <summary>点托盘图标之后，这个进程有没有任何反应：变成前台，或出现新的可见窗口。</summary>
+    bool TrayClickTookEffect(uint pid, HashSet<IntPtr> before)
+    {
+        try
+        {
+            var fg = Native.GetForegroundWindow();
+            if (fg != IntPtr.Zero)
+            {
+                Native.GetWindowThreadProcessId(fg, out var fgPid);
+                if (fgPid == pid) return true;
+            }
+            foreach (var h in TrayIcons.VisibleWindowSet(pid))
+                if (!before.Contains(h)) return true;
+        }
+        catch { /* 查不到就当没反应，走兜底启动 */ }
+        return false;
     }
 
     /// <summary>

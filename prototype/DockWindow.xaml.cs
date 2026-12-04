@@ -52,7 +52,7 @@ public partial class DockWindow : Window
 
     private readonly List<DockEntry> _entries = new();
     private readonly List<IconVisual> _visuals = new();
-    private readonly Dictionary<string, ImageSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+    // 图标缓存已收敛到 Shortcuts.SharedIconCache（Dock/启动台/顶栏共用一份，见 Shortcuts.IconForPathCached）。
     // 兜底轮询：应用增减现在由 WinEvent 事件驱动（InstallAppsHook），这里只防漏事件、
     // 并顺便做缩略图预热和"被 shell 挪走位置"的校正，所以从 1.5s 放到 4s。
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(4) };
@@ -1125,10 +1125,8 @@ public partial class DockWindow : Window
 
     private ImageSource? IconFor(string path)
     {
-        if (_iconCache.TryGetValue(path, out var cached)) return cached;
-        var icon = Shortcuts.IconForPath(path);
-        _iconCache[path] = icon;
-        return icon;
+        // 图标缓存已收敛到 Shortcuts 共享一份（Dock/启动台/顶栏原先各存一份 256px）。
+        return Shortcuts.IconForPathCached(path);
     }
 
     private void BuildFromScratch()
@@ -1207,28 +1205,26 @@ public partial class DockWindow : Window
         warm.Tick += async (_, _) =>
         {
             warm.Stop();
+            // 跳转列表索引：扫一遍系统里所有 .customDestinations-ms（约两千个文件），
+            // 不预热的话第一次右键要现扫，会卡一下。幂等，重复调没关系。
+            JumpLists.StartIndex();
             // 图标预热（虚拟桌面）：把所有桌面上应用的图标先提取好。
             // 不预热的话，第一次切到某个桌面时要在"先算后搬"里现提取图标（几十毫秒一个），
             // 必然超过限时 → 退化成先搬后算 → 用户又能看到图标跳动。
-            // known 在 UI 线程取好再交给工作线程（_iconCache 不是线程安全的）。
-            var known = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
+            // 图标缓存现在在 Shortcuts 里共享一份且自带锁，工作线程直接调即可，不用再回 UI 线程合并。
             _ = Task.Run(() =>
             {
                 try
                 {
-                    // known 在 UI 线程取好再传进来（_iconCache 不是线程安全的）
-                    var warmIcons = new Dictionary<string, ImageSource?>(StringComparer.OrdinalIgnoreCase);
+                    var warmed = 0;
                     foreach (var exe in RunningApps.AllWindowExes(_hwnd))
                     {
-                        if (known.Contains(exe)) continue;
-                        warmIcons[exe] = Shortcuts.IconForPath(exe);
+                        if (Shortcuts.TryGetCachedIcon(exe, out _)) continue;
+                        Shortcuts.IconForPathCached(exe);
+                        warmed++;
                     }
-                    if (warmIcons.Count > 0)
-                        Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            foreach (var kv in warmIcons) _iconCache[kv.Key] = kv.Value;
-                            RunLog.AppendFly($"apps: 图标预热 {warmIcons.Count} 个（所有桌面）");
-                        }));
+                    if (warmed > 0)
+                        RunLog.AppendFly($"apps: 图标预热 {warmed} 个（所有桌面）");
                 }
                 catch
                 {
@@ -1284,6 +1280,9 @@ public partial class DockWindow : Window
         // 不能只挂在预览路径上——用户还原窗口那一刻预览通常没开着，只靠悬停采样就永远判定不到"他已还原"，
         // 那条排除会一直压到重启 Dock（表现：还原再最小化，卡片还是不出现）。
         PrunePreviewDismissed();
+        // 顺手回收过期/超量的窗口快照：纯删缓存，不碰任何画面逻辑。
+        RunningApps.PruneSnapshots();
+        RunningApps.PruneVisibleRects();
         _ = RefreshRunningCore(instant: false);
     }
 
@@ -1306,7 +1305,6 @@ public partial class DockWindow : Window
             // 所以只在 Dock 完全空闲（没悬停、没任何动画）时才抓；悬停期间跳过，下一个空闲周期补上。
             var allowSnapshot = _mouseX == null && !(_gpu?.State.Moving ?? false)
                                 && !_animLayerBusy && !_busyMinAnim && !_busyRestoring;
-            var cached = new HashSet<string>(_iconCache.Keys, StringComparer.OrdinalIgnoreCase);
             var sw = Stopwatch.StartNew();
             var windows = await Task.Run(() =>
             {
@@ -1332,7 +1330,7 @@ public partial class DockWindow : Window
             // 补好后就地换 Image.Source —— 不重建整排，图标不会"重新出现"。
             var missingExes = windows.Select(w => w.ExePath)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Where(p => !cached.Contains(p))
+                .Where(p => !Shortcuts.TryGetCachedIcon(p, out _))
                 .ToList();
             if (missingExes.Count > 0) _ = FillIconsAsync(missingExes);
 
@@ -1426,7 +1424,7 @@ public partial class DockWindow : Window
                         Name = Path.GetFileNameWithoutExtension(first.ExePath),
                         ExePath = first.ExePath,
                         LaunchTarget = first.ExePath,
-                        Icon = _iconCache.TryGetValue(first.ExePath, out var icon) ? icon : null,
+                        Icon = Shortcuts.TryGetCachedIcon(first.ExePath, out var icon) ? icon : null,
                         Dynamic = true,
                         Order = OrderFor(first.ExePath)
                     };
@@ -1537,7 +1535,7 @@ public partial class DockWindow : Window
     private readonly HashSet<string> _iconFilling = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// 后台补齐缺失图标：提取完合并进 _iconCache，然后【就地】换掉已显示图标的 Image.Source。
+    /// 后台补齐缺失图标：提取完合并进共享图标缓存，然后【就地】换掉已显示图标的 Image.Source。
     /// 不重建整排 —— 重建会让图标"重新出现"，切桌面时尤其明显。
     /// </summary>
     private async Task FillIconsAsync(List<string> exes)
@@ -1550,17 +1548,15 @@ public partial class DockWindow : Window
         }
         if (todo.Count == 0) return;
 
-        Dictionary<string, ImageSource?> got = null!;
         try
         {
-            got = await Task.Run(() =>
+            // IconForPathCached 提取完直接写进共享缓存，别的面板（启动台/顶栏）也能命中。
+            await Task.Run(() =>
             {
-                var map = new Dictionary<string, ImageSource?>(StringComparer.OrdinalIgnoreCase);
                 foreach (var exe in todo)
                 {
-                    try { map[exe] = Shortcuts.IconForPath(exe); } catch { map[exe] = null; }
+                    try { Shortcuts.IconForPathCached(exe); } catch { /* 提取失败就留空，下次再试 */ }
                 }
-                return map;
             });
         }
         catch
@@ -1571,9 +1567,6 @@ public partial class DockWindow : Window
         {
             lock (_iconFilling) foreach (var e in todo) _iconFilling.Remove(e);
         }
-        if (got == null) return;
-
-        foreach (var kv in got) if (kv.Value != null) _iconCache[kv.Key] = kv.Value;
 
         // 图标晚到：就地换纹理上传（key 不变），不重建整排
         var gpu = _gpu;
@@ -1582,7 +1575,7 @@ public partial class DockWindow : Window
         {
             if (string.IsNullOrEmpty(v.Entry.ExePath)) continue;
             if (v.Entry.Icon is BitmapSource) continue;                 // 早就有图标了
-            if (!_iconCache.TryGetValue(v.Entry.ExePath!, out var late) || late is not BitmapSource bmp) continue;
+            if (!Shortcuts.TryGetCachedIcon(v.Entry.ExePath!, out var late) || late is not BitmapSource bmp) continue;
             v.Entry.Icon = late;
             var src = PrepareIcon(bmp);
             if (src is BitmapSource s) gpu.UploadTexture(GpuKeyFor(v.Entry), s);
@@ -3813,6 +3806,18 @@ public partial class DockWindow : Window
         return menu;
     }
 
+    /// <summary>菜单分隔线。现有菜单样式没给 Separator 写模板，用一条 1px 的禁用项代替。</summary>
+    private static MenuItem MenuSeparator() => new()
+    {
+        IsEnabled = false,
+        Header = new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)),
+            Margin = new Thickness(0, 3, 0, 3)
+        }
+    };
+
     /// <summary>图标右键：退出该应用。空白处不拦截，仍走 Dock 自带菜单（任务栏/退出 Dock）。</summary>
     private void OnMouseRightUp(object sender, MouseButtonEventArgs e)
     {
@@ -3845,6 +3850,24 @@ public partial class DockWindow : Window
             menu.Items.Add(empty);
             menu.IsOpen = true;
             return;
+        }
+
+        // 系统跳转列表（和系统任务栏右键一样）：最近关闭 / 任务 等分组。
+        // 索引还没建好、或者这个应用根本没有跳转列表，就静默跳过，只显示下面自带那几项。
+        var groups = JumpLists.Grouped(entry.ExePath);
+        if (groups.Count > 0)
+        {
+            foreach (var (category, items) in groups)
+            {
+                menu.Items.Add(new MenuItem { Header = category, IsEnabled = false });
+                foreach (var it in items)
+                {
+                    var mi = new MenuItem { Header = it.Title };
+                    mi.Click += (_, _) => JumpLists.Launch(it);
+                    menu.Items.Add(mi);
+                }
+            }
+            menu.Items.Add(MenuSeparator());
         }
 
         menu.Items.Add(new MenuItem { Header = entry.Name, IsEnabled = false });
@@ -3980,35 +4003,99 @@ public partial class DockWindow : Window
     {
         RunLog.AppendFly($"quit: {entry.Name} windows={entry.Windows.Count}");
 
-        // 先礼貌关闭，让应用自己保存后退出
+        // 1) 先礼貌关闭，让应用自己保存后退出。
+        //    提权窗口（任务管理器、管理员 PowerShell/CMD）的 WM_CLOSE 会被 UIPI 拦下：
+        //    PostMessage 返回 false、GetLastError = 5 —— 所以要看错误码，不能一律当成功。
+        var denied = false;
         foreach (var w in entry.Windows.ToList())
-            Native.PostMessageW(w.Hwnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+        {
+            var posted = Native.PostMessageW(w.Hwnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+            if (QuitHelper.WasDenied(posted, Marshal.GetLastWin32Error())) denied = true;
+        }
+
+        var exePath = entry.ExePath;
+
+        // 2) 提权进程：普通权限怎么发都没用（Kill 也会 AccessDenied），立刻弹一次 UAC，
+        //    在提权脚本里先礼貌关闭、超时再强杀。用户点"否"就什么都不做，图标原样不动。
+        if (denied && !string.IsNullOrEmpty(exePath))
+        {
+            var target = FindRunningProcess(exePath);
+            if (target != null)
+            {
+                var (pid, image) = target.Value;
+                RunLog.AppendFly($"quit: wm_close denied (提权进程) {Path.GetFileName(exePath)} pid={pid}");
+                var e = entry;
+                _ = Task.Run(() =>
+                {
+                    if (QuitHelper.RequestQuit(pid, image, "wm_close denied=5"))
+                        Dispatcher.BeginInvoke(new Action(() => PlayQuitPulse(e)));
+                });
+                return;
+            }
+        }
 
         PlayQuitPulse(entry);
 
-        var exePath = entry.ExePath;
         if (string.IsNullOrEmpty(exePath)) return;
 
-        // 3 秒还赖着就强杀，避免"点了退出没反应"
+        // 3) 3 秒还赖着就强杀（普通进程）。
+        //    提权进程在这里读 MainModule 会抛异常 —— 以前被 catch 静默吞掉，连日志都没有；
+        //    现在读路径走 Native.GetProcessPath（QueryFullProcessImageName，提权进程也读得到），
+        //    Kill 被拒会记 quit: kill denied 并转同一条提权关闭。
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            foreach (var proc in Process.GetProcesses())
+            var name = Path.GetFileNameWithoutExtension(exePath);
+            foreach (var proc in Process.GetProcessesByName(name))
             {
+                var image = name;
+                var pid = 0;
                 try
                 {
-                    if (string.Equals(proc.MainModule?.FileName, exePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        proc.Kill();
-                        RunLog.AppendFly($"quit: killed {proc.ProcessName}({proc.Id})");
-                    }
+                    pid = proc.Id;
+                    image = proc.ProcessName;
+
+                    // 提权进程读 MainModule 必抛（它要 PROCESS_QUERY_INFORMATION|VM_READ），
+                    // 但 OpenProcess(QUERY_LIMITED_INFORMATION) + QueryFullProcessImageNameW 对提权进程读得到，
+                    // 所以直接走这条，不再先试那个必抛的。
+                    var path = Native.GetProcessPath((uint)pid) ?? "";
+                    if (path.Length > 0 && !string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    proc.Kill();
+                    RunLog.AppendFly($"quit: killed {image}({pid})");
                 }
-                catch { /* 访问受限跳过 */ }
+                catch (Exception killEx) when (killEx is System.ComponentModel.Win32Exception w && w.NativeErrorCode == 5)
+                {
+                    // AccessDenied 单独当分支：这是"权限不够"，不是"出错了"，可以转提权关闭
+                    RunLog.AppendFly($"quit: kill denied {image}({pid}) AccessDenied：需要管理员权限");
+                    _ = Task.Run(() => QuitHelper.RequestQuit(pid, image, "kill denied=5"));
+                }
+                catch (Exception ex)
+                {
+                    // 不再静默：任何失败都留一行，否则下次又是"日志里一条都没有"
+                    RunLog.AppendFly($"quit: kill failed {image}({pid}) {ex.GetType().Name}: {ex.Message}");
+                }
                 finally { proc.Dispose(); }
             }
         };
         timer.Start();
+    }
+
+    /// <summary>按 exe 文件名找一个还在跑的进程（提权进程读不到路径，只能按名字找）。</summary>
+    static (int Pid, string Image)? FindRunningProcess(string exePath)
+    {
+        var name = Path.GetFileNameWithoutExtension(exePath);
+        if (string.IsNullOrEmpty(name)) return null;
+        try
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try { return (p.Id, name); } finally { p.Dispose(); }
+            }
+        }
+        catch { /* 枚举失败当作没找到 */ }
+        return null;
     }
 
     /// <summary>退出效果：图标先微微放大，再缩小淡出；动画结束刷新列表（固定项由场景重建恢复原样）。</summary>
@@ -4570,6 +4657,18 @@ public partial class DockWindow : Window
             return;
         }
 
+        // 提权窗口（任务管理器 / 管理员 PowerShell / 罗技 Options+ 的提权实例）：ShowWindow 会被
+        // UIPI 丢弃，系统过渡动画也关不掉（DwmSetWindowAttribute 返回 E_HANDLE）。这时再播截图替身
+        // 就会和系统自己的还原动画叠在一起，用户看到的是"替换一下、闪一下"。
+        // 这类窗口直接交回系统还原 —— 效果和从任务栏点一下完全一致。
+        if (Native.IsWindowHigherIntegrity(window.Hwnd))
+        {
+            RunLog.AppendFly($"restore: {entry.Name} 权限高于自身 -> 系统原生还原（不播替身）");
+            RunningApps.Activate(window.Hwnd);
+            RefreshRunning();
+            return;
+        }
+
         var iconPx = IconScreenRectPx(entry);
         var state = RunningApps.GetSnapshotState(window.Hwnd, TimeSpan.FromMinutes(30));
 
@@ -4691,6 +4790,14 @@ public partial class DockWindow : Window
             DisableTransitions(window.Hwnd);
             if (restoreToMax) Native.ShowWindow(window.Hwnd, Native.SW_SHOWMAXIMIZED);
             else Native.ShowWindow(window.Hwnd, Native.SW_RESTORE);
+            // 提权窗口（任务管理器、管理员 PowerShell、罗技 Options+ 的提权实例）上 ShowWindow 会被
+            // UIPI 静默丢弃：调用不报错、窗口也不动一碗。这里必须验证，否则替身照常淡出，用户看到的
+            // 就是"弹出来一下就没了"。验证不过就走消息通道（任务栏用的那条，跨权限有效）。
+            if (Native.IsIconic(window.Hwnd))
+            {
+                var ok = Native.RestoreWindow(window.Hwnd);
+                RunLog.AppendFly($"restore: ShowWindow ignored {entry.Name} -> SC_RESTORE {(ok ? "ok" : "failed")}");
+            }
             // 等真窗口这一帧真的合成出来，再撤替身，否则中间会露一帧桌面（黑闪）
             Native.DwmFlush();
         }
@@ -4787,6 +4894,7 @@ public partial class DockWindow : Window
             var sw = Stopwatch.StartNew();
             var why = "timeout";
             var checkedFlat = false;
+            long kickedAt = -1000;      // 上一次"补还原"的时刻（ms）；初始值让它第一次就补一次
             try
             {
                 while (true)
@@ -4794,8 +4902,18 @@ public partial class DockWindow : Window
                     BitmapSource? probe = null;
                     try { probe = RunningApps.CaptureViaDwm(hwnd, 192); } catch { /* 当作没画好 */ }
                     var stage = RunningApps.LastDwmFailStage;     // 必须紧跟在调用后读（线程静态）
-                    if (probe != null) { why = "painted"; break; }
+                    // 最小化窗口同样能取到 DWM 最后一帧缩略图，所以"有图"不等于"还原成功、已经画好"。
+                    // 不在这里卡一道 IsIconic，提权窗口（ShowWindow 被 UIPI 丢弃）就会 85ms 判成
+                    // painted，替身随即淡出 —— 用户看到的就是"弹出来一下、闪一下没了"。
+                    if (probe != null && !Native.IsIconic(hwnd)) { why = "painted"; break; }
                     if (stage == 1) { why = "probe-unavailable"; break; }
+
+                    // 还原被系统吞了（跨权限）：隔 150ms 补一次还原，别干等替身顶到硬上限
+                    if (Native.IsIconic(hwnd) && sw.ElapsedMilliseconds - kickedAt >= 150)
+                    {
+                        kickedAt = sw.ElapsedMilliseconds;
+                        Native.RestoreWindow(hwnd);
+                    }
 
                     // 第一次探测没成功才去判断动画画面是不是纯色（4K 图取样要几十毫秒，别拖慢常见的"一次就好"）
                     if (!checkedFlat)
@@ -5393,10 +5511,16 @@ public partial class DockWindow : Window
     private object? _claimToken;
     /// <summary>认领时的按下点（屏幕像素）：指针一移开就说明是拖动，必须立刻撤掉预盖的替身。</summary>
     private (int X, int Y)? _claimPressPt;
-    // 认领窗口：6683305 的怂版哲学——真正的 0x16 是点击后几毫秒就到，150ms 足够，剩下的都算误判。
-    // 等久了没好处：真最小化几乎立刻确认，等 400ms 只是让"点 ✕/□ 的误判"也拖 400ms 才把系统过渡还回去。
+    // 认领窗口：6683305 的怂版哲学——真正的 0x16 是点击后几毫秒就到，等太久了没好处。
+    // 但最小化是在鼠标【抬起】时才生效的，而原来的 150ms 是从【按下】开始数的：按住超过 150ms
+    // （很多人点鼠标就是这个时长）认领就先过期，替身被撤、系统过渡被还回去，随后真正的 0x16
+    // 到来时已经没人认领，退成系统动画（有时 genie 有时没有）。
+    // 现在拆成两段：按下后最多撑 ClaimHoldMaxMs；一旦抬起，改成从抬起时刻起再等 ClaimUpWaitMs。
     // 认领期间没有替身盖上（预盖条件苛刻：3 秒内的前台抓图 + 矩形对得上），屏幕上不会多出任何东西。
-    private const double ClaimWindowMs = 150;
+    private const double ClaimHoldMaxMs = 400;
+    // 抬起之后等 0x16 的时间：事件一般在抬起后几十毫秒内到；取 90ms 而不是 150ms，
+    // 是因为没有镜像、靠旧画面预盖的兜底路径上，点最大化/关闭按钮时那张旧画面要等这段时间才撤——越短越好。
+    private const double ClaimUpWaitMs = 90;
     // 预盖的替身：抓图完成后就把截图盖到窗口上（和窗口画面一样，看不出区别），
     // 0x16 到来时窗口在它下面消失，用户看不到"先闪一下"。
     private (IntPtr Hwnd, Rect FromRel, Rect IconRel)? _claimLayerShown;
@@ -5532,7 +5656,7 @@ public partial class DockWindow : Window
         // 0x16 就是"这次点击确实触发了最小化"的证明——不用管按钮长什么样。
         var claim = _pendingClaim;
         if (claim != null && claim.Value.Hwnd == hwnd &&
-            _clock.Elapsed.TotalMilliseconds - claim.Value.At <= ClaimWindowMs + 200)
+            _clock.Elapsed.TotalMilliseconds - claim.Value.At <= ClaimHoldMaxMs + ClaimUpWaitMs + 100)
         {
             _pendingClaim = null;
             _claimToken = null;
@@ -5691,15 +5815,38 @@ public partial class DockWindow : Window
 
         // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
         WarmClaimTexture(root, prep, token);
-        // 150ms 没等到 0x16 就当猜错了：撤替身、把系统过渡还回去。不轮询、不开洞、不记 notmin——
-        // 拿不准就让给系统，系统动画朴素但永不闪、永不吞点击。
-        _ = Task.Delay((int)ClaimWindowMs).ContinueWith(_ =>
+        // 按下后 ClaimHoldMaxMs 内一直没等到 0x16 / 没抬起 = 不是最小化（长按、慢拖）：撤替身、还回系统过渡。
+        // 抬起之后的 ClaimUpWaitMs 由 ArmClaimUpExpiry 另起一个计时（见 OnLlButtonUp）。
+        // 不轮询、不开洞、不记 notmin——拿不准就让给系统，系统动画朴素但永不闪、永不吞点击。
+        _ = Task.Delay((int)ClaimHoldMaxMs).ContinueWith(_ =>
         {
             Dispatcher.BeginInvoke(() =>
             {
                 if (!ReferenceEquals(_claimToken, token)) return;   // 已被新的认领覆盖
                 DropPendingClaim();
             });
+        });
+    }
+
+    /// <summary>
+    /// 鼠标抬起了（最小化按钮就在这一刻触发）：认领改成"从抬起起再等 ClaimUpWaitMs"。
+    /// 等到了还没 0x16 才算猜错。同一个 token，0x16 先到时 _claimToken 已被清空，这里自然什么都不做。
+    /// </summary>
+    private void ArmClaimUpExpiry()
+    {
+        var token = _claimToken;
+        if (token == null) return;
+        _ = Task.Delay((int)ClaimUpWaitMs).ContinueWith(_ =>
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (!ReferenceEquals(_claimToken, token)) return;
+                    DropPendingClaim();
+                });
+            }
+            catch { /* 正在退出 */ }
         });
     }
 
@@ -5842,7 +5989,7 @@ public partial class DockWindow : Window
             }
             DropClaimThumbnail(hwnd);
             EnableTransitions(hwnd);
-            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
+            Native.MinimizeWindow(hwnd);
             RunLog.AppendFly($"minhook: anim busy -> minimize without animation hwnd={hwnd}");
             return;
         }
@@ -6325,6 +6472,9 @@ public partial class DockWindow : Window
             }
         }
 
+        // 没被拖走：从【抬起】这一刻起再等 ClaimUpWaitMs 看 0x16 来不来（见 ClaimHoldMaxMs 的说明）
+        if (_pendingClaim != null) ArmClaimUpExpiry();
+
         var min = _pendingMinClick;
         if (min == null) return false;
 
@@ -6382,7 +6532,7 @@ public partial class DockWindow : Window
         {
             RunLog.AppendFly("minhook: animate failed " + ex.Message);
             EnableTransitions(hwnd);   // 动画没播成，把系统过渡还回去，动作交回系统
-            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
+            Native.MinimizeWindow(hwnd);
         }
     }
 
@@ -6406,7 +6556,7 @@ public partial class DockWindow : Window
         if (!BeginMinAnim(hwnd))
         {
             DropClaimThumbnail(hwnd);                       // 镜像先撤，别停在屏幕上
-            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);   // 点击已经吞掉，动作必须补上
+            Native.MinimizeWindow(hwnd);   // 点击已经吞掉，动作必须补上
             return;
         }
 
@@ -6418,7 +6568,7 @@ public partial class DockWindow : Window
             RunLog.AppendFly($"minhook: skip anim entry={entry != null} icon={iconPx != null} shot={state != null}");
             EndMinAnim(hwnd);
             DropClaimThumbnail(hwnd);
-            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
+            Native.MinimizeWindow(hwnd);
             return;
         }
 
@@ -6429,7 +6579,7 @@ public partial class DockWindow : Window
             EndMinAnim(hwnd);
             EnableTransitions(hwnd);
             DropClaimThumbnail(hwnd);
-            Native.ShowWindow(hwnd, Native.SW_MINIMIZE);
+            Native.MinimizeWindow(hwnd);
             return;
         }
 
@@ -6455,7 +6605,7 @@ public partial class DockWindow : Window
                          deltaText);
 
         PlayMinimizeFly(hwnd, shot, rectPx, iconPx.Value,
-            () => Native.ShowWindow(hwnd, Native.SW_MINIMIZE),
+            () => { Native.MinimizeWindow(hwnd); },
             _claimThumbHwnd == hwnd ? (Action)(() =>
             {
                 // DComp 内容已经和镜像一致地上了屏，现在撤镜像：看不出切换

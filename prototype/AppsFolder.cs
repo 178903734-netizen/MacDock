@@ -136,14 +136,23 @@ internal static class AppsFolder
     }
 
     /// <summary>用 AUMID 原型激活应用（点击启动台图标走这里）。失败返回 false，由调用方回退。</summary>
-    public static bool Activate(string aumid)
+    public static bool Activate(string aumid) => Activate(aumid, null);
+
+    /// <summary>
+    /// 带激活参数的版本。跳转列表里"新建对话""新建 Code 会话"这类项靠命令行参数区分动作，
+    /// 只传 AUMID 激活会把已有窗口调到前台、并不会真的新建 —— 参数要原样喂给 ActivateApplication。
+    /// 注意回退用的 explorer 只认 shell URI、带不了参数，所以带参数时回退会丢参数（日志里会写）。
+    /// </summary>
+    public static bool Activate(string aumid, string? arguments)
     {
+        var hasArgs = !string.IsNullOrEmpty(arguments);
         try
         {
             var mgr = (IApplicationActivationManager)new ApplicationActivationManager();
-            var hr = mgr.ActivateApplication(aumid, null, ActivateOptions.None, out _);
+            var hr = mgr.ActivateApplication(aumid, hasArgs ? arguments : null, ActivateOptions.None, out _);
             if (hr >= 0) return true;
-            RunLog.AppendFly($"apps: ActivateApplication 0x{hr:X8} for {aumid}");
+            RunLog.AppendFly($"apps: ActivateApplication 0x{hr:X8} for {aumid}" +
+                             (hasArgs ? $" args=\"{arguments}\"" : ""));
         }
         catch (Exception ex)
         {

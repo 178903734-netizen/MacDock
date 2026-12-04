@@ -297,8 +297,16 @@ internal static class RunningApps
     {
         var wasHidden = !Native.IsWindowVisible(hwnd);
         var wasIconic = Native.IsIconic(hwnd);
-        if (wasIconic) Native.ShowWindow(hwnd, Native.SW_RESTORE);
-        else if (wasHidden) Native.ShowWindow(hwnd, Native.SW_SHOWNORMAL);   // 托盘/后台驻留的隐藏窗口
+        // 目标窗口可能是提权进程（任务管理器 / 管理员 PowerShell / 罗技 Options+ 的提权实例），
+        // 那种窗口上 ShowWindow 会被 UIPI 静默丢弃，必须走 RestoreWindow 的消息通道兜底。
+        if (wasIconic) Native.RestoreWindow(hwnd);
+        else if (wasHidden)
+        {
+            Native.ShowWindow(hwnd, Native.SW_SHOWNORMAL);   // 托盘/后台驻留的隐藏窗口
+            if (!Native.IsWindowVisible(hwnd))               // 提权窗口：ShowWindow 被丢，走消息通道
+                Native.SendMessageTimeoutW(hwnd, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_RESTORE),
+                    IntPtr.Zero, Native.SMTO_ABORTIFHUNG, 150, out _);
+        }
 
         var fg = Native.GetForegroundWindow();
         var fgThread = Native.GetWindowThreadProcessId(fg, out _);
@@ -441,6 +449,26 @@ internal static class RunningApps
     }
 
     /// <summary>
+    /// 回收过期条目。这份表原来只增不减：窗口关掉后它的 HWND 记录一直留着，
+    /// HWND 还会被系统复用给新窗口，所以留着也是错的。条目本身很小，但长期跑会一直涨。
+    /// </summary>
+    public static void PruneVisibleRects()
+    {
+        var now = DateTime.UtcNow;
+        lock (VisibleRectsLock)
+        {
+            if (VisibleRects.Count == 0) return;
+            foreach (var key in VisibleRects
+                         .Where(kv => now - kv.Value.At > VisibleRectMaxAge)
+                         .Select(kv => kv.Key).ToList())
+                VisibleRects.Remove(key);
+        }
+    }
+
+    /// <summary>可见矩形记忆最长留多久。读侧最多只查 30 分钟内的（见调用方），过期即无用。</summary>
+    private static readonly TimeSpan VisibleRectMaxAge = TimeSpan.FromMinutes(30);
+
+    /// <summary>
     /// 窗口"真实可见矩形"（物理像素）。GetWindowRect 在 Win10+ 会多出约 8px 的不可见 resize 边框，
     /// 拿它当替身动画的起点/落点，画面就会比真窗口大一圈：动画结束真窗口一出现就"往里缩一下"，
     /// 用户看到的就是"返回位置不对"。EXTENDED_FRAME_BOUNDS 才是肉眼看到的那块。
@@ -512,6 +540,10 @@ internal static class RunningApps
     private static readonly Dictionary<IntPtr, (BitmapSource Shot, Rect RectPx, DateTime At, bool FromAnim)> Snapshots = new();
     private static readonly object SnapshotLock = new();
     private const int MaxSnapshots = 24;
+    /// <summary>快照最长留多久。读侧本来就只认 30 分钟内的（GetStoredShots），过期留着纯占内存。</summary>
+    private static readonly TimeSpan SnapshotMaxAge = TimeSpan.FromMinutes(30);
+    /// <summary>快照总字节上限。24 条 × 4K 全屏窗口 = 800MB，1080p 也正好 200MB，必须按字节管住。</summary>
+    private const long SnapshotMaxBytes = 300L * 1024 * 1024;
 
     public static void RefreshForegroundSnapshot(IntPtr exclude)
     {
@@ -625,16 +657,68 @@ internal static class RunningApps
         Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol &&
         Math.Abs(a.Width - b.Width) <= tol && Math.Abs(a.Height - b.Height) <= tol;
 
-    /// <summary>超上限时先淘汰"随手抓的前台图"，动画快照留到最后。</summary>
+    /// <summary>
+    /// 一张快照实际占多少字节。CroppedBitmap / TransformedBitmap 只是视图，会一直拽着源图不放
+    /// （Downscale 的注释里就写过这个坑），所以要顺着 Source 链找到真正被持有的那张大图来算，
+    /// 否则按视图尺寸估会严重低估。
+    /// </summary>
+    private static long EstimateShotBytes(BitmapSource shot)
+    {
+        long w = shot.PixelWidth, h = shot.PixelHeight;
+        BitmapSource? cur = shot;
+        for (var depth = 0; depth < 8 && cur != null; depth++)
+        {
+            w = Math.Max(w, cur.PixelWidth);
+            h = Math.Max(h, cur.PixelHeight);
+            cur = cur switch
+            {
+                CroppedBitmap c => c.Source,
+                TransformedBitmap t => t.Source,
+                FormatConvertedBitmap f => f.Source,
+                _ => null
+            };
+        }
+        return w * h * 4;
+    }
+
+    /// <summary>
+    /// 快照回收，三条规则一起跑：
+    /// ① 时间过期：超过 SnapshotMaxAge 没人用的直接删。读侧（GetStoredShots / GetSnapshotState）
+    ///    本来就把超过 30 分钟的当"没有"，所以这里删掉不改变任何行为，只是把内存还回来。
+    /// ② 条数上限：保留原来的 MaxSnapshots，动画快照优先存活。
+    /// ③ 字节上限：这是关键——原来只按条数封顶，一张 4K 全屏窗口 33MB、24 张就是 800MB，
+    ///    1080p 屏上 24 张也正好 200MB（用户看到的数字）。按总字节封顶才是真正管住内存的那条。
+    /// </summary>
     private static void TrimSnapshots()
     {
-        if (Snapshots.Count <= MaxSnapshots) return;
-        var victims = Snapshots.OrderBy(kv => kv.Value.FromAnim ? 1 : 0)
-            .ThenBy(kv => kv.Value.At)
-            .Take(Snapshots.Count - MaxSnapshots)
-            .Select(kv => kv.Key)
-            .ToList();
-        foreach (var key in victims) Snapshots.Remove(key);
+        if (Snapshots.Count == 0) return;
+
+        var now = DateTime.UtcNow;
+        foreach (var key in Snapshots
+                     .Where(kv => now - kv.Value.At > SnapshotMaxAge)
+                     .Select(kv => kv.Key).ToList())
+            Snapshots.Remove(key);
+
+        if (Snapshots.Count > MaxSnapshots)
+        {
+            var victims = Snapshots.OrderBy(kv => kv.Value.FromAnim ? 1 : 0)
+                .ThenBy(kv => kv.Value.At)
+                .Take(Snapshots.Count - MaxSnapshots)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var key in victims) Snapshots.Remove(key);
+        }
+
+        // 字节上限：超了就从最旧的开始删（动画快照同样优先保住），删到不超为止。
+        var total = Snapshots.Sum(kv => EstimateShotBytes(kv.Value.Shot));
+        if (total <= SnapshotMaxBytes) return;
+        foreach (var kv in Snapshots.OrderBy(kv => kv.Value.FromAnim ? 1 : 0)
+                     .ThenBy(kv => kv.Value.At).ToList())
+        {
+            if (total <= SnapshotMaxBytes) break;
+            total -= EstimateShotBytes(kv.Value.Shot);
+            Snapshots.Remove(kv.Key);
+        }
     }
 
     public static BitmapSource? GetSnapshot(IntPtr hwnd, TimeSpan maxAge) =>
@@ -680,6 +764,16 @@ internal static class RunningApps
     public static void DropSnapshot(IntPtr hwnd)
     {
         lock (SnapshotLock) Snapshots.Remove(hwnd);
+    }
+
+    /// <summary>
+    /// 周期性回收（Dock 的 4 秒刷新里调）：只按时间/字节清掉没人要的快照，不碰任何画面逻辑。
+    /// 没有它的话过期快照要等到"下一次刚好有新快照写入"才会被清——用户如果一直不最小化窗口，
+    /// 那 24 张老图就一直躺着。
+    /// </summary>
+    public static void PruneSnapshots()
+    {
+        lock (SnapshotLock) TrimSnapshots();
     }
 
     // ---------------- 预览缩略图的"预存"----------------
@@ -925,26 +1019,31 @@ internal static class RunningApps
             int w = conv.PixelWidth, h = conv.PixelHeight;
             if (w < 64 || h < 48) return shot;
             var stride = w * 4;
-            var px = new byte[stride * h];
-            conv.CopyPixels(px, stride, 0);
             var maxPx = Math.Clamp((int)Math.Ceiling(w * 0.03), 6, 40);
 
-            bool Dark(int i) => px[i] <= 6 && px[i + 1] <= 6 && px[i + 2] <= 6;
-            bool ColDark(int x)
+            // 逐行读一遍，同时累加"每列有多少非黑像素"和"每行有多少非黑像素"：
+            // 判定结果和原来整图拷贝后逐列/逐行扫完全一样，但不再开 w*h*4 的整图数组（4K = 33MB）。
+            var colBad = new int[w];
+            var rowBad = new int[h];
+            var row = new byte[stride];
+            for (var y = 0; y < h; y++)
             {
-                var bad = 0; var limit = (int)(h * 0.015);
-                for (var y = 0; y < h; y++)
-                    if (!Dark(y * stride + x * 4) && ++bad > limit) return false;
-                return true;
-            }
-            bool RowDark(int y)
-            {
-                var bad = 0; var limit = (int)(w * 0.015);
-                var o = y * stride;
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                var bad = 0;
                 for (var x = 0; x < w; x++)
-                    if (!Dark(o + x * 4) && ++bad > limit) return false;
-                return true;
+                {
+                    var i = x * 4;
+                    if (row[i] <= 6 && row[i + 1] <= 6 && row[i + 2] <= 6) continue;
+                    bad++;
+                    colBad[x]++;
+                }
+                rowBad[y] = bad;
             }
+
+            var colLimit = (int)(h * 0.015);
+            var rowLimit = (int)(w * 0.015);
+            bool ColDark(int x) => colBad[x] <= colLimit;
+            bool RowDark(int y) => rowBad[y] <= rowLimit;
 
             int Scan(Func<int, bool> dark, int from, int step)
             {
@@ -1100,34 +1199,42 @@ internal static class RunningApps
     {
         try
         {
+            // 逐行读，不整图拷贝：外圈两环 + 中心区域都能从同一遍扫描里取到，判定结果不变。
             var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
-            var stride = conv.PixelWidth * 4;
-            var px = new byte[stride * conv.PixelHeight];
-            conv.CopyPixels(px, stride, 0);
             int w = conv.PixelWidth, h = conv.PixelHeight;
             if (w < 16 || h < 16) return false;
+            var stride = w * 4;
+            var row = new byte[stride];
 
             int edgeDark = 0, edgeTotal = 0;
-            void Count(int x, int y)
+            long sum = 0; var n = 0;
+            void Count(int x)
             {
-                var i = y * stride + x * 4;
+                var i = x * 4;
                 edgeTotal++;
-                if (px[i] < 16 && px[i + 1] < 16 && px[i + 2] < 16) edgeDark++;
-            }
-            for (var ring = 0; ring < 2; ring++)
-            {
-                for (var x = 0; x < w; x++) { Count(x, ring); Count(x, h - 1 - ring); }
-                for (var y = 0; y < h; y++) { Count(ring, y); Count(w - 1 - ring, y); }
+                if (row[i] < 16 && row[i + 1] < 16 && row[i + 2] < 16) edgeDark++;
             }
 
-            long sum = 0; var n = 0;
-            for (var y = h / 4; y < h * 3 / 4; y += 3)
-                for (var x = w / 4; x < w * 3 / 4; x += 3)
+            for (var y = 0; y < h; y++)
+            {
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                for (var ring = 0; ring < 2; ring++)
                 {
-                    var i = y * stride + x * 4;
-                    sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
-                    n++;
+                    Count(ring);
+                    Count(w - 1 - ring);
                 }
+                var isEdgeRow = y < 2 || y >= h - 2;
+                if (isEdgeRow)
+                    for (var x = 0; x < w; x++) Count(x);
+                else if (y >= h / 4 && y < h * 3 / 4 && (y - h / 4) % 3 == 0)
+                    for (var x = w / 4; x < w * 3 / 4; x += 3)
+                    {
+                        var i = x * 4;
+                        sum += (row[i] + row[i + 1] + row[i + 2]) / 3;
+                        n++;
+                    }
+            }
+
             var centerMean = n == 0 ? 0 : (double)sum / n;
             var edgeDarkRatio = edgeTotal == 0 ? 0 : (double)edgeDark / edgeTotal;
             return edgeDarkRatio > 0.85 && centerMean > 30;
@@ -1180,16 +1287,25 @@ internal static class RunningApps
         if (shot == null || shot.PixelWidth < 8 || shot.PixelHeight < 8) return -1;
         try
         {
+            // 逐行读，不整图拷贝。抽样点仍按"全局每 211 个像素取一个"，结果与改之前一致。
             var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
-            var stride = conv.PixelWidth * 4;
-            var px = new byte[stride * conv.PixelHeight];
-            conv.CopyPixels(px, stride, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w <= 0 || h <= 0) return -1;
+            var stride = w * 4;
+            var row = new byte[stride];
             long sum = 0;
             var n = 0;
-            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            long index = 0;
+            for (var y = 0; y < h; y++)
             {
-                sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
-                n++;
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                for (var x = 0; x < w; x++, index++)
+                {
+                    if (index % 211 != 0) continue;
+                    var i = x * 4;
+                    sum += (row[i] + row[i + 1] + row[i + 2]) / 3;
+                    n++;
+                }
             }
             return n == 0 ? -1 : (double)sum / n;
         }
@@ -1207,15 +1323,23 @@ internal static class RunningApps
         try
         {
             var conv = new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0);
-            var stride = conv.PixelWidth * 4;
-            var px = new byte[stride * conv.PixelHeight];
-            conv.CopyPixels(px, stride, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w <= 0 || h <= 0) return -1;
+            var stride = w * 4;
+            var row = new byte[stride];
             long sum = 0;
             var n = 0;
-            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            long index = 0;
+            for (var y = 0; y < h; y++)
             {
-                sum += (px[i] + px[i + 1] + px[i + 2]) / 3;
-                n++;
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                for (var x = 0; x < w; x++, index++)
+                {
+                    if (index % 211 != 0) continue;
+                    var i = x * 4;
+                    sum += (row[i] + row[i + 1] + row[i + 2]) / 3;
+                    n++;
+                }
             }
             return n == 0 ? -1 : (double)sum / n;
         }
@@ -1362,18 +1486,26 @@ internal static class RunningApps
         if (IsMostlyBlack(src)) return true;
         try
         {
+            // 逐行读，不整图拷贝（原来这里先让 IsMostlyBlack 拷一遍 33MB，自己再拷一遍）。
+            // 抽样点仍按"全局每 211 个像素取一个"，判定结果与改之前一致。
             var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
-            var stride = conv.PixelWidth * 4;
-            var px = new byte[stride * conv.PixelHeight];
-            conv.CopyPixels(px, stride, 0);
-            long sum = 0, sum2 = 0;
-            var n = 0;
-            for (var i = 0; i + 2 < px.Length; i += 4 * 211)
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w <= 0 || h <= 0) return false;
+            var stride = w * 4;
+            var row = new byte[stride];
+            long sum = 0, sum2 = 0, n = 0, index = 0;
+            for (var y = 0; y < h; y++)
             {
-                double v = (px[i] + px[i + 1] + px[i + 2]) / 3.0;
-                sum += (long)v;
-                sum2 += (long)(v * v);
-                n++;
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                for (var x = 0; x < w; x++, index++)
+                {
+                    if (index % 211 != 0) continue;
+                    var i = x * 4;
+                    double v = (row[i] + row[i + 1] + row[i + 2]) / 3.0;
+                    sum += (long)v;
+                    sum2 += (long)(v * v);
+                    n++;
+                }
             }
             if (n < 40) return false;
             var mean = (double)sum / n;
@@ -1390,16 +1522,25 @@ internal static class RunningApps
     private static bool IsMostlyBlack(BitmapSource src)    {
         try
         {
+            // 逐行读（复用一行缓冲），不整图拷贝：4K 图整张拷是 33MB，进 LOH 且不压缩，
+            // 回收完工作集也降不回来。抽样点仍按"全局每 97 个像素取一个"，和改之前取到的是同一批点。
             var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
-            var stride = conv.PixelWidth * 4;
-            var pixels = new byte[stride * conv.PixelHeight];
-            conv.CopyPixels(pixels, stride, 0);
-            long bright = 0;
-            for (var i = 0; i < pixels.Length; i += 4 * 97)
+            int w = conv.PixelWidth, h = conv.PixelHeight;
+            if (w <= 0 || h <= 0) return false;
+            var stride = w * 4;
+            var row = new byte[stride];
+            long bright = 0, samples = 0, index = 0;
+            for (var y = 0; y < h; y++)
             {
-                if (pixels[i] > 12 || pixels[i + 1] > 12 || pixels[i + 2] > 12) bright++;
+                conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+                for (var x = 0; x < w; x++, index++)
+                {
+                    if (index % 97 != 0) continue;
+                    var i = x * 4;
+                    samples++;
+                    if (row[i] > 12 || row[i + 1] > 12 || row[i + 2] > 12) bright++;
+                }
             }
-            var samples = pixels.Length / (4 * 97);
             return samples > 40 && bright < samples / 200;
         }
         catch

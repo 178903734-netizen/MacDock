@@ -216,6 +216,46 @@ internal static class Shortcuts
 
     // ---------- 图标 ----------
 
+    // 共享图标缓存：Dock / 启动台 / 顶栏面板原先各自存一份 256px 图标（三个 Dictionary，永不清理），
+    // 同一个应用要付三份内存。键都是"路径，忽略大小写"，语义完全一致，所以合并成一份。
+    // 存进来的都是 Freeze 过的位图，跨线程共享安全；提取本身无状态，重复调用只是浪费 CPU。
+    private static readonly Dictionary<string, ImageSource?> SharedIconCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object SharedIconLock = new();
+
+    /// <summary>按路径取图标（带共享缓存）。Dock / 启动台 / 顶栏面板都走这里，不要再各自建缓存。</summary>
+    public static ImageSource? IconForPathCached(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        lock (SharedIconLock)
+        {
+            if (SharedIconCache.TryGetValue(path, out var cached)) return cached;
+        }
+        // 提取在锁外做（SHGetFileInfo 几十毫秒，不能让别的线程等着）；重复提取只是多花 CPU，
+        // 后写覆盖先写，结果一致。
+        var icon = IconForPath(path);
+        lock (SharedIconLock) SharedIconCache[path] = icon;
+        return icon;
+    }
+
+    /// <summary>共享缓存里已有的图标（不触发提取）。用于"先同步贴缓存，再后台补缺"的路径。</summary>
+    public static bool TryGetCachedIcon(string path, out ImageSource? icon)
+    {
+        lock (SharedIconLock) return SharedIconCache.TryGetValue(path, out icon);
+    }
+
+    /// <summary>把已提取的图标放进共享缓存（调用方自己提取过、想给别处复用时用）。</summary>
+    public static void CacheIcon(string path, ImageSource? icon)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        lock (SharedIconLock) SharedIconCache[path] = icon;
+    }
+
+    /// <summary>共享缓存当前条目数（诊断用）。</summary>
+    public static int CachedIconCount
+    {
+        get { lock (SharedIconLock) return SharedIconCache.Count; }
+    }
+
     public static ImageSource? IconForPath(string path)
     {
         // UWP/MSIX 的 AUMID 不是文件路径，SHGetFileInfo 认不出来，走 Shell 项图片工厂
@@ -293,9 +333,21 @@ internal static class Shortcuts
             side = Math.Min(side, Math.Min(w - left, h - top));
             if (side <= 0) return src;
 
-            var cropped = new CroppedBitmap(conv, new Int32Rect(left, top, side, side));
-            cropped.Freeze();
-            return cropped;
+            // 裁剪结果落成独立位图，而不是 CroppedBitmap：
+            // CroppedBitmap 只是个视图，会一直拽着 conv 和 src（256px 源图）不放。图标要进长期缓存，
+            // 存视图等于把整张源图一起留住。拷成独立副本后源图能被回收，缓存条目只占裁剪后的实际大小。
+            // 注意：像素逐点相同，视觉零差异；DPI 沿用源图，避免 WPF 按 DPI 缩放出偏差。
+            var outStride = side * 4;
+            var outPx = new byte[outStride * side];
+            for (var row = 0; row < side; row++)
+            {
+                var srcOff = (top + row) * stride + left * 4;
+                Buffer.BlockCopy(pixels, srcOff, outPx, row * outStride, outStride);
+            }
+            var independent = BitmapSource.Create(side, side, conv.DpiX, conv.DpiY,
+                PixelFormats.Bgra32, null, outPx, outStride);
+            independent.Freeze();
+            return independent;
         }
         catch
         {
