@@ -237,6 +237,61 @@ internal static class RunningApps
     private static readonly Dictionary<string, long> FilteredLog = new();
     private static readonly object FilteredLock = new();
 
+    /// <summary>
+    /// 按可执行文件路径找"已经在跑"的窗口（含最小化的、别的桌面的）。
+    /// 启动台点图标用：Dock 上没有这个应用的条目时，靠它判断"其实已经开着，只是窗口最小化了"。
+    /// 这种情况再 Process.Start 只会把"打开"信号发给单实例旧进程然后自己退出，
+    /// 最小化的窗口原样不动 —— 用户看到的就是"点了没反应"，只能一遍遍地点。
+    /// 返回按"当前桌面优先、非最小化优先"排序的列表；空列表 = 确实没在跑。
+    /// </summary>
+    public static List<AppWindow> FindWindowsByExe(string exePath)
+    {
+        var found = new List<(AppWindow Win, int Rank)>();
+        if (string.IsNullOrWhiteSpace(exePath)) return new List<AppWindow>();
+        var self = Environment.ProcessPath;
+        try
+        {
+            Native.EnumWindows((h, _) =>
+            {
+                try
+                {
+                    if (!Native.IsWindowVisible(h)) return true;   // 最小化窗口也是"可见"的，能收到
+                    Native.GetWindowThreadProcessId(h, out var pid);
+                    if (pid == 0) return true;
+                    var path = Native.GetProcessPath(pid);
+                    if (string.IsNullOrEmpty(path)) return true;
+                    if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (!string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase)) return true;
+
+                    var cls = new StringBuilder(256);
+                    Native.GetClassName(h, cls, 256);
+                    var clsName = cls.ToString();
+                    if (SkipClasses.Contains(clsName)) return true;
+                    if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
+                        clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
+                    if (IsInputMethodProcess(path)) return true;
+
+                    var title = new StringBuilder(512);
+                    Native.GetWindowText(h, title, 512);
+                    var iconic = Native.IsIconic(h);
+                    var onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(h);
+                    var rank = (onCurrent ? 2 : 0) + (iconic ? 0 : 1);
+                    found.Add((new AppWindow(h, path, title.ToString(), iconic), rank));
+                }
+                catch
+                {
+                    // 单个窗口访问失败不影响其它
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch
+        {
+            // 枚举失败 = 当作没找到，调用方走正常启动
+        }
+        return found.OrderByDescending(x => x.Rank).Select(x => x.Win).ToList();
+    }
+
     /// <summary>还原并置前；SetForegroundWindow 受前台锁限制时用 AttachThreadInput 绕过。</summary>
     public static void Activate(IntPtr hwnd)
     {

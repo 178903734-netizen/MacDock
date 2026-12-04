@@ -111,7 +111,7 @@ float4 PSMain(VSOut i) : SV_Target
     private volatile bool _stopRequested;              // 停止当前动画（Hide 时置位）
     private long _pendingTextureHash;                   // 上传去重：同一张截图不重复拷贝到 GPU
     private Thread? _renderThread;
-    private ManualResetEventSlim _renderThreadExited = new(false);
+    private ManualResetEventSlim _renderThreadExited = new(initialState: true);   // true=渲染线程当前没在跑（避免第一次 Wait 白等 200ms）
     private double _contentScale = 1;                   // 降采样倍数：swapchain 像素 / 目标区域像素
     private IDCompositionMatrixTransform? _transform;  // DComp 放大变换（把降采样的画面放大回全尺寸）
     // 上一段动画的缩放倍数：连续动画（同一窗口反复最小化/还原）往往不变，

@@ -1,5 +1,104 @@
 # Changelog
 
+## 2026-12-04（预览 ✕ 改成正圆贴右上角 / 卡片数=真最小化窗口数 / 叉掉的窗口不再回来）
+
+> 用户反馈原话：「那个 x 点按钮圆圈是歪的 位置也不对 应该在右上角」「我哔哩哔哩开了两个窗口都最小化，
+> 第一次悬停在 dock 图标上预览只有一个」「我叉掉一个预览窗口…又重新挂上去又变成两个窗口，其实那个窗口已经关了」
+> 「以前是视频画面的截图，变成一个图标截图在上面」「我需要最小化多少窗口就显示多少窗口，叉掉哪个哪个就不显示」。
+
+### 根因（实测）
+- **✕ 歪/位置不对**：它是 `Border(CornerRadius=9) + 居中 Path`，叉的居中依赖布局对齐；更糟的是挂进了
+  `thumbBox`（缩略图那层 `ClipToBounds` + 圆角 Clip 的子树），并且带着 `ToolTip="关闭这个窗口"`，
+  鼠标一停上去提示框就把圆盖掉一半。用户截图里看到的就是"被吃掉一角 + 叉偏左"的圆。
+- **叉掉的窗口又回来**：`_previewDismissed` 在每次新悬停时被 `Clear()`，而很多应用（哔哩哔哩这类 Electron
+  尤其）收到 `WM_CLOSE` 只是隐藏自己甚至直接忽略，窗口仍是"活着 + 可见 + 已最小化"，于是
+  `BuildPreviewItems` 的四个条件全部通过 → 卡片复活，且抓图抓不到画面 → 退回应用图标占位，
+  就是用户说的"变成图标截图顶替视频画面"。
+  日志实证（修复前）：`preview: close 哔哩哔哩 hwnd=2953672` 之后 2 秒 `preview: show 哔哩哔哩 cards=2`
+  （该 hwnd 20 多分钟后仍 `alive=True vis=True icon=True`）。
+- **第一次悬停少一张**：`ShowPreviewFor` 只用 `entry.Windows` 快照（最多 1.5s 前那次枚举）建卡片，
+  快照里凑不出卡片时直接 `return`，实时枚举的兜底只在"已经弹出"之后才跑 → 慢一拍就只能再悬停一次。
+
+### 变更
+- `WindowPreview.cs`
+  - ✕ 改成 `Canvas + Ellipse(18×18) + 绝对坐标叉`（圆心 (9,9)，叉 ±2.8），几何上保证正圆且叉居中；
+    去掉 ToolTip（它会正好盖住圆）。新增 `CloseRectPx/ThumbRectPx/ThumbReady` 自检钩子。
+  - **✕ 位置（用户 12-04 追加）**：从缩略图内侧挪到**卡片右上角**——用户箭头指的位置，缩略图内缩会落得太低。
+    改挂在 `cardFace` 的 Grid 覆盖层（`Right/Top`，内缩 3 DIP），标题右 margin 给到 26 DIP 让位，
+    长标题按省略号截断、不会钻到按钮底下。实测：徽章 32×32px，距卡片右 12 DIP、距卡片顶 10 DIP，
+    底边在缩略图顶边之上（`closeBadgeAboveThumb=OK`）。
+  - **✕ 常驻可见（用户 12-04 追加）**：「得固定有个 x，只是鼠标移动那个位置变红就行」——
+    去掉卡片悬停才淡入的逻辑（不再 `Opacity 0→1`、也不再切 `IsHitTestVisible`），
+    ✕ 一直显示（半透明深色圆 + 白叉），只有鼠标压在自己身上才变 macOS 红并放大 1.08。
+- `DockWindow.xaml.cs`
+  - `_previewDismissed` 不再每次悬停清空，改成"只要该窗口还活着+可见+仍最小化就一直排除"。
+  - **第一版仍被用户实测打回**：旧 `PrunePreviewDismissed` 的作废条件是
+    `!IsWindow || !IsWindowVisible || !IsIconic`，而应用处理 `WM_CLOSE` 时会自己 hide、状态跳动，
+    于是保护瞬间就把记录清掉 → 0.3s 内 live 枚举把卡片刷回 2 张（用户日志：`close` → `refresh cards=2 dismissed=0`）。
+    现在改成带状态机的记录：`{ Pid, At, Restored }`——
+    · ✕ 之后 `DismissedGrace=0.8s` 内的任何可见性/最小化变化都不算数（关窗抖动）；
+    · 只有"保护期外观察到可见且非最小化"才记 `Restored`（= 用户自己把它还原回屏幕）；
+    · 只有 `Restored` 之后又重新最小化，才删除记录、允许它重新出现；
+    · 窗口销毁或 HWND 被别的进程复用（pid 变了）才无条件删除。
+    另外 `RefreshRunning()` 里也调 `PrunePreviewDismissed()`：用户还原窗口那一刻预览通常没开着，
+    只靠悬停采样永远判定不到"他已还原"，那条排除会一直压到重启 Dock。
+  - ✕ 关闭后 500ms 核对真实状态并写日志 `preview: close result … alive/visible/iconic dismissed=N -> gone|still open`。
+  - 快照凑不出卡片时补扫一次实时枚举（`preview: first-scan … src=live`），命中就当场弹出。
+  - 卡片列表来源进日志：`preview: show … src=snapshot` / `preview: live check … same=true` / `preview: refresh … src=live`。
+- `App.xaml.cs`：新增 `--test-preview-close [目标exe]` 自检（两个窗口最小化 → 第一次悬停卡片数 →
+  量 ✕ 矩形（正圆/在缩略图右上角）→ 真点 ✕ → 重新悬停只剩剩下那张）。
+
+### 验证
+- `dotnet build -c Release`：0 error。
+- `--test-preview-close`（资源管理器）判定：`firstHoverAllCards=OK thumbnailsAreReal=OK closeBadgeIsCircle=OK
+  closeBadgeInsideCard=OK closeBadgeTopRightOfCard=OK closeBadgeAboveThumb=OK
+  afterCloseCards=OK closedWindowGone=OK noIconPlaceholder=OK`；
+  几何：`badge rect=32x32 at 1779,1726 card=350x274 at 1482,1709 thumb top=1766`。
+- **真实哔哩哔哩复测（用户指定）**：两个窗口都最小化 → 第一次悬停 `cards=2 total=2 dismissed=0`；
+  点一次 ✕ → `close result … dismissed=1`；之后 3 次悬停（约 20s 内）全部 `cards=1 dismissed=1`。
+  额外两条方向性验证：
+  · 把被叉掉的窗口又 show 成"可见+最小化"→ `show … cards=1 total=2 dismissed=1`（
+    `windows=2` 却只出 1 张卡 → 证明不是靠"窗口不可见"侥幸过滤，是名单在压着）；
+  · 把该窗口还原回屏幕（`visible=1 iconic=0`）→ 日志 `restored by user` → 再最小化 →
+    `re-minimized by user -> allow in preview` → 悬停 `cards=2 dismissed=0`（按用户要求的语义复活）。
+- 幂等量测：✕ 32×32 px（18 DIP×1.08 悬停放大），叉质心相对圆心偏移 (−0.1,−0.1) px；距缩略图右/上边各 12 px（6.9 DIP）。
+- 真实场景：哔哩哔哩两个最小化窗口，第一次悬停 `cards=2 total=2 thumbs ready=2/2`。
+
+## 2026-12-04（窗口预览：毛玻璃面板 / 卡片各自独立 / 底部空带修掉 / 去掉最小化圆点）
+
+> 用户反馈原话：「展示应用缩略图窗口太难看了」「为啥底下要留那么大空子」「为啥卡片不是单独一个个」
+> 「为啥要加那个最小化按钮」「风格搞成毛玻璃效果吧」。本版按这几条逐条改，两套外观都做过实测截图。
+
+### 根因
+- **面板四周（尤其底下）一大块空**：`FrameworkElement.DesiredSize` 是**含 Margin** 的，而 `_panel.Margin`
+  正好是四周留给投影的 `ShadowRoom=30`。`Place()` 按"DesiredSize 不含 Margin"的旧假设又加了一遍
+  `ShadowRoom*2`，于是窗口比面板大 60 DIP，面板居中后四周各多出 30 DIP 空带。
+  日志实证（修复前）：`desired=516x256.6 rowDesired=429.7x170.3 panel=516x257` —— 差 60 DIP，正好两圈。
+- **卡片不是单独一个个**：卡片底和面板是同一档浅色/深色，只差一个很淡的描边，视觉上糊成一片；
+  卡片间距也只有 10 DIP。
+- **最小化标识碍事**：缩略图上压一个灰圆点（起因是更早那版「已最小化」大灰标签挡住画面）。
+  预览本来就只收最小化窗口，这个标识不提供任何额外信息，只会挡缩略图。
+
+### 变更
+- `WindowPreview.cs` 视觉重做：
+  - 面板做成真磨砂玻璃：弹出时 `GlassCapture.CaptureBlurred(..., factor: 8)` 抓面板背后那块屏幕，
+    缩到 1/8 再三次 box blur 当底图（分层窗口拿不到 DWM 系统模糊），上面盖一层随系统明暗走的色调
+    + 顶部 46 DIP 白色高光渐变 + 1px 白边，四周大投影。
+  - 跟随系统明暗：读 `Personalize\AppsUseLightTheme`；`WM_SETTINGCHANGE / WM_THEMECHANGED /
+    WM_DWMCOLORIZATIONCOLORCHANGED` 时重算配色并重建卡片（保留已抓到的缩略图，不闪）。
+    调试可用环境变量 `MACDOCK_PREVIEW_THEME=light|dark` 强制某套配色出图。
+  - 卡片：标题在上（13px 半粗）、缩略图在下；卡片实底 + 1px 高光描边 + 小投影，与面板明确分层；
+    间距 10→14、面板内边距 10→12、圆角 20/14→22/16。
+  - 悬停：卡片上浮 2 DIP + 卡片底提亮 + 缩略图描边加亮 + 标题加深 + 关闭按钮淡入。
+  - 删除「已最小化」圆点徽标；`_row.Width` 加 2 DIP 余量（175% 缩放下 4 张卡会被挤成 3+1，2 张也会竖排）。
+  - `Place()` 不再重复加 `ShadowRoom*2`；新增 `preview: layout` 日志（win/panel/desired/rowDesired/dpi）。
+
+### 验证
+- `dotnet build -c Release`：0 error。
+- `--test-preview` 跑深/浅两套（真实悬停 → 弹预览 → 点卡片还原 → 最小化 → 再点还原）：两次均 exit 0。
+- 日志 `preview: layout win=516x257 panel=456x197 desired=516x256.6` —— 面板尺寸 = desired − 60，四周空带消失。
+- 截图：`.probe-shots/v3-dark/`、`.probe-shots/v3-light/`（05 是带 Dock 的整屏上下文，01 是面板特写）。
+
 ## 2026-12-03（最小化点不动 / 吸入动画变少 / 打开闪一下 / 放大的是图标）
 
 > 本版是读代码 + 对照用户贴的 fly.log 分析得出的修改，**还没在 Windows 上编译和实测**。验证办法见"排查开关"。

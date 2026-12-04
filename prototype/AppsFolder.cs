@@ -115,6 +115,26 @@ internal static class AppsFolder
         return fallback;
     }
 
+    /// <summary>
+    /// 按显示名反查 AUMID。给"开始菜单 .lnk 解析出来的目标是包内相对路径"用：
+    /// 例如截图工具的 .lnk 解析出 <c>{1AC14E77-...}\SnippingTool.exe</c>，这种路径
+    /// 既不是绝对路径、也不含 <c>\WindowsApps\</c>，<see cref="AumidForExePath"/> 反查不到，
+    /// 但它确实是个 MSIX 应用，只能靠名字回到 AppsFolder 里找它的 AUMID。
+    /// </summary>
+    public static string? AumidByName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string? fallback = null;
+        foreach (var app in Apps())
+        {
+            if (!app.IsAumid) continue;
+            if (!app.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase)) continue;
+            if (app.Target.EndsWith("!App", StringComparison.OrdinalIgnoreCase)) return app.Target;
+            fallback ??= app.Target;
+        }
+        return fallback;
+    }
+
     /// <summary>用 AUMID 原型激活应用（点击启动台图标走这里）。失败返回 false，由调用方回退。</summary>
     public static bool Activate(string aumid)
     {

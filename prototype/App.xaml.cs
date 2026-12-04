@@ -97,6 +97,23 @@ public partial class App : Application
             return;
         }
 
+        // 预览卡片 ✕ 关闭 E2E：两个同应用窗口都最小化 → 第一次悬停必须两张卡 → 量 ✕ 的矩形（正圆/在缩略图右上角）
+        // → 真点 ✕ → 重新悬停必须只剩一张，且已关窗口不再出现
+        if (e.Args.Length >= 1 && e.Args[0] == "--test-preview-close")
+        {
+            try
+            {
+                RunPreviewCloseSelfTest(e.Args.Length >= 2 ? e.Args[1] : null);
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly("test-preview-close CRASH: " + ex);
+                Taskbar.EnsureVisible();
+                Shutdown(4);
+            }
+            return;
+        }
+
         // 自绘标题栏（HTCLIENT）窗口的最小化+还原 E2E：验证自定义按钮判定、拦截日志、还原落点
         if (e.Args.Length >= 1 && e.Args[0] == "--test-caption")        {
             try
@@ -1005,6 +1022,349 @@ public partial class App : Application
         {
             guard.Stop();
             RunLog.AppendFly($"test-preview: TIMEOUT at phase={phase}");
+            Cleanup("timeout");
+        };
+        guard.Start();
+    }
+
+    /// <summary>
+    /// 预览卡片 ✕ 的 E2E（--test-preview-close）：验收用户 12-04 提的两条
+    ///   ① 同一应用两个窗口都最小化 → **第一次**悬停就要两张卡（不靠第二次悬停/不靠事后再校正）；
+    ///   ② ✕ 是真圆、落在缩略图右上角；
+    ///   ③ 叉掉一张卡 → 重新悬停只剩剩下那张，已关窗口不再出现、也不留"应用图标占位"的死卡。
+    /// 全部用真实鼠标（与用户操作同一条路径），判定写 fly.log，截图存 preview-shots/1x-*.png。
+    /// </summary>
+    private void RunPreviewCloseSelfTest(string? targetExe)
+    {
+        RunLog.AppendFly($"test-preview-close: starting (target={(targetExe ?? "explorer")})");
+        DockWindow.AllowInjectedForTest = true;
+        var win = new DockWindow();
+        MainWindow = win;
+        win.Show();
+
+        Native.GetCursorPos(out var savedCursor);
+        var shots = Path.Combine(RunLog.Dir, "preview-shots");
+        var folders = new[] { @"C:\Windows", @"D:\MacDock" };
+        var explorers = new List<Process>();
+
+        DispatcherTimer? step = null;
+        var phase = 0;
+        var retries = 0;
+        var thumbWaits = 0;
+        var a = IntPtr.Zero;              // 会被 ✕ 掉的那个窗口
+        var b = IntPtr.Zero;              // 剩下的那个窗口
+        var closedHwnd = IntPtr.Zero;
+        var expectedCards = 0;            // 悬停那一刻该应用真实的最小化窗口数
+
+        void Next(string log, double seconds)
+        {
+            RunLog.AppendFly("test-preview-close: " + log);
+            phase++;
+            if (step != null) step.Interval = TimeSpan.FromSeconds(seconds);
+        }
+
+        var wantExe = string.IsNullOrEmpty(targetExe) ? null : Path.GetFullPath(targetExe);
+        List<AppWindow> ExplorerWindows() => RunningApps.Enumerate()
+            .Where(w => wantExe != null
+                ? string.Equals(w.ExePath, wantExe, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(Path.GetFileName(w.ExePath), "explorer.exe", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        void Cleanup(string reason)
+        {
+            step?.Stop();
+            foreach (var w in ExplorerWindows())
+            {
+                try { Native.PostMessageW(w.Hwnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero); } catch { }
+            }
+            foreach (var p in explorers)
+            {
+                try { p.Refresh(); if (!p.HasExited) p.CloseMainWindow(); } catch { }
+                try { p.Refresh(); if (!p.HasExited) { p.WaitForExit(400); if (!p.HasExited) p.Kill(); } } catch { }
+            }
+            Native.SendMouseMove(savedCursor.X, savedCursor.Y);
+            RunLog.AppendFly($"test-preview-close: finished ({reason}) at phase={phase}; shots -> {shots}");
+            Taskbar.EnsureVisible();
+            Shutdown(0);
+        }
+
+        var stepTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        step = stepTimer;
+        stepTimer.Tick += (_, _) =>
+        {
+            try
+            {
+                switch (phase)
+                {
+                    case 0:
+                        if (!string.IsNullOrEmpty(targetExe))
+                        {
+                            for (var i = 0; i < 2; i++)
+                            {
+                                try
+                                {
+                                    var p = Process.Start(new ProcessStartInfo(targetExe!, "s" + i) { UseShellExecute = true });
+                                    if (p != null) explorers.Add(p);
+                                }
+                                catch (Exception ex)
+                                {
+                                    RunLog.AppendFly($"test-preview-close: launch {targetExe} failed {ex.Message}");
+                                }
+                                Thread.Sleep(500);
+                            }
+                            Next($"launched 2 x {Path.GetFileName(targetExe)}", 2.6);
+                            break;
+                        }
+                        foreach (var f in folders)
+                        {
+                            if (!Directory.Exists(f)) continue;
+                            try
+                            {
+                                var p = Process.Start(new ProcessStartInfo("explorer.exe", "/n," + f) { UseShellExecute = true });
+                                if (p != null) explorers.Add(p);
+                            }
+                            catch (Exception ex)
+                            {
+                                RunLog.AppendFly($"test-preview-close: launch {f} failed {ex.Message}");
+                            }
+                        }
+                        Next($"launched {explorers.Count} explorer windows", 2.6);
+                        break;
+
+                    case 1:
+                    {
+                        var list = ExplorerWindows();
+                        RunLog.AppendFly("test-preview-close: explorer windows=" +
+                                         string.Join(" | ", list.Select(w => $"0x{w.Hwnd:X} \"{w.Title}\" min={w.Minimized}")));
+                        if (list.Count < 2)
+                        {
+                            if (retries++ < 10)
+                            {
+                                if (retries == 1 || retries == 10)
+                                {
+                                    var all = RunningApps.Enumerate()
+                                        .Select(w => Path.GetFileName(w.ExePath) + $"({w.Minimized})").Distinct().ToList();
+                                    RunLog.AppendFly("test-preview-close: 当前枚举到的应用窗口 = " + string.Join(" | ", all));
+                                }
+                                stepTimer.Interval = TimeSpan.FromSeconds(0.8);
+                                return;
+                            }
+                            RunLog.AppendFly("test-preview-close: 少于 2 个目标窗口，中止");
+                            Cleanup("abort-short");
+                            return;
+                        }
+                        a = list[0].Hwnd;
+                        b = list[1].Hwnd;
+                        // 两个都最小化：这就是用户"bilibili 开两个窗口都最小化"的场景
+                        Native.ShowWindow(a, Native.SW_MINIMIZE);
+                        Native.ShowWindow(b, Native.SW_MINIMIZE);
+                        RunLog.AppendFly($"test-preview-close: minimized 0x{a:X}(iconic={Native.IsIconic(a)}) " +
+                                         $"0x{b:X}(iconic={Native.IsIconic(b)})");
+                        Next("minimized both windows", 2.2);   // 等 Dock 那一轮刷新把窗口收进条目
+                        break;
+                    }
+
+                    case 2:
+                    {
+                        var entryWins = win.EntryWindowsFor(a);
+                        var icon = win.IconRectForWindow(a);
+                        RunLog.AppendFly($"test-preview-close: dock entry windows={entryWins.Count} icon={icon != null} " +
+                                         string.Join(" | ", entryWins.Select(w => $"0x{w.Hwnd:X}\"{w.Title}\" min={w.Minimized}")));
+                        if (entryWins.Count < 2 || icon == null)
+                        {
+                            if (retries++ < 8) { stepTimer.Interval = TimeSpan.FromSeconds(0.7); return; }
+                            RunLog.AppendFly($"test-preview-close: 无法验证（entryWindows={entryWins.Count} icon={icon != null}），中止");
+                            Cleanup("abort-noentry");
+                            return;
+                        }
+                        retries = 0;
+                        var cx = (int)(icon.Value.Left + icon.Value.Width / 2);
+                        var cy = (int)(icon.Value.Top + icon.Value.Height / 2);
+                        Native.SendMouseMove(cx, cy);
+                        RunLog.AppendFly($"test-preview-close: 第一次悬停 icon at {cx},{cy} " +
+                                         $"(rect {icon.Value.Left:0},{icon.Value.Top:0} {icon.Value.Width:0}x{icon.Value.Height:0})");
+                        Next("cursor onto dock icon (first hover)", 1.4);
+                        break;
+                    }
+
+                    case 3:
+                    {
+                        // 第一次悬停就必须把该应用**全部**最小化窗口都列出来：
+                        // 等缩略图到位（抓图是异步的），但卡片数不等。
+                        if (win.PreviewOpen && !win.PreviewThumbsReady && thumbWaits++ < 20)
+                        {
+                            stepTimer.Interval = TimeSpan.FromMilliseconds(120);
+                            return;
+                        }
+                        var items = win.PreviewItems;
+                        var open = win.PreviewOpen;
+                        // 期望卡片数 = 此刻真实"可见 + 最小化"的资源管理器窗口数（不写死 2：桌面可能还有别的窗口）
+                        var expect = ExplorerWindows().Count(w => w.Minimized);
+                        expectedCards = expect;
+                        RunLog.AppendFly("test-preview-close: diag " + win.HoverDiag());
+                        RunLog.AppendFly($"test-preview-close: FIRST HOVER open={open} cards={items?.Count ?? 0} " +
+                                         $"expect={expect} " +
+                                         (items == null ? "" : string.Join(" | ", items.Select(i => $"0x{i.Hwnd:X}\"{i.Title}\""))));
+                        var allListed = open && items != null && items.Count == expect &&
+                                        items.Any(i => i.Hwnd == a) && items.Any(i => i.Hwnd == b);
+                        RunLog.AppendFly($"test-preview-close: VERDICT firstHoverAllCards={(allListed ? "OK" : "FAIL")} " +
+                                         $"a=0x{a:X} b=0x{b:X}");
+
+                        // 每张卡都得是真实画面（不能拿应用图标占位顶替）
+                        var allReady = items != null && items.All(i => win.PreviewThumbReady(i.Hwnd));
+                        RunLog.AppendFly($"test-preview-close: VERDICT thumbnailsAreReal={(allReady ? "OK" : "FAIL")}");
+
+                        var rect = win.PreviewWindowRectPx();
+                        if (rect != null)
+                        {
+                            SavePng(RunningApps.CaptureScreen(rect.Value), Path.Combine(shots, "10-close-preview.png"));
+                            var dock = win.DockWindowRectPx();
+                            if (dock != null)
+                            {
+                                var u = Rect.Intersect(Rect.Union(rect.Value, dock.Value), VirtualScreenPx());
+                                u.Inflate(30, 30);
+                                SavePng(RunningApps.CaptureScreen(Rect.Intersect(u, VirtualScreenPx())),
+                                        Path.Combine(shots, "11-close-with-dock.png"));
+                            }
+                        }
+
+                        var target = items?.FirstOrDefault(i => i.Hwnd == a) ?? (items != null && items.Count > 0 ? items[0] : null);
+                        if (target == null)
+                        {
+                            Cleanup("abort-nocards");
+                            return;
+                        }
+                        closedHwnd = target.Hwnd;
+                        var badge = win.PreviewCloseRectPx(closedHwnd);
+                        var thumb = win.PreviewThumbRectPx(closedHwnd);
+                        var cardIdx = -1;
+                        for (var i = 0; i < (items?.Count ?? 0); i++)
+                            if (items![i].Hwnd == closedHwnd) { cardIdx = i; break; }
+                        var cardBox = win.PreviewCardRectPx(cardIdx);
+                        if (badge == null || thumb == null || cardBox == null)
+                        {
+                            RunLog.AppendFly($"test-preview-close: 量不到 ✕/缩略图/卡片矩形 badge={badge != null} " +
+                                             $"thumb={thumb != null} card={cardBox != null}，中止");
+                            Cleanup("abort-nogeometry");
+                            return;
+                        }
+                        var bw = badge.Value.Width;
+                        var bh = badge.Value.Height;
+                        var circle = Math.Abs(bw - bh) <= 2 && Math.Min(bw, bh) >= 24;   // 18 DIP × 1.75 ≈ 31.5px
+                        // 用户 12-04：✕ 要在**卡片右上角**（不是缩略图内侧，那样太低）
+                        var insideCard = badge.Value.Left >= cardBox.Value.Left - 1 && badge.Value.Top >= cardBox.Value.Top - 1 &&
+                                         badge.Value.Right <= cardBox.Value.Right + 1 && badge.Value.Bottom <= cardBox.Value.Bottom + 1;
+                        var topRightOfCard = badge.Value.Left + badge.Value.Width / 2 > cardBox.Value.Left + cardBox.Value.Width * 0.7 &&
+                                             badge.Value.Top + badge.Value.Height / 2 < cardBox.Value.Top + cardBox.Value.Height * 0.3;
+                        // 不能压住标题：按钮底边要在缩略图顶边之上（标题就在这两条线之间）
+                        var aboveThumb = badge.Value.Top + badge.Value.Height / 2 < thumb.Value.Top + 2;
+                        RunLog.AppendFly($"test-preview-close: badge rect={bw:0.#}x{bh:0.#} at {badge.Value.Left:0},{badge.Value.Top:0} " +
+                                         $"card={cardBox.Value.Width:0.#}x{cardBox.Value.Height:0.#} at {cardBox.Value.Left:0},{cardBox.Value.Top:0} " +
+                                         $"thumb top={thumb.Value.Top:0}");
+                        RunLog.AppendFly($"test-preview-close: VERDICT closeBadgeIsCircle={(circle ? "OK" : "FAIL")} " +
+                                         $"VERDICT closeBadgeInsideCard={(insideCard ? "OK" : "FAIL")} " +
+                                         $"VERDICT closeBadgeTopRightOfCard={(topRightOfCard ? "OK" : "FAIL")} " +
+                                         $"VERDICT closeBadgeAboveThumb={(aboveThumb ? "OK" : "FAIL")}");
+
+                        // 把光标放到 ✕ 上（真实鼠标）：卡片进入悬停 → ✕ 淡入并且开始可点
+                        Native.SendMouseMove((int)(badge.Value.Left + bw / 2), (int)(badge.Value.Top + bh / 2));
+                        Next($"cursor onto close badge of 0x{closedHwnd:X}", 0.4);
+                        break;
+                    }
+
+                    case 4:
+                    {
+                        var badge = win.PreviewCloseRectPx(closedHwnd);
+                        if (badge == null)
+                        {
+                            RunLog.AppendFly("test-preview-close: ✕ 矩形丢了（说明卡已经不在），中止");
+                            Cleanup("abort-badgegone");
+                            return;
+                        }
+                        var cx = (int)(badge.Value.Left + badge.Value.Width / 2);
+                        var cy = (int)(badge.Value.Top + badge.Value.Height / 2);
+                        // 光标已经停在 ✕ 上（红色态 + 淡入完成）：这才是用户看到的"关闭按钮"样子，存图留证据
+                        var panelRect = win.PreviewWindowRectPx();
+                        if (panelRect != null)
+                            SavePng(RunningApps.CaptureScreen(panelRect.Value), Path.Combine(shots, "13-close-hover-red.png"));
+                        RunLog.AppendFly($"test-preview-close: click close 0x{closedHwnd:X} at {cx},{cy}");
+                        SendClickOffUiThread(cx, cy);
+                        Next("clicked close button", 1.8);
+                        break;
+                    }
+
+                    case 5:
+                    {
+                        var alive = Native.IsWindow(closedHwnd);
+                        var visible = alive && Native.IsWindowVisible(closedHwnd);
+                        RunLog.AppendFly($"test-preview-close: after close hwnd=0x{closedHwnd:X} alive={alive} visible={visible} " +
+                                         $"iconic={(alive && Native.IsIconic(closedHwnd))} previewOpen={win.PreviewOpen} " +
+                                         $"cards={win.PreviewItems?.Count ?? 0}");
+                        RunLog.AppendFly($"test-preview-close: VERDICT closeDestroyedWindow={(!alive || !visible ? "OK" : "FAIL(kept out of preview)")}");
+                        Native.SendMouseMove(200, 300);      // 光标移开：让预览收起
+                        Next("cursor moved away", 0.8);
+                        break;
+                    }
+
+                    case 6:
+                    {
+                        var icon = win.IconRectForWindow(b);
+                        if (icon == null)
+                        {
+                            RunLog.AppendFly("test-preview-close: 图标矩形拿不到，中止");
+                            Cleanup("abort-noicon");
+                            return;
+                        }
+                        var cx = (int)(icon.Value.Left + icon.Value.Width / 2);
+                        var cy = (int)(icon.Value.Top + icon.Value.Height / 2);
+                        Native.SendMouseMove(cx, cy);
+                        Next($"hover icon again at {cx},{cy}", 1.5);
+                        break;
+                    }
+
+                    case 7:
+                    {
+                        if (win.PreviewOpen && !win.PreviewThumbsReady && thumbWaits++ < 20)
+                        {
+                            stepTimer.Interval = TimeSpan.FromMilliseconds(120);
+                            return;
+                        }
+                        var items = win.PreviewItems;
+                        var open = win.PreviewOpen;
+                        RunLog.AppendFly($"test-preview-close: SECOND HOVER open={open} cards={items?.Count ?? 0} " +
+                                         $"expect={Math.Max(0, expectedCards - 1)} " +
+                                         (items == null ? "" : string.Join(" | ", items.Select(i => $"0x{i.Hwnd:X}\"{i.Title}\""))));
+                        var oneLess = open && items != null && items.Count == Math.Max(0, expectedCards - 1);
+                        var closedGone = items != null && items.All(i => i.Hwnd != closedHwnd);
+                        var noPlaceholder = items != null && items.All(i => win.PreviewThumbReady(i.Hwnd));
+                        RunLog.AppendFly($"test-preview-close: VERDICT afterCloseCards={(oneLess ? "OK" : "FAIL")} " +
+                                         $"closedWindowGone={(closedGone ? "OK" : "FAIL")} " +
+                                         $"noIconPlaceholder={(noPlaceholder ? "OK" : "FAIL")}");
+                        var rect = win.PreviewWindowRectPx();
+                        if (rect != null)
+                            SavePng(RunningApps.CaptureScreen(rect.Value), Path.Combine(shots, "12-close-after.png"));
+                        Cleanup("done");
+                        break;
+                    }
+
+                    default:
+                        Cleanup("default");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                RunLog.AppendFly($"test-preview-close ERROR phase={phase}: {ex}");
+                Cleanup("exception");
+            }
+        };
+        stepTimer.Start();
+
+        var guard = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        guard.Tick += (_, _) =>
+        {
+            guard.Stop();
+            RunLog.AppendFly($"test-preview-close: TIMEOUT at phase={phase}");
             Cleanup("timeout");
         };
         guard.Start();

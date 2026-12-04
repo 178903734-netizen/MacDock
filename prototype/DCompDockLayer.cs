@@ -177,15 +177,29 @@ float4 PSMain(VSOut i) : SV_Target
 
     // ---- 波浪状态（渲染线程私有）----
     private double _hover, _hoverVel;
-    private double _cursorX;
+    private double _cursorX, _cursorVel;
     private bool _hoverActive;
     private bool _wasMoving;
+    private bool _loggedLiveCursor;
+
+    /// <summary>
+    /// 光标跟随的临界阻尼弹簧频率（rad/s）。
+    /// 原来是一阶指数滤波（τ=18ms）：只能滤抖动，匀速滞后 τ。但输入是 WPF MouseMove 推来的阶梯
+    /// （实测悬停时只有 ~12 次/秒），阶梯进一阶滤波 = 一帧跳十几 px、然后连着 4 帧几乎不动，肉眼就是"一顿一顿"。
+    /// 换成二阶弹簧后两次采样之间也在持续运动（速度不为零），阶梯进、连续曲线出。
+    /// ω=90：匀速滞后 2/ω≈22ms（和原来 18ms 同一量级，不发木），阶跃 90% 约 43ms。
+    /// </summary>
+    private const double CursorOmega = 90;
 
     // ---- 帧统计（fps.log / fly.log，格式与旧版一致便于对比）----
     private int _fpsFrames;
     private double _fpsMark, _fpsLast, _costSum, _dtMax;
     private int _hitchCount, _gc0Mark;
     private long _errAt;
+    // 上一帧的耗时拆分：hitch 的 gap 是"上一帧到这一帧"的间隔，
+    // 所以归因必须看上一帧自己的耗时，原来记这一帧的 costMs 是错位一帧的。
+    private double _prevFrameMs, _prevLockMs, _prevDrawMs;
+    private bool _prevDrew;
     private volatile string _diag = "tip=null preview=null";
 
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -801,8 +815,32 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    /// <summary>
+    /// 读真实光标并换算成渲染层窗口内的物理像素（= 场景坐标系，和 BaseCenterPx 同一套）。
+    /// 返回 false = 这次读不到（窗口尺寸还没同步 / API 失败），调用方保持原判据不变；
+    /// inWindow=false 表示读到了、但光标确实已经不在渲染层窗口范围内。
+    /// </summary>
+    private bool TryReadCursor(out double xPx, out bool inWindow)
+    {
+        xPx = 0;
+        inWindow = false;
+        if (_winW <= 0 || _winH <= 0) return false;
+        if (!Native.GetCursorPos(out var pt)) return false;
+        var lx = pt.X - _winX;
+        var ly = pt.Y - _winY;
+        inWindow = lx >= 0 && lx <= _winW && ly >= 0 && ly <= _winH;
+        xPx = lx;
+        if (inWindow && !_loggedLiveCursor)
+        {
+            _loggedLiveCursor = true;
+            RunLog.AppendFly($"wave: live cursor sampling on (win={_winX},{_winY} {_winW}x{_winH})");
+        }
+        return true;
+    }
+
     private void RenderFrameOnce(Stopwatch sw, ref double last)
     {
+        var frameEnter = sw.Elapsed.TotalSeconds;
         var scene = _scene;
         var sceneDirty = _sceneDirty;
         if (sceneDirty) _sceneDirty = false;
@@ -813,10 +851,28 @@ float4 PSMain(VSOut i) : SV_Target
             _wake.WaitOne(200);
             return;
         }
+        var tLock = sw.Elapsed.TotalSeconds;
         lock (_gpuLock) { ResizeSwapChain(); }
+        var lockMs = (sw.Elapsed.TotalSeconds - tLock) * 1000;
 
         var now = sw.Elapsed.TotalSeconds;
         var dt = Math.Min(0.06, Math.Max(0.001, now - last));
+
+        // ---- 卡顿归因（放在帧首：gap 是"上一帧 → 这一帧"的间隔，要配上一帧自己的耗时拆分）----
+        //   prevFrame  上一帧整个 RenderFrameOnce 的耗时
+        //   prevLock   其中等 _gpuLock（UI 线程在上传纹理时会长时间持有它）
+        //   prevDraw   其中 DrawAndPresent（含 Present(1) 等 vsync）
+        //   lost       gap 减去上一帧耗时 = 帧外丢掉的时间：>0 说明渲染线程被系统抢占/没被唤醒，不是我们代码慢
+        var gap = now - last;
+        if (_wasMoving && gap > 0.025)
+        {
+            _hitchCount++;
+            RunLog.AppendFly($"frame: hitch gap={gap * 1000:0}ms fps={_fpsLast:0} {_diag} " +
+                             $"prevFrame={_prevFrameMs:0.0}ms prevLock={_prevLockMs:0.0}ms prevDraw={_prevDrawMs:0.0}ms " +
+                             $"prevDrew={_prevDrew} lost={(gap * 1000 - _prevFrameMs):0.0}ms " +
+                             $"mouse={(_mouseX?.ToString("0.0") ?? "null")} pin={(_pinX?.ToString("0.0") ?? "null")} " +
+                             $"gc0={GC.CollectionCount(0) - _gc0Mark} drag={_dragActive}");
+        }
 
         bool dragActive;
         double dragX = 0, dragOutAlpha = 1, dragScale = 1;
@@ -853,13 +909,25 @@ float4 PSMain(VSOut i) : SV_Target
         // ---- 波浪（和旧 ApplyWave/OnFrame 完全同一套弹簧与钟形曲线）----
         var cursor = _mouseX ?? _pinX;
         var inside = cursor.HasValue && !dragActive;
+
+        // 光标位置每帧自己读一次真实光标，不再等 WPF MouseMove 推：
+        // 系统会合并 WM_MOUSEMOVE（fps.log 实测悬停时中位只有 ~12 次/秒），而且事件要排 UI 线程，
+        // UI 一忙（预览缩略图/BitBlt/GC）波浪就跟着发涩。GetCursorPos 约 1µs，直接在渲染线程拿，
+        // 采样率从 12Hz 提到每帧一次，且不受 UI 线程阻塞。
+        // 只在 UI 已判定"悬停中"（_mouseX 非空）时覆盖；pin（气泡/预览期间锁住放大位置）保持原样。
+        if (inside && _mouseX.HasValue && TryReadCursor(out var liveX, out var liveInWindow))
+        {
+            if (liveInWindow) cursor = liveX;
+            else inside = false;   // 光标其实已经不在窗口里、MouseLeave 还没到：自己先收，不等 UI 看门狗
+        }
+
         if (inside)
         {
             var mx = cursor!.Value;
-            if (!_hoverActive) { _cursorX = mx; _hoverActive = true; }
-            else _cursorX += (mx - _cursorX) * (1 - Math.Exp(-dt / 0.018));
+            if (!_hoverActive) { _cursorX = mx; _cursorVel = 0; _hoverActive = true; }
+            else StepSpring(ref _cursorX, ref _cursorVel, mx, CursorOmega, dt);
         }
-        else _hoverActive = false;
+        else { _hoverActive = false; _cursorVel = 0; }
 
         StepSpring(ref _hover, ref _hoverVel, inside ? 1.0 : 0.0, 26, dt);
         if (_hover < 0) { _hover = 0; _hoverVel = 0; }
@@ -868,7 +936,10 @@ float4 PSMain(VSOut i) : SV_Target
             ? _hover > 0.9995 && Math.Abs(_hoverVel) < 0.01
             : _hover < 0.0005 && Math.Abs(_hoverVel) < 0.01;
         if (hoverSettled) { _hover = inside ? 1.0 : 0.0; _hoverVel = 0; }
-        var cursorSettled = !inside || Math.Abs(cursor!.Value - _cursorX) < 0.05;
+        // 收敛判据必须带上速度：二阶弹簧"位置已到位但还在穿过目标"时速度不为零，
+        // 只比位置差会误判静止、提前停帧，动画被截在半路。
+        var cursorSettled = !inside || (Math.Abs(cursor!.Value - _cursorX) < 0.05 && Math.Abs(_cursorVel) < 1.0);
+        if (inside && cursorSettled) { _cursorX = cursor!.Value; _cursorVel = 0; }
         var moving = !(hoverSettled && cursorSettled);
 
         var amp = (scene.PeakScale - 1) * _hover;
@@ -1117,30 +1188,24 @@ float4 PSMain(VSOut i) : SV_Target
         // ---- 出帧 ----
         var frameStart = sw.Elapsed.TotalSeconds;
         var deviceLost = false;
+        var drew = false;
+        var drawLockMs = 0.0;
         if (nowMoving || sceneDirty || _forceDirty || _wasMoving)
         {
             _forceDirty = false;
-            lock (_gpuLock)
-            {
-                deviceLost = DrawAndPresent();
-            }
+            drew = true;
+            // 单独量一下等锁：UI 线程 UploadTexture（FormatConvertedBitmap + 建纹理 + UpdateSubresource）
+            // 持有 _gpuLock 的时间就是渲染线程被卡住的时间，这是最可疑的卡顿来源之一。
+            var t0 = sw.Elapsed.TotalSeconds;
+            Monitor.Enter(_gpuLock);
+            drawLockMs = (sw.Elapsed.TotalSeconds - t0) * 1000;
+            try { deviceLost = DrawAndPresent(); }
+            finally { Monitor.Exit(_gpuLock); }
         }
 
-        // ---- 统计（只统计"上一帧还在动"的间隔，同旧口径）----
-        var gap = now - last;
-        _fpsFrames++;
-        if (_wasMoving)
-        {
-            if (gap > _dtMax) _dtMax = gap;
-            if (gap > 0.025)
-            {
-                _hitchCount++;
-                RunLog.AppendFly($"frame: hitch gap={gap * 1000:0}ms fps={_fpsLast:0} {_diag} " +
-                                 $"mouse={(_mouseX?.ToString("0.0") ?? "null")} pin={(_pinX?.ToString("0.0") ?? "null")} " +
-                                 $"gc0={GC.CollectionCount(0) - _gc0Mark} drag={dragActive} " +
-                                 $"costMs={(sw.Elapsed.TotalSeconds - frameStart) * 1000:0.0}");
-            }
-        }
+        // ---- 统计 ----
+        if (_wasMoving && gap > _dtMax) _dtMax = gap;
+        if (drew) _fpsFrames++;      // 只数真出了帧的：悬停空闲时改成 8ms 短轮询，循环次数不再等于帧数
         if (now - _fpsMark >= 1.0)
         {
             _fpsLast = _fpsFrames / (now - _fpsMark);
@@ -1153,6 +1218,10 @@ float4 PSMain(VSOut i) : SV_Target
             PruneRuntime(scene);
         }
         _costSum += sw.Elapsed.TotalSeconds - frameStart;
+        _prevFrameMs = (sw.Elapsed.TotalSeconds - frameEnter) * 1000;
+        _prevLockMs = lockMs + drawLockMs;
+        _prevDrawMs = (sw.Elapsed.TotalSeconds - frameStart) * 1000 - drawLockMs;
+        _prevDrew = drew;
         _wasMoving = nowMoving;
         last = now;
 
@@ -1163,9 +1232,12 @@ float4 PSMain(VSOut i) : SV_Target
             return;
         }
 
-        // 空闲挂起：波浪收敛、无动画、不拖拽 → 静帧保持，等事件唤醒
+        // 空闲挂起：波浪收敛、无动画、不拖拽 → 静帧保持，等事件唤醒。
+        // 悬停中改用 8ms 短轮询：光标位置已经改成渲染线程自己读（不等 WPF 事件），
+        // 但"光标动了"这件事仍然只有 UI 的 MouseMove 会 Wake 唤醒；UI 线程一忙就等于波浪被卡住。
+        // 短轮询只是每 8ms 读一次光标 + 推一下弹簧（纯 CPU、几微秒），没动就照样不出帧。
         if (!nowMoving && !_forceDirty)
-            _wake.WaitOne(200);
+            _wake.WaitOne(_mouseX.HasValue ? 8 : 200);
     }
 
     private void PruneRuntime(DockScene scene)

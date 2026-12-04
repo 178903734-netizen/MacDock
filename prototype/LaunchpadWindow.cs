@@ -77,6 +77,9 @@ internal sealed class LaunchpadWindow : Window
     private readonly TextBlock _placeholder;
     private readonly Border _searchPill;
     private readonly StackPanel _topPanel;
+    private readonly TranslateTransform _topSlide = new(0, 0);
+    private readonly Grid _bottom = new();
+    private readonly Border _scrim;
     private readonly List<Border> _dotList = new();
     private readonly List<(Image Img, AppItem App)> _slots = new();
     private readonly Dictionary<Canvas, bool> _pageBuilt = new();
@@ -84,7 +87,7 @@ internal sealed class LaunchpadWindow : Window
     private int _perPage = Cols * Rows;
     private double _gridStartX;
     private double _gridStartY;
-    private readonly Action<string, string?, string> _launch;
+    private readonly Func<string, string?, string, bool> _launch;
     private static readonly Dictionary<string, ImageSource?> IconCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object CacheLock = new();
 
@@ -110,7 +113,7 @@ internal sealed class LaunchpadWindow : Window
     private bool JustOpened => Environment.TickCount64 - _openedTick < 400;
 
     public LaunchpadWindow(IEnumerable<(string Name, string Path, string? Exe)> apps,
-        Action<string, string?, string> launch)
+        Func<string, string?, string, bool> launch)
     {
         _launch = launch;
         foreach (var a in apps)
@@ -146,19 +149,19 @@ internal sealed class LaunchpadWindow : Window
         RenderOptions.SetBitmapScalingMode(_backdrop, BitmapScalingMode.Linear);
         _root.Children.Add(_backdrop);
 
-        var scrim = new Border
+        // 点空白背景 = 退出（Mac 的行为）；内容区都在它上层，不会被它抢走点击
+        _scrim = new Border
         {
             Background = new LinearGradientBrush(
                 Color.FromArgb(0x52, 0x00, 0x00, 0x00),
                 Color.FromArgb(0x74, 0x00, 0x00, 0x08), 90)
         };
-        // 点空白背景 = 退出（Mac 的行为）；内容区都在它上层，不会被它抢走点击
-        scrim.MouseLeftButtonDown += (_, _) =>
+        _scrim.MouseLeftButtonDown += (_, _) =>
         {
             if (JustOpened) return;
             CloseAnimated();
         };
-        _root.Children.Add(scrim);
+        _root.Children.Add(_scrim);
 
         var content = new Grid();
         content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(TopArea) });
@@ -173,7 +176,8 @@ internal sealed class LaunchpadWindow : Window
         {
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 30, 0, 0),
-            Background = Brushes.Transparent
+            Background = Brushes.Transparent,
+            RenderTransform = _topSlide,      // 入场时从上方滑下来
         };
         var top = _topPanel;
 
@@ -285,11 +289,10 @@ internal sealed class LaunchpadWindow : Window
         _dots.HorizontalAlignment = HorizontalAlignment.Center;
         _dots.VerticalAlignment = VerticalAlignment.Center;
 
-        var bottom = new Grid();
-        bottom.Children.Add(_empty);
-        bottom.Children.Add(_dots);
-        content.Children.Add(bottom);
-        Grid.SetRow(bottom, 2);
+        _bottom.Children.Add(_empty);
+        _bottom.Children.Add(_dots);
+        content.Children.Add(_bottom);
+        Grid.SetRow(_bottom, 2);
 
         Content = _root;
 
@@ -598,15 +601,15 @@ internal sealed class LaunchpadWindow : Window
     // ---------------- 显示 / 关闭 ----------------
 
     /// <summary>
-    /// 打开动画是否对整块内容做 1.035→1 的缩放。
-    /// 4K 全屏下对整棵内容树做非整数缩放，每帧都要重新光栅化 3840×2160（实测把动画压到 ~50fps、
-    /// 三分之一帧超 20ms）；关掉只留淡入，帧间隔才稳定到一帧一帧。改这里等于换开启动画形态。
+    /// 动画档位（A/B 用，MACDOCK_LP_ANIM=full|light|off）：
+    ///   full  —— 背景淡入 + 顶栏滑入 + 网格 1.09→1 缩放淡入（挂 BitmapCache）+ 圆点淡入
+    ///   light —— 背景直接到位，网格只做 1.05→1 的小幅缩放 + 短淡入，不挂 BitmapCache
+    ///   off   —— 全部关掉
+    /// 实测 4K 全屏下 full 会把帧间隔从 16.9ms 拉到 23ms（三分之一帧超 20ms），
+    /// 所以默认走 light：视觉上仍然是"图标从大到小落位"，但每帧只动一小块像素。
     /// </summary>
-    private const bool AnimateZoom = false;
-
-    /// <summary>内容淡入开关（A/B 用：MACDOCK_LP_NOFADE=1 关掉淡入，看掉帧是不是全屏 opacity 造成的）。</summary>
-    private static readonly bool ContentFade =
-        Environment.GetEnvironmentVariable("MACDOCK_LP_NOFADE") != "1";
+    private static readonly string AnimMode =
+        (Environment.GetEnvironmentVariable("MACDOCK_LP_ANIM") ?? "light").ToLowerInvariant();
 
     public void ShowAnimated()
     {
@@ -644,46 +647,108 @@ internal sealed class LaunchpadWindow : Window
         Show();
         swShow.Stop();
         RunLog.AppendFly($"launchpad: show() {swShow.ElapsedMilliseconds}ms reuse={_hwndReady}");
-        StartFrameProbe(AnimateZoom ? "open+zoom" : "open");
+        StartFrameProbe("open");
         Topmost = true;
         Activate();
         try { Native.SetForegroundWindow(new WindowInteropHelper(this).Handle); } catch { }
 
-        // 背景直接到位（模糊桌面本来就该"瞬间出现"），只让内容淡入。
-        // 两层全屏 opacity 动画意味着每帧两次全屏合成，4K 下白白多掉几帧。
-        _backdrop.Opacity = 1;
-        _contentHost.Opacity = ContentFade ? 0 : 1;
+        PlayOpenAnimation();
+        FocusSearch();
+    }
 
-        if (ContentFade)
+    // ---------------- 入场 / 退场动画 ----------------
+    //
+    // 以前这里只有一段 140ms 的整屏淡入，缩放被 AnimateZoom=false 关掉了：
+    // 4K 全屏下对整棵内容树做非整数缩放，每帧都要把 3840×2160 重新光栅化一遍，
+    // 实测把动画压到 ~50fps、三分之一帧超 20ms。
+    //
+    // 现在的做法：动画期间给图标网格挂 BitmapCache —— 缩放/淡入只对一张缓存位图做变换，
+    // 不再逐帧重光栅化；动画播完立刻把缓存摘掉（那张位图 4K 下约 28MB，不能长期占着）。
+    // 分四层错峰入场，对齐 macOS 启动台"图标从大到小落位"的观感。
+
+    private static DoubleAnimation MakeDouble(double from, double to, int ms, int delayMs, EasingMode mode) =>
+        new(from, to, TimeSpan.FromMilliseconds(ms))
         {
-            // 只做一段短淡入（140ms）+ 从 0.3 起淡：全屏 opacity 动画每帧要合成整块 4K，
-            // 时间越长掉帧越多（实测 240ms 淡入把帧间隔从 16.8ms 拉到 18.4ms）。
-            _contentHost.Opacity = 0.3;
-            var contentFade = new DoubleAnimation(1, TimeSpan.FromMilliseconds(140))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            _contentHost.BeginAnimation(OpacityProperty, contentFade);
+            BeginTime = TimeSpan.FromMilliseconds(delayMs),
+            EasingFunction = new CubicEase { EasingMode = mode },
+        };
+
+    /// <summary>摘掉所有层上的动画（上次退场可能还没播完就又被打开了）。</summary>
+    private void KillAnimations()
+    {
+        _backdrop.BeginAnimation(OpacityProperty, null);
+        _scrim.BeginAnimation(OpacityProperty, null);
+        _topPanel.BeginAnimation(OpacityProperty, null);
+        _topSlide.BeginAnimation(TranslateTransform.YProperty, null);
+        _viewport.BeginAnimation(OpacityProperty, null);
+        _enter.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        _enter.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        _bottom.BeginAnimation(OpacityProperty, null);
+        _viewport.CacheMode = null;
+    }
+
+    private void PlayOpenAnimation()
+    {
+        KillAnimations();
+
+        if (AnimMode == "off")
+        {
+            SnapToRest();
+            return;
         }
 
-        if (AnimateZoom)
+        var full = AnimMode == "full";
+
+        // 1) 背景（模糊桌面）+ 压暗层。
+        //    light 档直接到位：4K 下两层全屏 opacity 动画 = 每帧两次 3840×2160 合成，
+        //    实测光这一项就把帧间隔从 16.9ms 拉到 23ms。模糊桌面"瞬间出现"观感上也不突兀。
+        if (full)
         {
-            _enter.ScaleX = 1.035;
-            _enter.ScaleY = 1.035;
-            var zoom = new DoubleAnimation(1, TimeSpan.FromMilliseconds(340))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
-            _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+            _backdrop.Opacity = 0;
+            _backdrop.BeginAnimation(OpacityProperty, MakeDouble(0, 1, 200, 0, EasingMode.EaseOut));
+            _scrim.Opacity = 0;
+            _scrim.BeginAnimation(OpacityProperty, MakeDouble(0, 1, 200, 0, EasingMode.EaseOut));
         }
         else
         {
-            _enter.ScaleX = 1;
-            _enter.ScaleY = 1;
+            _backdrop.Opacity = 1;
+            _scrim.Opacity = 1;
         }
 
-        FocusSearch();
+        // 2) 顶栏（搜索框 + 分类）从上方滑下来 —— 区域小，滑入很便宜
+        _topPanel.Opacity = 0;
+        _topSlide.Y = -16;
+        _topPanel.BeginAnimation(OpacityProperty, MakeDouble(0, 1, 220, 60, EasingMode.EaseOut));
+        _topSlide.BeginAnimation(TranslateTransform.YProperty, MakeDouble(-16, 0, 280, 60, EasingMode.EaseOut));
+
+        // 3) 图标网格：从大到小"落位"（macOS 启动台的观感）
+        var from = full ? 1.09 : 1.05;
+        var zoomMs = full ? 340 : 260;
+        if (full) _viewport.CacheMode = new BitmapCache { RenderAtScale = 1.0, SnapsToDevicePixels = false };
+        _viewport.Opacity = 0;
+        _enter.ScaleX = _enter.ScaleY = from;
+        _viewport.BeginAnimation(OpacityProperty, MakeDouble(0, 1, full ? 230 : 170, 30, EasingMode.EaseOut));
+        var zoomX = MakeDouble(from, 1, zoomMs, 30, EasingMode.EaseOut);
+        if (full) zoomX.Completed += (_, _) => _viewport.CacheMode = null;   // 播完立刻摘掉缓存
+        _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoomX);
+        // 同一个动画实例不能同时挂在两个属性上，必须各建一个
+        _enter.BeginAnimation(ScaleTransform.ScaleYProperty, MakeDouble(from, 1, zoomMs, 30, EasingMode.EaseOut));
+
+        // 4) 底部页面圆点最后出
+        _bottom.Opacity = 0;
+        _bottom.BeginAnimation(OpacityProperty, MakeDouble(0, 1, 200, 150, EasingMode.EaseOut));
+    }
+
+    /// <summary>把所有层直接摆到"已打开"的静止状态（关动画时用，也是退场动画播完的收尾）。</summary>
+    private void SnapToRest()
+    {
+        _backdrop.Opacity = 1;
+        _scrim.Opacity = 1;
+        _topPanel.Opacity = 1;
+        _topSlide.Y = 0;
+        _viewport.Opacity = 1;
+        _enter.ScaleX = _enter.ScaleY = 1;
+        _bottom.Opacity = 1;
     }
 
     /// <summary>
@@ -710,7 +775,7 @@ internal sealed class LaunchpadWindow : Window
             var slow = gaps.Count(g => g > 20);
             RunLog.AppendFly($"launchpad: frames[{tag}] n={sorted.Count} max={RunLog.F(sorted[^1])}ms " +
                              $"p95={RunLog.F(p95)}ms avg={RunLog.F(gaps.Average())}ms over20={slow} " +
-                             $"span={RunLog.F(elapsed)}ms tier={RenderCapability.Tier >> 16} fade={ContentFade}");
+                             $"span={RunLog.F(elapsed)}ms tier={RenderCapability.Tier >> 16} anim={AnimMode}");
         };
         CompositionTarget.Rendering += onFrame;
     }
@@ -790,30 +855,43 @@ internal sealed class LaunchpadWindow : Window
         if (_closing) return;
         _closing = true;
 
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(150))
+        // 退场和入场对称：图标网格略微放大并淡出（"吸回去"），背景/压暗层同时淡出。
+        // 只做 170ms：全屏 opacity 每多播一帧就多一次 4K 合成。
+        var finished = false;
+        void Finish()
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-        };
-        fade.Completed += (_, _) =>
-        {
+            if (finished) return;
+            finished = true;
             // 隐藏而不是销毁：4K 全屏窗口的渲染表面、整棵图标网格都留着，
-            // 下次打开只剩一次 Show + 淡入（实测重建窗口这条路首帧要 130ms 以上）。
+            // 下次打开只剩一次 Show + 入场动画（实测重建窗口这条路首帧要 130ms 以上）。
             try { Hide(); } catch { /* 已隐藏 */ }
+            KillAnimations();
+            SnapToRest();
             RunLog.AppendFly("launchpad: hidden");
             // 窗口没了、桌面重新露出来：趁这会儿抓好下一次要用的模糊背景
             PrewarmBackdropAfterClose();
-        };
-        _contentHost.BeginAnimation(OpacityProperty, fade);
+        }
 
-        // 退场时往回收一点，和打开时的 1.035 → 1 形成对称（Mac 的启动台进/出都是"呼吸"的）
-        if (AnimateZoom)
+        if (AnimMode == "off")
         {
-            var zoom = new DoubleAnimation(0.985, TimeSpan.FromMilliseconds(190))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
-            };
-            _enter.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
-            _enter.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
+            Finish();
+            return;
+        }
+
+        var full = AnimMode == "full";
+        if (full) _viewport.CacheMode = new BitmapCache { RenderAtScale = 1.0, SnapsToDevicePixels = false };
+        var outMs = full ? 170 : 140;
+        var gridOut = MakeDouble(1, 0, outMs, 0, EasingMode.EaseIn);
+        gridOut.Completed += (_, _) => Finish();
+        _viewport.BeginAnimation(OpacityProperty, gridOut);
+        _enter.BeginAnimation(ScaleTransform.ScaleXProperty, MakeDouble(1, 1.05, outMs, 0, EasingMode.EaseIn));
+        _enter.BeginAnimation(ScaleTransform.ScaleYProperty, MakeDouble(1, 1.05, outMs, 0, EasingMode.EaseIn));
+        _topPanel.BeginAnimation(OpacityProperty, MakeDouble(1, 0, 120, 0, EasingMode.EaseIn));
+        _bottom.BeginAnimation(OpacityProperty, MakeDouble(1, 0, 110, 0, EasingMode.EaseIn));
+        if (full)
+        {
+            _backdrop.BeginAnimation(OpacityProperty, MakeDouble(1, 0, outMs, 0, EasingMode.EaseIn));
+            _scrim.BeginAnimation(OpacityProperty, MakeDouble(1, 0, outMs, 0, EasingMode.EaseIn));
         }
     }
 
@@ -865,8 +943,10 @@ internal sealed class LaunchpadWindow : Window
             GoToPage(_page - 1);
             e.Handled = true;
         }
-        else if (e.Key == Key.Enter && !searchFocused && _filtered.Count > 0)
+        else if (e.Key == Key.Enter && _filtered.Count > 0)
         {
+            // 搜索框有焦点时回车也要启动第一项：FocusSearch 让焦点永远在搜索框上，
+            // 以前的 !searchFocused 条件等于"回车永远不启动"——搜到应用按回车没反应。
             Launch(_filtered[0]);
             e.Handled = true;
         }
@@ -1434,17 +1514,42 @@ internal sealed class LaunchpadWindow : Window
 
     private void Launch(AppItem app)
     {
-        // 交给 Dock 处理：已运行 → 把窗口提到前台（最小化的做还原动画）；未运行 → 启动并在 Dock 上弹跳
+        // 交给 Dock 处理：已运行 → 把窗口提到前台（最小化的做还原动画）；未运行 → 启动并在 Dock 上弹跳。
+        // 返回 false = 确实没起来（比如 MSIX 包内相对路径起不来）：这时不能关启动台，
+        // 否则用户看到的就是"点了没反应"——图标闪一下留个反馈，让人知道点到了。
+        var ok = false;
         try
         {
-            _launch(app.Name, app.Exe, app.Path);
-            RunLog.AppendFly($"launchpad: launch {app.Name}");
+            ok = _launch(app.Name, app.Exe, app.Path);
         }
         catch (Exception ex)
         {
-            RunLog.AppendFly($"launchpad: start failed {app.Name} {ex.Message}");
+            RunLog.AppendFly($"launchpad: launch threw {app.Name} {ex.GetType().Name}: {ex.Message}");
         }
-        CloseAnimated();
+        RunLog.AppendFly($"launchpad: launch {app.Name} ok={ok}");
+        if (ok)
+        {
+            CloseAnimated();
+            return;
+        }
+        FlashIcon(app);
+    }
+
+    /// <summary>启动失败时让那个图标闪两下（不动 ScaleTransform，避免和悬停缩放打架）。</summary>
+    private void FlashIcon(AppItem app)
+    {
+        foreach (var (img, a) in _slots)
+        {
+            if (!ReferenceEquals(a, app)) continue;
+            var blink = new DoubleAnimationUsingKeyFrames { Duration = TimeSpan.FromMilliseconds(420) };
+            blink.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(0)));
+            blink.KeyFrames.Add(new LinearDoubleKeyFrame(0.25, KeyTime.FromPercent(0.25)));
+            blink.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(0.5)));
+            blink.KeyFrames.Add(new LinearDoubleKeyFrame(0.25, KeyTime.FromPercent(0.75)));
+            blink.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(1)));
+            img.BeginAnimation(OpacityProperty, blink);
+            return;
+        }
     }
 
     // ---------------- Win32 ----------------
