@@ -195,6 +195,21 @@ internal sealed class MenuBarWindow : Window
     Shapes.Path _btIcon = null!;
     Image _wifiIcon = null!;
 
+    // ---- 顶栏配色（跟 Dock 底座走）：底部模式下底色和 Dock 是同一套，
+    //      浅色底上白图标会糊成一片，所以图标/文字/分隔线也要跟着一起换 ----
+    /// <summary>当前图标主色：深色底 = W90（近白），浅色底 = IconDark（近黑）。</summary>
+    Brush _barIconBrush = W90;
+    /// <summary>WiFi 图标是位图，颜色变了必须重新生成，所以要把当前颜色记下来。</summary>
+    Color _wifiIconColor = WifiIconColor;
+    /// <summary>「桌面总览」线条图标：跟着配色重刷。</summary>
+    Shapes.Path? _overviewGlyph;
+    /// <summary>控制中心的药丸描边 / 实心圆点：跟着配色重刷。</summary>
+    Shapes.Path? _ccPill, _ccDots;
+    /// <summary>「后台应用」九宫格的 9 个实心点：跟着配色重刷。</summary>
+    readonly List<Border> _appsDots = new();
+    /// <summary>顶栏里任务栏和时钟之间的竖分隔线：深色底 12% 白，浅色底 12% 黑。</summary>
+    Border? _barSep;
+
     // 设置页可以单独显隐的顶栏项（键见 AppSettings.BarKeys）
     Border _appsItem = null!;
     /// <summary>顶栏右侧的「后台应用」九宫格按钮：面板要贴在它下面显示。</summary>
@@ -511,7 +526,7 @@ internal sealed class MenuBarWindow : Window
         };
         _imeGlyph = new TextBlock
         {
-            Text = "A", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = W90,
+            Text = "A", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = _barIconBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
@@ -524,25 +539,26 @@ internal sealed class MenuBarWindow : Window
 
         // 桌面总览：点开显示所有虚拟桌面（先试系统自带的任务视图 Win+Tab，打不开就用自带总览兜底）。
         // 位置按用户要求放在输入法右边（和原来"输入法左边"调换过来）。
-        _overviewItem = Item(Glyph(GDesktopOverview, 16, 1.4), OpenDesktopOverview, "桌面总览（所有虚拟桌面）");
+        _overviewGlyph = Glyph(GDesktopOverview, 16, 1.4, _barIconBrush);
+        _overviewItem = Item(_overviewGlyph, OpenDesktopOverview, "桌面总览（所有虚拟桌面）");
         _right.Children.Add(_overviewItem);
 
         // WiFi / 蓝牙 / 声音
-        _wifiIcon = WifiIconImage(0, 18, WifiIconColor);
+        _wifiIcon = WifiIconImage(0, 18, _wifiIconColor);
         _wifiItem = Item(_wifiIcon, () => Toggle(PanelKind.Wifi), "WiFi");
         _right.Children.Add(_wifiItem);
 
-        _btIcon = Glyph(GBluetooth, 15, 1.6);
+        _btIcon = Glyph(GBluetooth, 15, 1.6, _barIconBrush);
         _btItem = Item(_btIcon, () => Toggle(PanelKind.Bluetooth), "蓝牙");
         _right.Children.Add(_btItem);
 
-        _volIcon = Glyph(GVolMid, 15, 1.5);
+        _volIcon = Glyph(GVolMid, 15, 1.5, _barIconBrush);
         _volItem = Item(_volIcon, () => Toggle(PanelKind.Sound), "声音");
         _right.Children.Add(_volItem);
 
         // 任务栏临时开关：Dock 模式下任务栏默认藏起来，点一下把它请出来，再点收回去。
         // 只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在，不显示这个按钮）。
-        _taskbarGlyph = Glyph(GTaskbar, 16, 1.4);
+        _taskbarGlyph = Glyph(GTaskbar, 16, 1.4, _barIconBrush);
         _taskbarItem = Item(_taskbarGlyph, ToggleTaskbar, "任务栏（Dock 栏 / 原生任务栏切换）");
         _taskbarItem.MouseLeave += TaskbarLeave;
         _right.Children.Add(_taskbarItem);
@@ -555,7 +571,7 @@ internal sealed class MenuBarWindow : Window
         // 时间（macOS 新版：点时间开通知中心）
         _clock = new TextBlock
         {
-            FontSize = 12, Foreground = W90,
+            FontSize = 12, Foreground = _barIconBrush,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(4, 0, 0, 0),
         };
@@ -595,7 +611,8 @@ internal sealed class MenuBarWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var sep = new Border { Width = 1, Height = 13, Background = W12, Margin = new Thickness(2, 0, 4, 0) };
+        _barSep = new Border { Width = 1, Height = 13, Background = W12, Margin = new Thickness(2, 0, 4, 0) };
+        var sep = _barSep;
         var stack = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -766,7 +783,7 @@ internal sealed class MenuBarWindow : Window
         if (_taskbarItem == null || _taskbarGlyph == null) return;
         var on = Taskbar.IsVisible();
         _taskbarShown = on;
-        _taskbarGlyph.Stroke = on ? Accent : W90;
+        _taskbarGlyph.Stroke = on ? Accent : _barIconBrush;
         if (!_taskbarItem.IsMouseOver)
             _taskbarItem.Background = on ? TaskbarOnBg : Brushes.Transparent;
         // 控制中心里和「通知」并排的紧凑小条：文案跟着真实可见性走（面板关闭时字段指向旧卡，更新也不会有副作用）
@@ -818,6 +835,17 @@ internal sealed class MenuBarWindow : Window
     {
         try { ApplyBarVisibility(); }
         catch (Exception ex) { RunLog.AppendFly("menubar: apply bar visibility failed " + ex.Message); }
+
+        // 设置里改了底座背景（dark/light/graphite/图片）或透明度：底部模式的顶栏要立刻跟着重刷，
+        // 不然用户换完配色回到全屏，右下角还是旧颜色。宽度可能变（图标/分隔线没变时不会），重排一次。
+        try
+        {
+            if (!_bottomMode || !IsLoaded) return;
+            ApplyBarLook();
+            UpdateLayout();
+            AlignBar();
+        }
+        catch (Exception ex) { RunLog.AppendFly("menubar: bottom bar recolor failed " + ex.Message); }
     }
 
     /// <summary>
@@ -1093,7 +1121,7 @@ internal sealed class MenuBarWindow : Window
     void UpdateWifiVisuals()
     {
         if (_wifiIcon == null) return;
-        _wifiIcon.Source = WifiIcon.CreateImage(WifiIconLevel, WifiIconColor);
+        _wifiIcon.Source = WifiIcon.CreateImage(WifiIconLevel, _wifiIconColor);
     }
 
     /// <summary>该显示的信号值：连着用真实强度；开着但没连给 1 档；关掉就是 0。</summary>
@@ -3656,7 +3684,7 @@ internal sealed class MenuBarWindow : Window
         VerticalAlignment = VerticalAlignment.Center,
     };
 
-    static UIElement ControlCenterIcon()
+    UIElement ControlCenterIcon()
     {
         // 矢量精确绘制：两条药丸 + 各一个实心圆（比之前收小一档）
         var pills = new GeometryGroup();
@@ -3667,8 +3695,11 @@ internal sealed class MenuBarWindow : Window
         dots.Children.Add(new EllipseGeometry(new Point(4.4, 10.85), 1.55, 1.55));
 
         var g = new Grid { Width = 15, Height = 14 };
-        g.Children.Add(new Shapes.Path { Data = pills, Stroke = W90, StrokeThickness = 1.25, Fill = Brushes.Transparent });
-        g.Children.Add(new Shapes.Path { Data = dots, Fill = W90 });
+        // 两个 Path 都记下来：底部模式换成浅色底座时要改成近黑
+        _ccPill = new Shapes.Path { Data = pills, Stroke = _barIconBrush, StrokeThickness = 1.25, Fill = Brushes.Transparent };
+        _ccDots = new Shapes.Path { Data = dots, Fill = _barIconBrush };
+        g.Children.Add(_ccPill);
+        g.Children.Add(_ccDots);
         return g;
     }
 
@@ -4104,6 +4135,7 @@ internal sealed class MenuBarWindow : Window
         const double span = dot * 3 + gap * 2;
         var canvas = new Canvas { Width = box, Height = box, VerticalAlignment = VerticalAlignment.Center };
         var start = (box - span) / 2;
+        _appsDots.Clear();        // 重建时换一批引用（配色重刷要用）
         for (var r = 0; r < 3; r++)
         {
             for (var c = 0; c < 3; c++)
@@ -4112,8 +4144,9 @@ internal sealed class MenuBarWindow : Window
                 {
                     Width = dot, Height = dot,
                     CornerRadius = new CornerRadius(dot / 2),
-                    Background = W90,
+                    Background = _barIconBrush,
                 };
+                _appsDots.Add(d);
                 Canvas.SetLeft(d, start + c * (dot + gap));
                 Canvas.SetTop(d, start + r * (dot + gap));
                 canvas.Children.Add(d);
@@ -4810,6 +4843,8 @@ internal sealed class MenuBarWindow : Window
         SizeChanged -= OnBarSizeChanged;
         if (!_bottomMode)
         {
+            // 顶部：图标恢复原来的白色（底部可能是浅色底座，刚才换过色）
+            ApplyBarIcons(W90, WifiIconColor, W12);
             ApplyMode(_mode);
             ApplyBarVisibility();          // 顶部：按用户设置把图标放回来
             return;
@@ -4818,19 +4853,113 @@ internal sealed class MenuBarWindow : Window
         ApplyBarVisibility();
         SizeToContent = SizeToContent.Width;
         Height = 32;
-        _bar.Background = BottomBarBg;
-        _bar.BorderBrush = W12;
+        // 底色 = Dock 底座同一套配色（设置里的 dark / light / graphite / 自定义图片 + 透明度）。
+        // 以前这里是一块写死的深色，用户换浅色底座时右下角两条颜色对不上（12-05 要求改）。
+        _bar.Background = BuildBottomBarBrush(out var stroke, out var light);
+        _bar.BorderBrush = new SolidColorBrush(stroke);
         _bar.BorderThickness = new Thickness(1);
         // 圆角和 Dock 底座一致（18），两个条并排才像一套东西
         _bar.CornerRadius = new CornerRadius(18);
         _bar.Padding = new Thickness(6, 0, 6, 0);
-        _bar.Effect = new DropShadowEffect { BlurRadius = 26, ShadowDepth = 6, Direction = 270, Opacity = 0.42, Color = Colors.Black };
+        _bar.Effect = new DropShadowEffect
+        {
+            BlurRadius = 26, ShadowDepth = 6, Direction = 270,
+            Opacity = light ? 0.30 : 0.42,          // 浅色条压在亮画面上，阴影要更淡
+            Color = Colors.Black,
+        };
         _stack.Effect = null;
+        // 浅色底座上白图标等于没有：线条 / 文字 / 实心点 / 分隔线 / WiFi 位图全换近黑
+        ApplyBarIcons(light ? IconDark : W90, light ? IconDarkColor : WifiIconColor, light ? SeparatorDark : W12);
         SizeChanged += OnBarSizeChanged;
     }
 
-    /// <summary>底部模式专用底色：比顶部胶囊更实一点（压在全屏画面上要保证可读）。</summary>
-    static readonly Brush BottomBarBg = Frozen(0xD9, 0x1C, 0x1C, 0x22);
+    /// <summary>
+    /// 底部模式的背景笔刷：直接套 Dock 底座那套配色 —— 两条并排在右下角，颜色必须是同一套。
+    /// <paramref name="light"/> 回传"这是浅色底吗"，浅色底必须配深色图标。
+    /// 自定义图片走 DrawingBrush（图 + 黑色遮罩，和 Dock 的 ApplyBarImage 一个思路）；
+    /// 顶栏宽度随时钟文本变化，所以不预烘位图，交给 Brush 自己拉伸。
+    /// </summary>
+    Brush BuildBottomBarBrush(out Color stroke, out bool light)
+    {
+        var cfg = AppSettings.Current;
+        var opacity = Math.Clamp(cfg.BarOpacity, 0.55, 1.0);
+        byte A(byte a) => (byte)Math.Round(a * opacity);
+        light = false;
+
+        if (cfg.HasImage)
+        {
+            try
+            {
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;    // 读完就放开文件：用户换图/删图不受影响
+                bmp.UriSource = new Uri(cfg.BarImage);
+                bmp.EndInit();
+                bmp.Freeze();
+
+                // 先铺一块深色（图有透明区域时不能漏出桌面），再盖图，图组自身的 Opacity 当遮罩用
+                var drawing = new DrawingGroup();
+                drawing.Children.Add(new GeometryDrawing(
+                    new SolidColorBrush(Color.FromArgb(A(0xFF), 0x18, 0x18, 0x1D)), null,
+                    new RectangleGeometry(new Rect(0, 0, 1, 1))));
+                var pic = new DrawingGroup { Opacity = 1 - Math.Clamp(cfg.BarImageDim, 0, 0.85) };
+                pic.Children.Add(new ImageDrawing(bmp, new Rect(0, 0, 1, 1)));
+                drawing.Children.Add(pic);
+                drawing.Freeze();
+
+                stroke = Color.FromArgb(A(0x3D), 0xFF, 0xFF, 0xFF);
+                var imgBrush = new DrawingBrush(drawing)
+                {
+                    Stretch = Stretch.UniformToFill,
+                    AlignmentX = AlignmentX.Center,
+                    AlignmentY = AlignmentY.Center,
+                };
+                imgBrush.Freeze();
+                return imgBrush;
+            }
+            catch
+            {
+                // 图读不出来：退回深色渐变，不能留一条空条（和 Dock 的退路一致）
+            }
+        }
+
+        // 色值只有一份：DockWindow.BarColors（用户选的 dark / light / graphite）
+        var (top, bottom, strokeColor) = DockWindow.BarColors(cfg);
+        light = cfg.BarStyle == "light";
+        stroke = Color.FromArgb(A(strokeColor.A), strokeColor.R, strokeColor.G, strokeColor.B);
+        var brush = new LinearGradientBrush(
+            Color.FromArgb(A(top.A), top.R, top.G, top.B),
+            Color.FromArgb(A(bottom.A), bottom.R, bottom.G, bottom.B), 90);
+        brush.Freeze();
+        return brush;
+    }
+
+    /// <summary>浅色底座上的图标色：和 Dock 浅色底座的运行指示点同源（近黑，不刺眼）。</summary>
+    static readonly Brush IconDark = Frozen(0xE6, 0x1D, 0x1D, 0x1F);
+    static readonly Color IconDarkColor = Color.FromArgb(0xE6, 0x1D, 0x1D, 0x1F);
+    /// <summary>浅色底座上的分隔线：12% 黑（深色底座是 12% 白）。</summary>
+    static readonly Brush SeparatorDark = Frozen(0x24, 0x00, 0x00, 0x00);
+
+    /// <summary>
+    /// 把顶栏图标换成指定配色：线条图标 / 图标文字 / 实心点 / 分隔线 / WiFi 位图 / 任务栏开关一起换。
+    /// 深色底座用近白（W90），浅色底座用近黑（IconDark）。通知蓝点这类强调色不动。
+    /// </summary>
+    void ApplyBarIcons(Brush primary, Color wifiColor, Brush separator)
+    {
+        _barIconBrush = primary;
+        _wifiIconColor = wifiColor;
+        if (_clock != null) _clock.Foreground = primary;
+        if (_imeGlyph != null) _imeGlyph.Foreground = primary;
+        if (_btIcon != null) _btIcon.Stroke = primary;
+        if (_volIcon != null) _volIcon.Stroke = primary;
+        if (_overviewGlyph != null) _overviewGlyph.Stroke = primary;
+        if (_ccPill != null) _ccPill.Stroke = primary;
+        if (_ccDots != null) _ccDots.Fill = primary;
+        foreach (var d in _appsDots) d.Background = primary;
+        if (_barSep != null) _barSep.Background = separator;
+        if (_wifiIcon != null) _wifiIcon.Source = WifiIcon.CreateImage(WifiIconLevel, wifiColor);
+        UpdateTaskbarToggle();      // 任务栏开着 = 强调蓝、关着 = 主色，要用新主色重刷一次
+    }
 
     /// <summary>屏幕尺寸必须用物理像素 ÷ DPI：AppBar 注册后 SystemParameters 会跟着工作区变。</summary>
     double ScreenDpiScale => GlassCapture.DpiScale(this);

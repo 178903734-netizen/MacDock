@@ -2576,8 +2576,12 @@ public partial class DockWindow : Window
         }
     }
 
-    /// <summary>底座配色（预设三套），返回 渐变上/下 + 描边。</summary>
-    private static (Color Top, Color Bottom, Color Stroke) BarColors(AppSettings cfg)
+    /// <summary>
+    /// 底座配色（预设三套），返回 渐变上/下 + 描边。
+    /// **顶栏底部模式复用这一套**（MenuBarPreview.BuildBottomBarBrush）：顶栏在右下角和 Dock 并排，
+    /// 两处各写一份配色迟早会不一样，所以色值只在这里定义一次。
+    /// </summary>
+    internal static (Color Top, Color Bottom, Color Stroke) BarColors(AppSettings cfg)
     {
         return cfg.BarStyle switch
         {

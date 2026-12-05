@@ -148,6 +148,8 @@ float4 PSMain(VSOut i) : SV_Target
 
         // 松手归位（旧位置 → 新槽位，200ms ease-out）
         public double SettleFrom = double.NaN, SettleStart = -1;
+        /// <summary>松手瞬间被拖图标的上浮量(px，负=向上) / 放大倍数：和 SettleFrom 一起收回去，别瞬间弹回。</summary>
+        public double SettleLift, SettleScale = 1;
         public const double SettleDurMs = 200;
         public bool SettleActive => !double.IsNaN(SettleFrom);
 
@@ -161,11 +163,18 @@ float4 PSMain(VSOut i) : SV_Target
     }
 
     // ---- 拖拽输入（UI 线程写，渲染线程读）----
-    private readonly object _dragLock = new();
+    // 和场景共用 _sceneLock：松手时"关拖拽态"必须和"换新场景"在同一个临界区里完成，
+    // 否则渲染线程会抢出一帧「拖拽已关、场景还是旧的」—— 那一帧里让位偏移全部归零，
+    // 图标瞬间弹回原槽再滑出来，就是用户看到的"松手闪跳一下"。
     private bool _dragActive;
     private double _dragX;
     private bool _dragOut;
     private int _dragIndex = -1;
+
+    // ---- 松手原子提交（UI 线程写，渲染线程读）----
+    private bool _dropArmed;
+    private int _dropIndex = -1;
+    private double _dropX, _dropLift, _dropScale = 1;
 
     // ---- 废纸篓动画（UI 触发写、渲染线程读，共用 _trashLock）----
     private readonly object _trashLock = new();
@@ -501,7 +510,37 @@ float4 PSMain(VSOut i) : SV_Target
     {
         lock (_sceneLock)
         {
-            if (_settleArmed && _settleCapture == null)
+            if (_dropArmed)
+            {
+                // 拖拽松手：**关拖拽态 + 抓快照 + 换场景在同一个锁里做完**（见 ArmDrop 的说明）。
+                // 别的图标在让位动画里已经滑开了，这里直接把起点钉在"当前视觉位置"，
+                // 新场景一到位就从那里滑进新槽位 —— 中间不会有一帧"弹回原位"的画面。
+                _settleCapture = new Dictionary<int, double>();
+                var off = State.Offsets;
+                var items = _scene.Items;
+                for (var i = 0; i < items.Length && i < off.Length; i++)
+                    _settleCapture[items[i].Key] = items[i].BaseCenterPx + off[i];
+                if (_dropIndex >= 0 && _dropIndex < items.Length)
+                {
+                    // 被拖的那个：起点 = 松手位置（跟着光标），不是它的原槽位
+                    _settleCapture[items[_dropIndex].Key] = _dropX;
+                    _settleDragKey = items[_dropIndex].Key;
+                    _settleLift = _dropLift;
+                    _settleScale = _dropScale;
+                }
+                else
+                {
+                    _settleDragKey = int.MinValue;
+                    _settleLift = 0;
+                    _settleScale = 1;
+                }
+                _dropArmed = false;
+                _dropIndex = -1;
+                _dragActive = false;      // 和换场景同一个临界区：渲染线程看不到"关了拖拽但还是旧场景"
+                _dragIndex = -1;
+                _dragOut = false;
+            }
+            else if (_settleArmed && _settleCapture == null)
             {
                 // 松手归位：抓当前视觉中心（含波浪偏移），新场景到位后从这里滑过去
                 _settleCapture = new Dictionary<int, double>();
@@ -522,6 +561,33 @@ float4 PSMain(VSOut i) : SV_Target
     {
         _settleArmed = true;
     }
+
+    /// <summary>
+    /// 拖拽松手：把"关拖拽态 + 抓归位快照 + 钉住松手位置"**挂起**，等下一次 UpdateScene 在同一个锁里一起完成。
+    ///
+    /// 为什么必须挂起而不是当场做完：松手后 UI 线程还要重排 _entries 再推新场景。
+    /// 如果这里当场关掉拖拽态，渲染线程会抢先出一帧「拖拽已关、场景还是旧的」——
+    /// 那一帧里所有让位偏移归零，别的图标瞬间弹回原槽，下一帧才从快照滑出去，
+    /// 视觉上就是"闪跳一下再替换"（用户 12-05 反馈）。
+    /// 挂起后关拖拽态和换场景原子发生：让位动画里别的图标已经滑开了，松手直接落进去，中间没有回弹帧。
+    ///
+    /// dragIndex / dragXPx：被拖图标的序号和它松手时的视觉中心（窗口 px）。
+    /// liftPx / scale：松手瞬间的上浮量(px，负=向上) 和放大倍数，归位时一起平滑收掉。
+    /// </summary>
+    public void ArmDrop(int dragIndex, double dragXPx, double liftPx, double scale)
+    {
+        lock (_sceneLock)
+        {
+            _dropArmed = true;
+            _dropIndex = dragIndex;
+            _dropX = dragXPx;
+            _dropLift = liftPx;
+            _dropScale = scale;
+        }
+    }
+
+    private int _settleDragKey = int.MinValue;
+    private double _settleLift, _settleScale = 1;
 
     /// <summary>上传/替换一张纹理（key>=1000 视为图标私有，重建时统一清理）。同 key 重复上传=换内容。</summary>
     public void UploadTexture(int key, BitmapSource source)
@@ -614,7 +680,7 @@ float4 PSMain(VSOut i) : SV_Target
 
     public void UpdateDrag(bool active, double xPx, bool outZone, int index)
     {
-        lock (_dragLock)
+        lock (_sceneLock)
         {
             _dragActive = active;
             _dragX = xPx;
@@ -841,9 +907,23 @@ float4 PSMain(VSOut i) : SV_Target
     private void RenderFrameOnce(Stopwatch sw, ref double last)
     {
         var frameEnter = sw.Elapsed.TotalSeconds;
-        var scene = _scene;
-        var sceneDirty = _sceneDirty;
-        if (sceneDirty) _sceneDirty = false;
+
+        // 场景和拖拽态必须在**同一个锁里一起读**：松手时"关拖拽态"和"换新场景"是原子提交的
+        // （见 UpdateScene / ArmDrop）。分两次读的话，可能读到「新场景 + 拖拽态还是 true」或
+        // 「旧场景 + 拖拽态已 false」—— 后者就是让位偏移全部归零的那一帧，图标会闪跳一下。
+        bool dragActive; double dragX = 0, dragOutAlpha = 1, dragScale = 1; int dragIndex = -1;
+        DockScene scene; bool sceneDirty;
+        lock (_sceneLock)
+        {
+            scene = _scene;
+            sceneDirty = _sceneDirty;
+            if (sceneDirty) _sceneDirty = false;
+            dragActive = _dragActive && scene.Items.Length > 0 && _dragIndex >= 0;
+            dragX = _dragX;
+            dragIndex = _dragIndex;
+            if (dragActive && _dragOut) { dragOutAlpha = 0.62; dragScale = 0.82; }
+            else if (dragActive) dragScale = 1.14;
+        }
 
         SyncWindowToHost(force: false);
         if (!_hostVisible)
@@ -871,19 +951,7 @@ float4 PSMain(VSOut i) : SV_Target
                              $"prevFrame={_prevFrameMs:0.0}ms prevLock={_prevLockMs:0.0}ms prevDraw={_prevDrawMs:0.0}ms " +
                              $"prevDrew={_prevDrew} lost={(gap * 1000 - _prevFrameMs):0.0}ms " +
                              $"mouse={(_mouseX?.ToString("0.0") ?? "null")} pin={(_pinX?.ToString("0.0") ?? "null")} " +
-                             $"gc0={GC.CollectionCount(0) - _gc0Mark} drag={_dragActive}");
-        }
-
-        bool dragActive;
-        double dragX = 0, dragOutAlpha = 1, dragScale = 1;
-        int dragIndex = -1;
-        lock (_dragLock)
-        {
-            dragActive = _dragActive && scene.Items.Length > 0 && _dragIndex >= 0;
-            dragX = _dragX;
-            dragIndex = _dragIndex;
-            if (dragActive && _dragOut) { dragOutAlpha = 0.62; dragScale = 0.82; }
-            else if (dragActive) dragScale = 1.14;
+                             $"gc0={GC.CollectionCount(0) - _gc0Mark} drag={dragActive}");
         }
 
         var ms = _clock.Elapsed.TotalMilliseconds;
@@ -892,18 +960,35 @@ float4 PSMain(VSOut i) : SV_Target
         if (sceneDirty)
         {
             Dictionary<int, double>? cap = null;
+            int capDragKey; double capLift, capScale;
             lock (_sceneLock)
             {
+                // 快照和它的参数必须一起读：UI 线程在 UpdateScene 里是一起写的，分开读会配错对
                 if (_settleCapture != null) { cap = _settleCapture; _settleCapture = null; }
+                capDragKey = _settleDragKey;
+                capLift = _settleLift;
+                capScale = _settleScale;
+                _settleDragKey = int.MinValue;
             }
             if (cap != null)
+            {
                 foreach (var item in scene.Items)
-                    if (cap.TryGetValue(item.Key, out var oldCx) && Math.Abs(oldCx - item.BaseCenterPx) > 0.5)
-                    {
-                        var srt = Rt(item.Key);
-                        srt.SettleFrom = oldCx;
-                        srt.SettleStart = ms;
-                    }
+                {
+                    var isDragged = item.Key == capDragKey;
+                    if (!cap.TryGetValue(item.Key, out var oldCx)) continue;
+                    // 被拖的那个：即使新旧位置几乎重合也要走归位 —— 它的上浮和放大要平滑收掉
+                    if (!isDragged && Math.Abs(oldCx - item.BaseCenterPx) <= 0.5) continue;
+                    var srt = Rt(item.Key);
+                    srt.SettleFrom = oldCx;
+                    srt.SettleStart = ms;
+                    srt.SettleLift = isDragged ? capLift : 0;
+                    srt.SettleScale = isDragged ? capScale : 1;
+                    // 拖拽让位弹簧的残留值必须清掉：归位动画已经从快照起步了，
+                    // 下次再拖拽时不能让弹簧从上次的中间值接着算。
+                    srt.DragShift = 0;
+                    srt.DragShiftVel = 0;
+                }
+            }
         }
 
         // ---- 波浪（和旧 ApplyWave/OnFrame 完全同一套弹簧与钟形曲线）----
@@ -957,7 +1042,12 @@ float4 PSMain(VSOut i) : SV_Target
         var scales = ReferenceEquals(offsets, _offA) ? _sclA : _sclB;
 
         // 拖拽的目标插入位（和旧 ApplyDragLayout 同一规则：跳过 0 号启动台与废纸篓）
-        int dragTarget = 0;
+        //
+        // 语义是「光标右边还剩几个可移动图标」，从 1 起步：0 号启动台虽然不参与比较，但它占着 0 号槽，
+        // 所以光标左边有 0 个可移动图标时插入位是 1（紧跟启动台），不是 0。
+        // 以前从 0 起步，导致落点整体偏左一个槽 —— 拖到 C 和 E 之间会落在 B 和 C 之间（用户 12-05 反馈）。
+        // UI 侧 ComputeDropIndex 用的是同一套规则，两边必须一致，否则"让出来的空位"和"松手落点"对不上。
+        int dragTarget = 1;
         if (dragActive)
         {
             for (var i = 1; i < n; i++)
@@ -1014,14 +1104,22 @@ float4 PSMain(VSOut i) : SV_Target
                 offset = amp * BellIntegral(u, radius);
             }
 
-            // 松手归位：从"旧视觉位置"滑到新槽位（200ms ease-out）
+            // 松手归位：从"松手位置"滑到新槽位（200ms ease-out）；上浮和放大一起平滑收掉
             if (rt.SettleActive)
             {
                 var st = (ms - rt.SettleStart) / ItemRuntime.SettleDurMs;
-                if (st >= 1) rt.SettleFrom = double.NaN;
+                if (st >= 1)
+                {
+                    rt.SettleFrom = double.NaN;
+                    rt.SettleLift = 0;
+                    rt.SettleScale = 1;
+                }
                 else
                 {
-                    offset += (rt.SettleFrom - item.BaseCenterPx) * (1 - EaseOutQuad(Math.Max(0, st)));
+                    var k = 1 - EaseOutQuad(Math.Max(0, st));
+                    offset += (rt.SettleFrom - item.BaseCenterPx) * k;
+                    yOff += rt.SettleLift * k;
+                    scale *= 1 + (rt.SettleScale - 1) * k;
                     anyAnim = true;
                 }
             }
