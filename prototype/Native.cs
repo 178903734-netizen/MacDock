@@ -677,6 +677,17 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out POINT pt);
 
+    /// <summary>鼠标左键虚拟键码（配合 GetAsyncKeyState 判断"左键现在是不是真的按着"）。</summary>
+    public const int VK_LBUTTON = 0x01;
+
+    /// <summary>
+    /// 异步读取按键状态：最高位（0x8000）= 当前正被按下。
+    /// 拖拽卡死兜底要用：WPF 的 MouseUp 可能永远收不到（鼠标捕获被系统抢走），
+    /// 只有这个能反映"用户其实早就松手了"。
+    /// </summary>
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
     public const uint SPI_SETWORKAREA = 0x002F;
     public const uint SPIF_SENDCHANGE = 0x0002;
 

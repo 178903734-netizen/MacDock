@@ -110,8 +110,27 @@ internal sealed class MenuBarWindow : Window
     /// <summary>上面那句结果是成功还是失败（决定提示卡的颜色）。</summary>
     bool _btHintOk = true;
     List<SystemState.AudioDevice> _audioDevices = new();
-    /// <summary>全屏或最大化应用在前面时顶栏让开，鼠标移到屏幕顶边再滑出来。</summary>
-    bool _hiddenForFullscreen;
+    /// <summary>
+    /// 全屏 / 最大化应用把顶栏那条位置压住时，顶栏**不消失**，改停到屏幕右下角
+    /// （用户 12-05 要求：上面隐藏、下面从底下冒出来）。true = 现在停在底部。
+    /// </summary>
+    bool _bottomMode;
+    /// <summary>最新一次轮询得出的目标位置（true = 该在底部）。过渡动画播完才真正切状态。</summary>
+    bool _wantBottom;
+    /// <summary>顶部 ↔ 底部的两段过渡动画正在播：这段时间不要再发起新的过渡。</summary>
+    bool _barBusy;
+    /// <summary>底部模式正在跟随 Dock 平滑移动（与两段过渡分开，避免互相打断）。</summary>
+    bool _barFollowBusy;
+    /// <summary>自测强制模式（--menubar bottom / top）：非 null 时全屏轮询不再干预。</summary>
+    string? _forceMode;
+    /// <summary>底部模式下已滑出屏幕底边（真全屏时跟 Dock 一起躲）。</summary>
+    bool _parkedBottom;
+    /// <summary>真全屏下鼠标碰右下角把顶栏唤出来了。</summary>
+    bool _revealedBottom;
+    /// <summary>底部"滑出/滑回"动画正在播。</summary>
+    bool _barParkBusy;
+    /// <summary>跟随动画的令牌：每次发起新过渡就 +1，旧定时器发现自己过期就自己停。</summary>
+    int _followToken;
     /// <summary>输入法采样器：在无窗口的后台线程上读 TSF（见 ImeSampler 注释）。</summary>
     readonly ImeSampler _sampler = new();
     readonly List<NotifGroup> _notifs = new();
@@ -218,8 +237,7 @@ internal sealed class MenuBarWindow : Window
     const int WM_INPUTLANGCHANGE = 0x0051;
 
     public MenuBarWindow(string? autoPanel = null)
-    {
-        WindowStyle = WindowStyle.None;
+    {        WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
         Topmost = true;
@@ -279,12 +297,40 @@ internal sealed class MenuBarWindow : Window
         timer.Start();
         UpdateClock();
 
-        // 全屏 / 最大化应用在前面时顶栏让开：250ms 一查。原来 1500ms 一查，
-        // 全屏或最大化之后最长要等 1.5 秒才让开 —— 那段时间时钟正好压在窗口的「— ▢ ✕」上（用户截图就是这样）。
-        // 让开之后鼠标移到屏幕顶边会滑出来，离开顶部再缩回去。
+        // 全屏 / 最大化应用把顶栏那条位置压住时，顶栏让到屏幕右下角：250ms 一查。
+        // 原来 1500ms 一查，全屏或最大化之后最长要等 1.5 秒才让开 —— 那段时间时钟正好压在
+        // 窗口的「— ▢ ✕」上（用户截图就是这样）。
         var fsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         fsTimer.Tick += (_, _) => UpdateFullscreenHide();
         fsTimer.Start();
+
+        // 自测：--menubar bottom 强制顶栏停到底部（不用真开全屏应用就能看动画和排版），
+        //       --menubar top 强制回顶部。
+        //       --menubar bottom-cc / bottom-nc / bottom-apps … = 强制底部 + 立刻打开对应面板
+        //       （验证面板是不是从顶栏上沿往上展开）。
+        var force = autoPanel?.StartsWith("bottom", StringComparison.Ordinal) == true ? "bottom"
+                  : autoPanel == "top" ? "top" : null;
+        if (force != null)
+        {
+            _forceMode = force;
+            fsTimer.Stop();                     // 强制期间不让全屏轮询把顶栏拉走
+            var openPanel = autoPanel!.Length > "bottom".Length ? autoPanel["bottom-".Length..] : null;
+            // 必须等 Loaded：窗口真正显示、布局定型后 ActualWidth 才是对的，
+            // 否则落点会按 0 宽度算，直接飞出屏幕。
+            Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _wantBottom = _forceMode == "bottom";
+                RunLog.AppendFly($"menubar: force mode={_forceMode} bottom={_bottomMode}");
+                if (_bottomMode != _wantBottom) StartBarTransition(_wantBottom);
+                // 等过渡动画播完（约 400ms）再开面板，否则面板会跟着顶栏一起滑
+                if (!string.IsNullOrEmpty(openPanel))
+                {
+                    var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+                    t.Tick += (_, _) => { t.Stop(); OpenByName(openPanel!); };
+                    t.Start();
+                }
+            }), DispatcherPriority.ApplicationIdle);
+        }
 
         // 输入法：读取全部放到后台线程（见 ImeSampler 的注释 —— 在 UI 线程读只会拿到自己那份旧值，
         // 这就是"前几次能变、到文本框里打字后就不变了"的根因）。UI 线程只负责画，120ms 一跳保证跟手。
@@ -342,7 +388,8 @@ internal sealed class MenuBarWindow : Window
                              $"hwnd={new System.Windows.Interop.WindowInteropHelper(this).Handle} screen={SystemParameters.PrimaryScreenWidth}x{SystemParameters.PrimaryScreenHeight}");
             // 布局定型后把每项的屏幕坐标写进日志（自检/自动化点顶栏图标要用）
             Dispatcher.BeginInvoke(new Action(LogBarLayout), DispatcherPriority.ApplicationIdle);
-            if (!string.IsNullOrEmpty(autoPanel))
+            // bottom / top / bottom-xxx 是自测强制模式，不是面板名
+            if (!string.IsNullOrEmpty(autoPanel) && !autoPanel.StartsWith("bottom", StringComparison.Ordinal) && autoPanel != "top")
                 Dispatcher.BeginInvoke(new Action(() => OpenByName(autoPanel!)), DispatcherPriority.ApplicationIdle);
         };
     }
@@ -607,6 +654,13 @@ internal sealed class MenuBarWindow : Window
     void ApplyMode(BarMode mode)
     {
         _mode = mode;
+        // 底部模式（顶栏让到右下角）下用户右键改形态：只记下来，回顶部才套用；
+        // 底部一律是胶囊外观（ApplyBarLook），这里不能把窗口拉回顶部。
+        if (_bottomMode)
+        {
+            ApplyBarLook();
+            return;
+        }
         SizeChanged -= OnBarSizeChanged;
 
         switch (mode)
@@ -663,11 +717,37 @@ internal sealed class MenuBarWindow : Window
 
     void OnBarSizeChanged(object? sender, SizeChangedEventArgs e) => AlignBar();
 
+    /// <summary>
+    /// 宽度变了之后重新贴边：顶部模式贴右上角，底部模式贴右下角（并避开 Dock）。
+    /// 过渡动画进行中不碰位置（否则和动画抢 Top/Left）。
+    /// </summary>
     void AlignBar()
     {
-        if (_mode == BarMode.FullBar) return;
+        if (_barBusy || _barFollowBusy || _barParkBusy) return;
+        if (_bottomMode)
+        {
+            // 真全屏下已经滑出屏幕（parked）：位置由 SlideBarToBottom 管，别拉回来
+            if (_parkedBottom) return;
+            ComputeBottomTarget(out var bl, out var bt);
+            Left = bl;
+            Top = bt;
+            return;
+        }
+        AlignBarToTop();
+    }
+
+    /// <summary>顶部形态的贴边：FullBar 通栏不动，Plain/Capsule 贴右上角。</summary>
+    void AlignBarToTop()
+    {
+        if (_mode == BarMode.FullBar)
+        {
+            Left = 0;
+            Top = 0;
+            return;
+        }
         var gap = _mode == BarMode.Capsule ? 12 : 10;
         Left = SystemParameters.PrimaryScreenWidth - ActualWidth - gap;
+        Top = _mode == BarMode.Capsule ? 8 : 6;
     }
 
     void ToggleTaskbar()
@@ -721,6 +801,9 @@ internal sealed class MenuBarWindow : Window
             if (item == null) continue;
             var show = cfg.BarShown(key);
             if (key == "taskbar" && !dockRunning) show = false;
+            // 底部模式（顶栏让到右下角、和 Dock 同一行）：砍掉后台应用那排小图标，
+            // 给 Dock 让出宽度（用户 12-05 选的方案）。九宫格按钮不在 _toggleItems 里，照样能开面板。
+            if (key == "apps" && _bottomMode) show = false;
             item.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
         // 宽度是 SizeToContent：显隐之后要重新贴右边，顺便把新坐标写日志（自检要点顶栏图标）
@@ -1529,8 +1612,43 @@ internal sealed class MenuBarWindow : Window
 
         var right = _mode switch { BarMode.Capsule => 12.0, BarMode.Plain => 10.0, _ => 10.0 };
         var top = _mode switch { BarMode.Capsule => 8 + 30 + 6.0, BarMode.Plain => 6 + 28 + 6.0, _ => 28 + 6.0 };
+        // 底部模式：面板从顶栏**上沿往上**展开（底边贴顶栏），动画方向也跟着反过来
+        if (_bottomMode)
+        {
+            var barTop = Top;                                    // 顶栏窗口顶边（DIP）
+            var (bx, by) = PanelOriginBottom(kind, width, barTop);
+            panel.ShowAt(bx, by, fromBottom: true);
+            return;
+        }
         var (px, py) = PanelOrigin(kind, width, right, top);
         panel.ShowAt(px, py);
+    }
+
+    /// <summary>
+    /// 底部模式下面板的落点（DIP，**左上角**）：面板底边贴在顶栏上沿上方 8px，
+    /// 水平方向贴屏幕右边（和顶栏右边缘对齐）；「后台应用」仍然以九宫格按钮为锚，水平居中于按钮。
+    /// 面板高度由 PopupPanel 自己量（它要按可用高度决定要不要出滚动条），
+    /// 所以这里返回的是「面板底边」而不是顶边 —— ShowAt(fromBottom) 会把底边对齐到这个 y。
+    /// </summary>
+    (double X, double BottomY) PanelOriginBottom(PanelKind kind, double width, double barTop)
+    {
+        var gap = 12.0;
+        var x = ScreenWidthDip - width - gap;
+        if (kind == PanelKind.Apps && _appsPanelButton is { IsLoaded: true } btn)
+        {
+            try
+            {
+                var dpi = PresentationSource.FromVisual(btn)?.CompositionTarget?.TransformToDevice.M11 ?? 1;
+                if (dpi <= 0) dpi = 1;
+                var tl = btn.PointToScreen(new Point(0, 0));
+                var br = btn.PointToScreen(new Point(btn.ActualWidth, 0));
+                var center = (tl.X + br.X) / 2 / dpi;
+                x = center - width / 2;
+            }
+            catch { /* 取不到屏幕坐标就退回默认位置 */ }
+        }
+        x = Math.Max(8, Math.Min(x, ScreenWidthDip - width - 8));
+        return (x, barTop - 8);
     }
 
     /// <summary>
@@ -1585,8 +1703,12 @@ internal sealed class MenuBarWindow : Window
     /// <summary>通知多时面板不会超出屏幕：内部滚动，滚轮 / 细滚动条 / 拖动都能用。</summary>
     UIElement WrapScroll(UIElement content, double cap = double.MaxValue)
     {
-        // 132 = 顶部让开菜单栏 + 面板自身 padding(22) + 阴影圈(36) + 底部边距
-        var maxH = Math.Min(cap, Math.Max(240, SystemParameters.PrimaryScreenHeight - 148));
+        // 顶部模式：132 = 顶部让开菜单栏 + 面板自身 padding(22) + 阴影圈(36) + 底部边距
+        // 底部模式：面板往上长，可用高度 = 顶栏上沿再往上到屏幕顶（留 8px 边距）
+        var room = _bottomMode
+            ? Math.Max(240, Top - 8 - 36)
+            : Math.Max(240, SystemParameters.PrimaryScreenHeight - 148);
+        var maxH = Math.Min(cap, room);
         var scroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -1627,6 +1749,9 @@ internal sealed class MenuBarWindow : Window
             PanelKind.Wifi => BuildWifiPanel(),
             _ => BuildAppsPanel(),
         }, CapFor(_panelKind)));
+        // 底部模式：内容重建后高度会变（展开分组/通知增减），底边要重新贴回顶栏上沿，
+        // 否则面板会往下长、盖住顶栏。顶部模式不用管（顶边固定，往下长就行）。
+        if (_bottomMode) _panel.ReanchorBottom(Top - 8);
     }
 
     // 示例通知已移除：包标识 + 授权都通了，真实通知能直接读（日志 platform=31）。
@@ -3324,6 +3449,20 @@ internal sealed class MenuBarWindow : Window
     }
 
     /// <summary>
+    /// 拿不到真实光标时，菜单该弹在哪（物理像素）：跟着顶栏走 ——
+    /// 顶栏在顶部就弹右上角，顶栏让到底部就弹右下角（否则菜单会孤零零飘在屏幕顶上）。
+    /// </summary>
+    (int X, int Y) FallbackMenuPoint()
+    {
+        var dpi = ScreenDpiScale;
+        var x = (int)Math.Round(Native.GetSystemMetrics(Native.SM_CXSCREEN) - 60 * dpi);
+        var y = _bottomMode
+            ? (int)Math.Round((Top + Height / 2) * dpi)
+            : (int)Math.Round(40 * dpi);
+        return (x, y);
+    }
+
+    /// <summary>
     /// 运行中应用的右键菜单。
     /// 第一优先：这个程序在系统托盘里有图标 → 直接转发右键，让**它自己**弹出自己的菜单
     ///          （微信/QQ/OneDrive 都是这样，和右下角托盘右键完全一致）。
@@ -3334,7 +3473,7 @@ internal sealed class MenuBarWindow : Window
     async void ShowAppContextMenu((string Name, string Exe, IntPtr Hwnd) app, (int X, int Y) at)
     {
         if (at.X == 0 && at.Y == 0)
-            at = ((int)Math.Round(SystemParameters.PrimaryScreenWidth) - 60, 40);
+            at = FallbackMenuPoint();
 
         Native.GetWindowThreadProcessId(app.Hwnd, out var pid);
         var tray = _trays.FirstOrDefault(t => t.Pid == pid)
@@ -4113,9 +4252,8 @@ internal sealed class MenuBarWindow : Window
         var (x, y) = at ?? (0, 0);
         if (rightClick && (x == 0 && y == 0))
         {
-            // 没有可用坐标时退到屏幕右上角，至少不会把菜单弹到 (0,0)
-            x = (int)Math.Round(SystemParameters.PrimaryScreenWidth) - 60;
-            y = 40;
+            // 没有可用坐标时退到顶栏所在的那个角，至少不会把菜单弹到 (0,0)
+            (x, y) = FallbackMenuPoint();
         }
         if (rightClick)
         {
@@ -4300,19 +4438,20 @@ internal sealed class MenuBarWindow : Window
         expire.Start();
     }
 
-    // ================= 全屏 / 最大化：顶栏让开 =================
+    // ================= 全屏 / 最大化：顶栏让到底部右下角 =================
 
     /// <summary>
-    /// 前台是「真全屏」或「最大化」应用时把顶栏收起来（用户要求：全屏时隐藏，最大化时也别挡着
-    /// 窗口右上角的「— ▢ ✕」）。
-    /// 用户明确要求：全屏/最大化期间鼠标滑到屏幕顶边也不要再弹出来——以前这里有个"贴顶显现"，
-    /// 全屏看视频时往下拖动鼠标就会把顶栏拽出来盖住画面，所以直接去掉这条热区。
-    /// 再加上（用户 12-01 反馈）：全屏应用还在时点 Dock 打开别的窗口，前台变成了那个新窗口，
-    /// 只按前台判断顶栏就又冒出来压在全屏画面上 —— 所以顶栏自己那条位置也要查一遍。
+    /// 全屏 / 最大化应用把顶栏那条位置压住时，顶栏**不消失**，改停到屏幕右下角
+    /// （用户 12-05 要求：上面隐藏、下面从底下冒出来，动画要丝滑）。
+    ///
+    /// 三条判据和以前一样（真全屏 / 最大化铺到屏幕顶边 / 顶栏那条位置被别的全屏窗口压住），
+    /// 只是"让开"的动作从 Hide() 换成了"滑到右下角"。
+    /// 用户明确要求过：全屏/最大化期间鼠标滑到屏幕顶边也不要再弹出来 —— 这条依然成立，
+    /// 顶栏只在底部，不会回到顶部。
     /// </summary>
     void UpdateFullscreenHide()
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || _forceMode != null) return;   // 自测强制模式：轮询不干预
         var fg = SystemState.ForegroundWindow();
         var full = IsFullscreenOrMaximized(fg);
         if (!full)
@@ -4326,24 +4465,377 @@ internal sealed class MenuBarWindow : Window
             }
         }
 
-        if (full)
+        _wantBottom = full;
+        if (_barBusy) return;                 // 过渡动画播完会自己按 _wantBottom 收敛
+        if (full != _bottomMode)
         {
-            if (!_hiddenForFullscreen)
+            RunLog.AppendFly(full
+                ? $"menubar: fullscreen/max -> move to bottom (fg=0x{fg.ToInt64():X})"
+                : "menubar: fullscreen/max exited -> bar returns top");
+            ClosePanel();
+            StartBarTransition(full);
+            return;
+        }
+        // 已经在底部：真全屏（视频/游戏）时顶栏跟 Dock 一样滑出屏幕，鼠标碰右下角再弹出来
+        if (_bottomMode) UpdateBottomPark(fg);
+    }
+
+    /// <summary>
+    /// 底部模式下的"跟 Dock 一起躲全屏"（用户 12-05 要求）：
+    /// 真全屏（视频/游戏，没有标题栏、铺满整屏）时顶栏也滑出屏幕底边 —— 不然一直压在画面上；
+    /// 鼠标移到**右下角**（底边 + 顶栏所在的水平范围）时弹出来一下，离开后再滑回去。
+    /// 只是"最大化"（有标题栏）时顶栏不动，一直停在右下角 —— 那种情况用户还要看时钟。
+    /// </summary>
+    void UpdateBottomPark(IntPtr fg)
+    {
+        if (_barParkBusy) return;
+        var trueFull = IsTrueFullscreen(fg);
+
+        if (!trueFull)
+        {
+            if (_parkedBottom || _revealedBottom)
             {
-                _hiddenForFullscreen = true;
-                RunLog.AppendFly($"menubar: fullscreen/max -> hide (fg=0x{fg.ToInt64():X})");
+                _parkedBottom = false;
+                _revealedBottom = false;
+                RunLog.AppendFly("menubar: not true-fullscreen -> bar unparks");
+                SlideBarToBottom(visible: true);
             }
-            if (IsVisible) { ClosePanel(); Hide(); }
             return;
         }
 
-        if (_hiddenForFullscreen)
+        Native.GetCursorPos(out var pt);
+        var screenHpx = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        var dpi = ScreenDpiScale;
+        if (dpi <= 0) dpi = 1;
+        var barLeftPx = Left * dpi;
+        // 热区：屏幕底边 + 顶栏所在的右下角那一段（往左多留 40px 方便够）
+        var inHotZone = pt.Y >= screenHpx - 4 && pt.X >= barLeftPx - 40 * dpi;
+
+        if (!_parkedBottom && !_revealedBottom)
         {
-            _hiddenForFullscreen = false;
-            RunLog.AppendFly("menubar: fullscreen/max exited -> bar returns");
+            if (inHotZone) return;                       // 刚进全屏时鼠标就在热区：不抢
+            _parkedBottom = true;
+            RunLog.AppendFly("menubar: true-fullscreen -> park below screen");
+            ClosePanel();
+            SlideBarToBottom(visible: false);
+            return;
         }
-        if (!IsVisible) Show();
+
+        if (_parkedBottom && inHotZone)
+        {
+            _parkedBottom = false;
+            _revealedBottom = true;
+            RunLog.AppendFly("menubar: reveal (cursor at bottom-right)");
+            SlideBarToBottom(visible: true);
+        }
+        else if (_revealedBottom && !inHotZone && !IsCursorOverBar(pt, dpi))
+        {
+            _revealedBottom = false;
+            _parkedBottom = true;
+            RunLog.AppendFly("menubar: park again (cursor left bar)");
+            ClosePanel();
+            SlideBarToBottom(visible: false);
+        }
     }
+
+    /// <summary>光标是否压在顶栏窗口上（已弹出的状态下用来决定要不要收回去）。</summary>
+    bool IsCursorOverBar(Native.POINT pt, double dpi)
+    {
+        var w = ActualWidth > 1 ? ActualWidth : Width;
+        var h = ActualHeight > 1 ? ActualHeight : Height;
+        return pt.X >= (Left - 6) * dpi && pt.X <= (Left + w + 6) * dpi
+            && pt.Y >= (Top - 6) * dpi && pt.Y <= (Top + h + 6) * dpi;
+    }
+
+    /// <summary>底部模式下在"可见 / 滑出屏幕底边"之间平滑切换（220ms ease-out）。</summary>
+    void SlideBarToBottom(bool visible)
+    {
+        ComputeBottomTarget(out _, out var restTop);
+        var toTop = visible ? restTop : ScreenHeightDip + 4;
+        if (Math.Abs(Top - toTop) < 0.5) return;
+
+        _barParkBusy = true;
+        var from = Top;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        const double dur = 220.0;
+        timer.Tick += (_, _) =>
+        {
+            var t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / dur);
+            var e = 1 - Math.Pow(1 - t, 3);
+            try { Top = from + (toTop - from) * e; } catch { }
+            if (t < 1) return;
+            timer.Stop();
+            _barParkBusy = false;
+        };
+        timer.Start();
+    }
+
+    /// <summary>
+    /// 真全屏判定（和 Dock 的 IsFullScreenWindow 一致）：没有标题栏 + 铺满所在显示器。
+    /// 「最大化」有标题栏，不算 —— 那种情况顶栏要一直停在右下角。
+    /// </summary>
+    static bool IsTrueFullscreen(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid == 0 || pid == (uint)Environment.ProcessId) return false;
+        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+
+        var cls = new StringBuilder(64);
+        Native.GetClassName(hwnd, cls, cls.Capacity);
+        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
+
+        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
+        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;   // 有标题栏 = 最大化，不是真全屏
+        if ((style & 0x01000000 /*WS_MAXIMIZE*/) != 0) return false;
+
+        if (!Native.GetWindowRect(hwnd, out var r)) return false;
+        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
+        var m = info.rcMonitor;
+        return Math.Abs(r.Left - m.Left) <= 2 && Math.Abs(r.Top - m.Top) <= 2
+            && Math.Abs(r.Right - m.Right) <= 2 && Math.Abs(r.Bottom - m.Bottom) <= 2;
+    }
+
+    /// <summary>
+    /// 顶部 ↔ 底部的过渡（用户要"上面隐藏、下面从底下冒出来"）：
+    ///   去底部：先在顶部**向上滑出 + 淡出**（140ms），窗口瞬移到底部屏幕外，
+    ///           再**从屏幕底边向上滑入 + 淡入**（260ms，ease-out）；
+    ///   回顶部：反过来，先在底部向下滑出 + 淡出，再从屏幕顶边向下滑入 + 淡入。
+    /// 位置用 Left/Top 直接改（窗口本身是 Topmost 分层窗口），透明度走 Opacity。
+    /// 全程用同一个 16ms 定时器按帧推进，缓动自己算，不依赖 WPF 动画在分层窗口上的表现。
+    /// </summary>
+    void StartBarTransition(bool toBottom)
+    {
+        _barBusy = true;
+        _followToken++;                        // 作废正在播的 Dock 跟随动画，别和过渡抢 Top/Left
+        _barFollowBusy = false;
+        _barParkBusy = false;
+        _parkedBottom = false;
+        _revealedBottom = false;
+        if (!IsVisible) Show();
+
+        // 顶部形态的落点（Plain/Capsule 贴右上角，FullBar 通栏）
+        var topModeTop = _mode switch { BarMode.Capsule => 8.0, BarMode.Plain => 6.0, _ => 0.0 };
+        var slide = 40.0;                                   // 滑出/滑入的距离（DIP）
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        var phase = 0;                                      // 0 = 滑出，1 = 滑入
+        var fromTop = Top;
+        var fromOpacity = Opacity;
+        var outMs = 140.0;
+        var inMs = 260.0;
+
+        void Finish()
+        {
+            timer.Stop();
+            _barBusy = false;
+            Opacity = 1;
+            // 动画播完按最新意图收敛（期间用户可能又切了全屏/退出全屏）
+            if (_wantBottom != _bottomMode) { StartBarTransition(_wantBottom); return; }
+            // 过渡期间 SizeChanged 触发的 AlignBar 都被 _barBusy 挡掉了，这里补一次最终对齐
+            AlignBar();
+            if (_bottomMode) FollowBottomTarget();
+            else if (Application.Current?.MainWindow is DockWindow dock) dock.SetRightReserve(0);   // 顶栏回顶部：Dock 恢复居中
+        }
+
+        timer.Tick += (_, _) =>
+        {
+            if (phase == 0)
+            {
+                var t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / outMs);
+                var e = t * t;                                // ease-in：越滑越快
+                try
+                {
+                    // 去底部 → 往上滑出；回顶部 → 往下滑出
+                    Top = fromTop + (toBottom ? -slide : slide) * e;
+                    Opacity = fromOpacity * (1 - e);
+                }
+                catch { }
+                if (t < 1) return;
+
+                // 换边：先把窗口挪到目标位置（屏幕外一个 slide 的距离），再滑进来
+                _bottomMode = toBottom;
+                ApplyBarLook();
+                // 外观换完宽度会变（Plain→底部胶囊的 padding 不同，SizeToContent 要重新量）：
+                // 不先跑一次布局，ActualWidth 还是旧宽度，落点会偏。
+                UpdateLayout();
+                if (toBottom)
+                {
+                    ComputeBottomTarget(out var bl, out var bt);
+                    Left = bl;
+                    Top = bt + slide;
+                }
+                else
+                {
+                    AlignBarToTop();
+                    Top = topModeTop - slide;
+                }
+                fromTop = Top;
+                Opacity = 0;
+                phase = 1;
+                sw.Restart();
+                return;
+            }
+
+            var t2 = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / inMs);
+            var e2 = 1 - Math.Pow(1 - t2, 3);                // ease-out：冲进来再缓缓停住
+            try
+            {
+                Top = fromTop + (toBottom ? -slide : slide) * e2;
+                Opacity = e2;
+            }
+            catch { }
+            if (t2 < 1) return;
+            Finish();
+        };
+        timer.Start();
+    }
+
+    /// <summary>
+    /// 底部模式的落点（DIP）：**固定贴右下角** —— 离屏幕右边 12px，底边和 Dock 底座底边齐平
+    /// （离屏幕底 6px）。顶栏自己不再躲 Dock：放不下时由 Dock 往左挪（SetRightReserve），
+    /// 用户 12-05 明确要求"一定放得下"，而且"只有真放不下才让 Dock 动，平时 Dock 保持居中"。
+    /// </summary>
+    void ComputeBottomTarget(out double left, out double top)
+    {
+        var screenW = ScreenWidthDip;
+        var screenH = ScreenHeightDip;
+        var gap = 12.0;                                      // 离屏幕右边的距离
+        var w = ActualWidth > 1 ? ActualWidth : Width;
+        var h = ActualHeight > 1 ? ActualHeight : Height;
+        left = Math.Max(0, Math.Round(screenW - w - gap));
+        // 底边和 Dock 底座对齐：Dock 底座底边离屏幕底 6px（BarBottomMargin）
+        top = Math.Max(0, Math.Min(Math.Round(screenH - h - 6), screenH - h));
+
+        // 通知 Dock：右侧我占了这么多，放不下你就往左挪（放不下时它会缩图标兜底）。
+        // 顶栏回顶部时传 0，Dock 恢复居中。
+        if (Application.Current?.MainWindow is DockWindow dock)
+            dock.SetRightReserve(_bottomMode ? w + gap + 16 : 0);
+
+        // 落点只在变了的时候写日志（这个方法会被轮询调到，不能每次都刷）
+        var sig = $"{left:0},{top:0}";
+        if (sig != _lastBottomSig)
+        {
+            _lastBottomSig = sig;
+            RunLog.AppendFly($"menubar: bottom target left={left:0} top={top:0} w={w:0} h={h:0} screen={screenW:0}x{screenH:0}");
+        }
+    }
+
+    string? _lastBottomSig;
+
+    /// <summary>
+    /// 找到 Dock 底座在屏幕上的矩形（DIP），找不到返回 null。
+    /// 同进程优先走 DockWindow 自己算（它知道底座左右边界）；拿不到就按窗口类名枚举，
+    /// 用窗口矩形近似（窗口两侧的透明留白会让矩形偏宽，但垂直方向是准的，够用来让位）。
+    /// </summary>
+    Rect? FindDockBarRectDip()
+    {
+        if (Application.Current?.MainWindow is DockWindow dock) return dock.DockBarRectDip();
+
+        var self = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        var dpi = ScreenDpiScale;
+        if (dpi <= 0) dpi = 1;
+        var screenH = ScreenHeightDip;
+        Rect? found = null;
+        Native.EnumWindows((h, _) =>
+        {
+            if (found != null) return false;
+            if (h == self) return true;                          // 自己就是 HwndWrapper[MacDockPrototype…]，必须排除
+            if (!Native.IsWindowVisible(h)) return true;
+            var cls = new StringBuilder(64);
+            Native.GetClassName(h, cls, cls.Capacity);
+            // Dock 主窗口是 WPF 窗口，类名形如 "HwndWrapper[MacDockPrototype.exe;;<guid>]"
+            if (!cls.ToString().StartsWith("HwndWrapper[MacDockPrototype", StringComparison.Ordinal)) return true;
+            if (!Native.GetWindowRect(h, out var wr)) return true;
+            var w = (wr.Right - wr.Left) / dpi;
+            var hgt = (wr.Bottom - wr.Top) / dpi;
+            // Dock 窗口高度是 96 DIP（底座 60 + 悬停溢出余量），顶栏只有 28~32 —— 用高度区分两者
+            if (w < 60 || hgt < 80) return true;
+            // 底座顶边 = 窗口底边 - 底部留白(6) - 底座高(60)
+            var top = (wr.Bottom - 66 * dpi) / dpi;
+            if (top >= screenH - 1 || top < 0) return true;      // 已滑出屏幕 / 矩形读脏：不算
+            found = new Rect(wr.Left / dpi, top, w, 60);
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    /// <summary>
+    /// 底部模式下落点变了（窗口宽度变了 / 屏幕分辨率变了）：平滑挪过去，不跳。
+    /// 注意：顶栏位置现在是**固定**的右下角，放不下时由 Dock 往左挪（SetRightReserve），
+    /// 所以这里不再跟着 Dock 跑。真全屏已滑出屏幕时也不动（由 SlideBarToBottom 管）。
+    /// </summary>
+    void FollowBottomTarget()
+    {
+        if (_barBusy || _barFollowBusy || _barParkBusy || _parkedBottom) return;
+        ComputeBottomTarget(out var tl, out var tt);
+        if (Math.Abs(tl - Left) < 0.5 && Math.Abs(tt - Top) < 0.5) return;
+
+        _barFollowBusy = true;
+        var token = ++_followToken;
+        var fromLeft = Left;
+        var fromTop = Top;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        const double dur = 220.0;
+        timer.Tick += (_, _) =>
+        {
+            if (token != _followToken) { timer.Stop(); return; }   // 已被新过渡作废：别抢位置
+            var t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / dur);
+            var e = 1 - Math.Pow(1 - t, 3);
+            try
+            {
+                Left = fromLeft + (tl - fromLeft) * e;
+                Top = fromTop + (tt - fromTop) * e;
+            }
+            catch { }
+            if (t < 1) return;
+            timer.Stop();
+            _barFollowBusy = false;
+        };
+        timer.Start();
+    }
+
+    /// <summary>
+    /// 按当前是"顶部"还是"底部"套外观。
+    /// 顶部：用户选的形态（Plain 无底色 / Capsule 胶囊 / FullBar 通栏）。
+    /// 底部：强制胶囊 + 更实的底色 —— 浮在全屏画面上，没有底板图标会糊在视频里看不清。
+    /// </summary>
+    void ApplyBarLook()
+    {
+        SizeChanged -= OnBarSizeChanged;
+        if (!_bottomMode)
+        {
+            ApplyMode(_mode);
+            ApplyBarVisibility();          // 顶部：按用户设置把图标放回来
+            return;
+        }
+        // 底部：砍掉后台应用那排小图标（给 Dock 让宽度），其余按用户设置
+        ApplyBarVisibility();
+        SizeToContent = SizeToContent.Width;
+        Height = 32;
+        _bar.Background = BottomBarBg;
+        _bar.BorderBrush = W12;
+        _bar.BorderThickness = new Thickness(1);
+        // 圆角和 Dock 底座一致（18），两个条并排才像一套东西
+        _bar.CornerRadius = new CornerRadius(18);
+        _bar.Padding = new Thickness(6, 0, 6, 0);
+        _bar.Effect = new DropShadowEffect { BlurRadius = 26, ShadowDepth = 6, Direction = 270, Opacity = 0.42, Color = Colors.Black };
+        _stack.Effect = null;
+        SizeChanged += OnBarSizeChanged;
+    }
+
+    /// <summary>底部模式专用底色：比顶部胶囊更实一点（压在全屏画面上要保证可读）。</summary>
+    static readonly Brush BottomBarBg = Frozen(0xD9, 0x1C, 0x1C, 0x22);
+
+    /// <summary>屏幕尺寸必须用物理像素 ÷ DPI：AppBar 注册后 SystemParameters 会跟着工作区变。</summary>
+    double ScreenDpiScale => GlassCapture.DpiScale(this);
+    double ScreenWidthDip => Native.GetSystemMetrics(Native.SM_CXSCREEN) / ScreenDpiScale;
+    double ScreenHeightDip => Native.GetSystemMetrics(Native.SM_CYSCREEN) / ScreenDpiScale;
 
     /// <summary>真全屏，或最大化且铺到屏幕顶边（这种情况顶栏会压住标题栏按钮）。</summary>
     static bool IsFullscreenOrMaximized(IntPtr hwnd)
@@ -4381,18 +4873,34 @@ internal sealed class MenuBarWindow : Window
     }
 
     /// <summary>
-    /// 顶栏自己那条矩形下面，是否压着**别的**全屏 / 最大化应用 —— 不问前台是谁。
+    /// **顶栏在顶部的那个位置**下面，是否压着别的全屏 / 最大化应用 —— 不问前台是谁。
     /// 场景（用户 12-01 反馈）：全屏应用还在，用户点 Dock 打开了另一个窗口，前台变成新窗口，
     /// 但那个全屏应用照样铺满屏幕，顶栏一显形就压在全屏画面上；所以这里按「顶栏的位置」而不是
     /// 「前台是谁」来判断。
-    /// 只认和顶栏矩形有实质重叠（宽 ≥8px、高 ≥4px）的窗口：贴边的小气泡、输入法候选框、
-    /// 悬浮工具条都不会把顶栏弄没。返回压住顶栏的那个窗口，没有则 IntPtr.Zero。
+    ///
+    /// 注意（12-05 改动）：顶栏现在会让到**屏幕右下角**而不是消失，所以这里不能再读窗口自己的
+    /// GetWindowRect —— 那样读到的已经是底部的矩形，判断会完全失准。改用「顶部那条虚拟矩形」：
+    /// 右上角一段固定宽度（覆盖三种形态里最宽的通栏以外的情况，通栏形态时宽度就是整屏）。
+    /// 只认和这条矩形有实质重叠（宽 ≥8px、高 ≥4px）的窗口：贴边的小气泡、输入法候选框、
+    /// 悬浮工具条都不会把顶栏弄走。返回压住顶栏的那个窗口，没有则 IntPtr.Zero。
     /// </summary>
     IntPtr FullscreenCoveringBarStrip()
     {
         var self = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         if (self == IntPtr.Zero) return IntPtr.Zero;
-        if (!Native.GetWindowRect(self, out var bar)) return IntPtr.Zero;
+
+        // 顶部虚拟矩形（物理像素）：FullBar 通栏形态覆盖整屏宽度，否则取右上角 1200px
+        var dpi = ScreenDpiScale;
+        var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        var stripW = _mode == BarMode.FullBar ? screenW : Math.Min(screenW, (int)Math.Round(1200 * dpi));
+        var stripH = Math.Max(4, (int)Math.Round(34 * dpi));
+        var bar = new Native.RECT
+        {
+            Left = screenW - stripW,
+            Top = 0,
+            Right = screenW,
+            Bottom = stripH,
+        };
         if (bar.Right - bar.Left < 8 || bar.Bottom - bar.Top < 4) return IntPtr.Zero;
 
         var hit = IntPtr.Zero;
@@ -4717,16 +5225,37 @@ internal sealed class PopupPanel : Window
 
     public void SetContent(UIElement content) => _host.Content = content;
 
-    public void ShowAt(double left, double top)
+    /// <summary>
+    /// 底部模式下内容重建后调用：把面板底边重新贴回 bottomY（顶栏上沿）。
+    /// 内容高度可能变了（展开分组、通知增减），不重贴的话面板会往下长、盖住顶栏。
+    /// </summary>
+    public void ReanchorBottom(double bottomY)
+    {
+        if (!IsVisible) return;
+        // 布局先跑一遍，拿到新的实际高度
+        UpdateLayout();
+        var h = Math.Max(48, ActualHeight - ShadowPad * 2);
+        Top = bottomY - h - ShadowPad;
+    }
+
+    /// <summary>
+    /// 定位并弹出。fromBottom=false：top 是面板**顶边**，往下长；
+    /// fromBottom=true：top 是面板**底边**（贴顶栏上沿），往上长 —— 顶栏让到右下角时用这条。
+    /// </summary>
+    public void ShowAt(double left, double top, bool fromBottom = false)
     {
         // 内容高度先量出来：窗口还没 Show，拿不到 ActualHeight，而抓屏要用最终矩形。
         // 可用高度按「面板顶到屏幕底部」算，ScrollViewer 收到这个约束后自己出滚动条，
         // 窗口再封一层 MaxHeight —— 之前只限制了 ScrollViewer，结果整块面板底部被cut在屏幕外。
         var panelW = Width - ShadowPad * 2;
-        var availH = Math.Max(160, SystemParameters.PrimaryScreenHeight - top - 30);
+        // 底部模式：可用高度 = 底边往上到屏幕顶（留 8px）；顶部模式：顶边往下到屏幕底（留 30px）
+        var availH = fromBottom
+            ? Math.Max(160, top - 8)
+            : Math.Max(160, SystemParameters.PrimaryScreenHeight - top - 30);
         _root.Measure(new Size(panelW, availH));
         var h = Math.Max(48, Math.Min(_root.DesiredSize.Height, availH));
         MaxHeight = h + ShadowPad * 2;
+        if (fromBottom) top -= h;                 // 底边对齐 → 反推顶边
 
         var dpi = GlassCapture.DpiScale(this);
         var shot = GlassCapture.CaptureBlurred(
@@ -4743,6 +5272,8 @@ internal sealed class PopupPanel : Window
         Show();
         Activate();
 
+        // 顶部模式从右上角放大；底部模式从右下角放大（贴着顶栏那一侧）
+        _root.RenderTransformOrigin = fromBottom ? new Point(1, 1) : new Point(1, 0);
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         var dur = TimeSpan.FromMilliseconds(150);
         _root.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, dur) { EasingFunction = ease });

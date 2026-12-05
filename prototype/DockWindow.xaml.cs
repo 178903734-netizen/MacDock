@@ -92,6 +92,14 @@ public partial class DockWindow : Window
     private double _barBaseLeft, _barBaseRight;   // 静止时底座左右边界（窗口坐标，DIP）
     private IntPtr _hwnd;
 
+    /// <summary>
+    /// 屏幕右侧被顶栏（底部模式）占用的宽度（DIP），0 = 没被占用，Dock 照常居中。
+    /// 只有顶栏真的停到右下角、且居中状态下会压到它时才把 Dock 往左推（见 PlaceAtScreenBottom）。
+    /// </summary>
+    private double _rightReserve;
+    /// <summary>右侧让位正在平滑移动中：这段时间 PlaceAtScreenBottom 不要直接跳位置。</summary>
+    private bool _reserveAnimBusy;
+
     // ---- GPU 渲染层（DCompDockLayer）：波浪/弹跳/淡入/拖拽/废纸篓动画全在它里面跑，
     //      WPF 窗口只剩输入宿主（内容为空 → 没有 WPF 渲染回调，软件渲染成本归零）----
     private DCompDockLayer? _gpu;
@@ -222,6 +230,15 @@ public partial class DockWindow : Window
         MouseLeave += OnMouseLeave;
         PreviewMouseLeftButtonDown += OnMouseDown;
         PreviewMouseLeftButtonUp += OnMouseUp;
+        // 拖拽中鼠标捕获被系统抢走（切窗口/弹窗/UAC/截图工具）：OnMouseUp 收不到，
+        // 不处理就会永久卡在"拖拽中"（用户 12-05 反馈：底座消失、图标散开、只能重启）。
+        // 这里立刻按松手处理，不用等 400ms 的守护定时器。
+        LostMouseCapture += (_, _) =>
+        {
+            if (!_dragging) return;
+            RunLog.AppendFly($"drag: capture lost -> force finish entry={_dragEntry?.Name}");
+            FinishDrag();
+        };
         PreviewMouseRightButtonUp += OnMouseRightUp;
         AllowDrop = true;
         DragOver += OnDragOver;
@@ -453,6 +470,7 @@ public partial class DockWindow : Window
 
     private void PlaceAtScreenBottom()
     {
+        if (_reserveAnimBusy) return;              // 右侧让位的平滑移动正在播，别跳位置
         // 必须用"屏幕"物理尺寸，不能用 SystemParameters.PrimaryScreenHeight：
         // AppBar 把工作区从 2160 收到 2044 之后，WPF 这个值会跟着工作区变，
         // Dock 就会浮到工作区底边（实测窗口 Top 从 1992 变成 1876），不贴屏幕底。
@@ -464,6 +482,25 @@ public partial class DockWindow : Window
         var newLeft = Math.Round((screenW - anchor) / 2 - SideRoom);
         // 内容比固定区宽时窗口向右长，别让它右边缘出屏；左边缘也不能跑到屏幕外
         newLeft = Math.Max(0, Math.Min(newLeft, Math.Max(0, Math.Round(screenW - Width))));
+
+        // 右侧被顶栏（底部模式）占着：底座右边缘不许越过让位线。
+        // **只有真的会压到才左移** —— 平时（_rightReserve == 0）这里什么都不做，Dock 照常居中。
+        if (_rightReserve > 0)
+        {
+            var limit = screenW - _rightReserve;
+            var barRight = newLeft + _barBaseRight;
+            if (barRight > limit)
+            {
+                var shifted = Math.Max(0, Math.Round(newLeft - (barRight - limit)));
+                if (shifted != newLeft)
+                {
+                    RunLog.AppendFly($"dock: shift left for menubar {newLeft:0}->{shifted:0} " +
+                                     $"(barRight={barRight:0} limit={limit:0} reserve={_rightReserve:0})");
+                    newLeft = shifted;
+                }
+            }
+        }
+
         var newTop = Math.Round(screenH - Height);
         if (Math.Abs(Top - newTop) > 0.5 || Math.Abs(Left - newLeft) > 0.5)
             RunLog.AppendFly($"dock: place left={Left:0}->{newLeft:0} top={Top:0}->{newTop:0} " +
@@ -471,6 +508,61 @@ public partial class DockWindow : Window
                              $"px={Native.GetSystemMetrics(Native.SM_CYSCREEN)}");
         Left = newLeft;
         Top = newTop;
+    }
+
+    /// <summary>
+    /// 顶栏（底部模式）通知 Dock：屏幕右侧我占了 <paramref name="reserve"/> DIP，你放不下就往左挪。
+    /// 传 0 = 顶栏回顶部了，Dock 恢复居中。
+    /// 放不下时先左移；左移到头还放不下就缩图标（EnsureMetrics 里按让位后的可用宽度算），
+    /// 保证"一定放得下"。整个过程平滑移动，不跳。
+    /// </summary>
+    internal void SetRightReserve(double reserve)
+    {
+        reserve = Math.Max(0, Math.Round(reserve));
+        if (Math.Abs(reserve - _rightReserve) < 0.5) return;
+        var old = _rightReserve;
+        _rightReserve = reserve;
+        RunLog.AppendFly($"dock: right reserve {old:0} -> {reserve:0}");
+
+        // 图标数没变但可用宽度变了：重算一次，必要时缩图标
+        if (IsLoaded && !_exiting) LayoutVisuals();
+
+        if (!IsLoaded || _exiting || _hiddenForFullscreen || _parkedForTaskbar || _sliding) return;
+        var screenW = ScreenWidthDip;
+        var target = ComputeLeftWithReserve(screenW);
+        if (Math.Abs(target - Left) < 0.5) return;
+
+        // 平滑挪过去（220ms ease-out），和顶栏滑入的节奏对得上
+        _reserveAnimBusy = true;
+        var from = Left;
+        var sw = Stopwatch.StartNew();
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        const double dur = 220.0;
+        timer.Tick += (_, _) =>
+        {
+            var t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / dur);
+            var e = 1 - Math.Pow(1 - t, 3);
+            try { Left = from + (target - from) * e; } catch { }
+            if (t < 1) return;
+            timer.Stop();
+            _reserveAnimBusy = false;
+        };
+        timer.Start();
+    }
+
+    /// <summary>按当前固定区居中 + 右侧让位，算出窗口 Left（不写窗口）。</summary>
+    private double ComputeLeftWithReserve(double screenW)
+    {
+        var anchor = _anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW);
+        var left = Math.Round((screenW - anchor) / 2 - SideRoom);
+        left = Math.Max(0, Math.Min(left, Math.Max(0, Math.Round(screenW - Width))));
+        if (_rightReserve > 0)
+        {
+            var limit = screenW - _rightReserve;
+            var barRight = left + _barBaseRight;
+            if (barRight > limit) left = Math.Max(0, Math.Round(left - (barRight - limit)));
+        }
+        return left;
     }
 
     /// <summary>
@@ -2376,6 +2468,9 @@ public partial class DockWindow : Window
     private void EnsureMetrics(int count)
     {
         var maxBar = ScreenWidthDip * BarWidthRatio;
+        // 右侧被顶栏（底部模式）占着：可用宽度要扣掉，扣完放不下就缩图标 —— 保证"一定放得下"。
+        // _rightReserve == 0（平时）时这里等于没改，Dock 尺寸和现在完全一样。
+        if (_rightReserve > 0) maxBar = Math.Min(maxBar, ScreenWidthDip - _rightReserve - SideRoom * 2);
         var size = _baseIconSize;
         var gap = 10.0;
         while (size > MinIconSize)
@@ -2685,12 +2780,29 @@ public partial class DockWindow : Window
         _waveWatchdog.Start();
     }
 
+    /// <summary>左键现在是不是真的按着（读系统按键状态，不依赖 WPF 事件）。</summary>
+    private static bool IsLeftButtonPhysicallyDown()
+        => (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0;
+
     private void WaveWatchdog()
     {
         try
         {
             if (_gpu == null) return;
             var state = _gpu.State;
+
+            // (0) 拖拽卡死兜底（用户 12-05 反馈"不小心拖一下图标就卡住、底座消失、只能重启"）：
+            //     拖拽只靠 PreviewMouseLeftButtonUp 结束。鼠标捕获一旦被系统抢走（切窗口、弹窗、
+            //     UAC、右键菜单、截图工具…），OnMouseUp 永远收不到，_dragging 就一直是 true，
+            //     渲染层也停在"拖拽中"。这里每 400ms 用**真实按键状态**核对：
+            //     左键早就松开了却还在拖 → 当作松手处理（按当前落点归位，不移除）。
+            if (_dragging && !IsLeftButtonPhysicallyDown())
+            {
+                _waveWatchdogFixes++;
+                RunLog.AppendFly($"drag: watchdog force-finish (capture lost) entry={_dragEntry?.Name} from={_dragFromIndex} to={_dragToIndex}");
+                FinishDrag();
+                return;
+            }
 
             // (1) 预览窗口已经不在了，_previewEntry/_hoverPin 却还挂着：放大被永久钉在那一个图标上。
             if (_previewEntry != null && !(_preview?.IsOpen ?? false))
@@ -2792,7 +2904,32 @@ public partial class DockWindow : Window
         _dragStartP = p;
         _dragX = p.X;
         _dragFromIndex = idx;
+        _dragToIndex = idx;      // 默认原地；拖动时由 ComputeDropIndex 实时更新
         _dragOut = false;
+    }
+
+    /// <summary>
+    /// 拖拽落点：光标右边还剩几个「可移动」图标，就插到第几位 —— 也就是"拖到哪两个图标之间就插在哪"。
+    ///
+    /// 返回的是**把被拖图标从列表里拿掉之后**的插入下标（和 DCompDockLayer 里的 dragTarget 同一套算法，
+    /// 视觉上让出来的那个空位就是松手后它落进去的位置，两边必须一致）。
+    /// 0 号是启动台、末位是废纸篓，都不参与比较；但 0 号占着槽位，所以从 1 起步。
+    ///
+    /// 以前这里压根没算过（_dragToIndex 从来没被赋值，恒为 0）→ 松手后 insert = Max(1, 0) = 1，
+    /// 不管拖到哪儿图标都跑到最前面（用户 12-05 反馈）。渲染层的让位动画一直是对的，只有落点没跟上。
+    /// </summary>
+    private int ComputeDropIndex(double xInBar)
+    {
+        var n = _visuals.Count;
+        var target = 1;
+        for (var i = 1; i < n; i++)
+        {
+            var v = _visuals[i];
+            if (i == _dragFromIndex || v.Entry.IsTrash) continue;
+            // 用静止槽位中心（BaseCenter），不是当前视觉位置 —— 拖拽期间别的图标正在让位滑动
+            if (xInBar > v.BaseCenter) target++;
+        }
+        return target;
     }
 
     private void OnMouseMove(object sender, MouseEventArgs e)
@@ -2829,6 +2966,7 @@ public partial class DockWindow : Window
         {
             _dragX = p.X;
             _dragOut = p.Y < -DragOutDip;
+            _dragToIndex = ComputeDropIndex(p.X);
             gpu?.UpdateDrag(true, p.X * ScreenDpi, _dragOut, _dragFromIndex);
             return;
         }
@@ -3651,18 +3789,50 @@ public partial class DockWindow : Window
     /// </summary>
     private void FinishDrag()
     {
+        // 防重入：ReleaseMouseCapture() 会同步触发 LostMouseCapture，那边也会调 FinishDrag。
+        if (_finishingDrag) return;
+        _finishingDrag = true;
+        try
+        {
+            FinishDragCore();
+        }
+        finally
+        {
+            _finishingDrag = false;
+        }
+    }
+
+    /// <summary>拖拽中鼠标捕获被系统抢走时的标记（见构造函数里的 LostMouseCapture）。</summary>
+    private bool _finishingDrag;
+
+    private void FinishDragCore()
+    {
         var entry = _dragEntry;
         var visual = _dragVisual;
         var from = _dragFromIndex;
         var to = _dragToIndex;
         var outZone = _dragOut;
+        var dropX = _dragX;
 
-        if (IsMouseCaptured) ReleaseMouseCapture();
+        // 先清状态再释放捕获：否则 ReleaseMouseCapture 触发的 LostMouseCapture 会看到 _dragging 还是 true。
         _dragging = false;
         _dragArmed = false;
         _dragEntry = null;
         _dragVisual = null;
         _dragOut = false;
+
+        // 拖出移除：直接关掉拖拽态（没有重排，不需要归位动画）。
+        // 重排则相反 —— **不能在换场景之前关拖拽态**（用户 12-05 反馈"松手时图标闪跳一下再替换"）：
+        // 关早了，渲染线程会抢出一帧「拖拽已关、场景还是旧的」，那一帧让位偏移全部归零，
+        // 已经让开的图标瞬间弹回原槽，下一帧才滑出去。
+        // 所以这里只"挂起"松手（ArmDrop），由下面 LayoutVisuals → UpdateScene 在同一个锁里
+        // 一起完成「关拖拽态 + 抓归位快照 + 换新场景」—— 让位动画里别的图标已经滑开了，直接落进去。
+        if (entry == null || outZone)
+            _gpu?.UpdateDrag(false, 0, false, -1);
+        else
+            _gpu?.ArmDrop(from, dropX * ScreenDpi, -8 * ScreenDpi, 1.14);
+
+        if (IsMouseCaptured) ReleaseMouseCapture();
         if (entry == null) return;
 
         if (outZone)
@@ -3672,9 +3842,6 @@ public partial class DockWindow : Window
             return;
         }
 
-        // 记录松手瞬间的视觉位置：渲染线程换场景时从旧位置平滑归位（PreCaptureSettle 抓快照）
-        _gpu?.PreCaptureSettle();
-
         if (from >= 0 && from < _entries.Count)
         {
             _entries.RemoveAt(from);
@@ -3682,7 +3849,7 @@ public partial class DockWindow : Window
             var maxInsert = _entries.Count - (_entries.Any(e => e.IsTrash) ? 1 : 0);
             var insert = Math.Max(1, Math.Clamp(to, 0, Math.Max(1, maxInsert)));
             _entries.Insert(insert, entry);
-            RunLog.AppendFly($"drag: reorder {entry.Name} {from}->{insert}");
+            RunLog.AppendFly($"drag: reorder {entry.Name} {from}->{insert} (dropX={dropX:0})");
         }
         EnsureTrashLast();
         // 拖动即固定（macOS 语义：把运行中应用的图标拖一下就会留在 Dock 上）
@@ -5454,6 +5621,29 @@ public partial class DockWindow : Window
         if (_preview == null || !_preview.IsOpen || _preview.Hwnd == IntPtr.Zero) return null;
         if (!Native.GetWindowRect(_preview.Hwnd, out var r)) return null;
         return new Rect(r.Left, r.Top, r.Width, r.Height);
+    }
+
+    /// <summary>
+    /// 顶栏让到底部时用来避让：Dock **底座**（那条圆角条，不含两侧透明留白）在屏幕上的矩形，DIP。
+    /// Dock 不在屏幕上（未加载 / 已让位给原生任务栏 / 滑出屏幕）时返回 null —— 顶栏就可以贴屏幕底。
+    /// 顶栏只要在垂直方向上让开这个矩形即可，水平方向重不重叠由调用方判断。
+    /// </summary>
+    internal Rect? DockBarRectDip()
+    {
+        if (!IsLoaded || _hwnd == IntPtr.Zero) return null;
+        if (_parkedForTaskbar || _exiting) return null;
+        var w = _barBaseRight - _barBaseLeft;
+        if (w <= 0) return null;
+        // 底座顶边用**窗口真实位置**算，不读 WPF 的 Top：
+        // Dock 滑动动画是直接改 Top 的，但 AppBar / shell 也可能随时挪窗口，
+        // 读真实矩形才能保证「顶栏让位」和用户眼睛看到的 Dock 一致。
+        if (!Native.GetWindowRect(_hwnd, out var wr)) return null;
+        var dpi = ScreenDpi;
+        if (dpi <= 0) dpi = 1;
+        var top = (wr.Bottom - (BarBottomMargin + BarHeight) * dpi) / dpi;
+        var screenH = ScreenHeightDip;
+        if (top >= screenH - 1) return null;          // 已经滑出屏幕（全屏让位中）：等于不在屏幕上
+        return new Rect((wr.Left + _barBaseLeft * dpi) / dpi, top, w, BarHeight);
     }
 
     /// <summary>自检用：Dock 主窗口的屏幕矩形（物理像素）。</summary>
