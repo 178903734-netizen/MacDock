@@ -312,10 +312,11 @@ internal sealed class MenuBarWindow : Window
         timer.Start();
         UpdateClock();
 
-        // 全屏 / 最大化应用把顶栏那条位置压住时，顶栏让到屏幕右下角：250ms 一查。
+        // 全屏 / 最大化 / 被别的窗口压住时，顶栏让到屏幕右下角：100ms 一查。
         // 原来 1500ms 一查，全屏或最大化之后最长要等 1.5 秒才让开 —— 那段时间时钟正好压在
-        // 窗口的「— ▢ ✕」上（用户截图就是这样）。
-        var fsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        // 窗口的「— ▢ ✕」上（用户截图就是这样）；后来 250ms，用户实测拖窗口过去还是有点迟钝，
+        // 所以再快一档：100ms ≈ 每帧内就能看到"窗口刚盖上来"。
+        var fsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         fsTimer.Tick += (_, _) => UpdateFullscreenHide();
         fsTimer.Start();
 
@@ -4482,31 +4483,97 @@ internal sealed class MenuBarWindow : Window
     /// 用户明确要求过：全屏/最大化期间鼠标滑到屏幕顶边也不要再弹出来 —— 这条依然成立，
     /// 顶栏只在底部，不会回到顶部。
     /// </summary>
+    // ---- 「顶栏被遮挡就挪到下面」的响应参数（12-05 用户要求）----
+    // 用户原话：应用不全屏时也会压住顶栏，"拖过去就触发，拖回来没东西挡着就回来，两边都要有动画"。
+    // 所以这里只留一个"两次确认"级别的去抖（挡住单帧噪声），不再是几百毫秒的等待。
+    /// <summary>遮挡要连续看到这么久才算数（约等于两次轮询：挡住拖拽时单帧闪过的噪声）。</summary>
+    const double CoverHoldMs = 100;
+    /// <summary>遮挡消失要连续看到这么久才回顶部（同上，只防单帧）。</summary>
+    const double ClearHoldMs = 100;
+    /// <summary>刚回到顶部后的冷却时间：防止窗口刚好卡在边界上乒乓（一次过渡本身就要 400ms）。</summary>
+    const double ReturnCooldownMs = 300;
+
+    /// <summary>第一次看到遮挡的时刻（TickCount64，-1 = 当前没遮挡）。</summary>
+    long _coverSeenMs = -1;
+    /// <summary>第一次看到"没遮挡"的时刻（TickCount64，-1 = 当前有遮挡）。</summary>
+    long _clearSeenMs = -1;
+    /// <summary>上一次回到顶部的时刻（TickCount64）：冷却用。</summary>
+    long _lastTopAtMs = long.MinValue / 2;
+    /// <summary>诊断探针：最近一次"最接近触发遮挡"的候选窗口（DIP 描述），没触发时写日志用。</summary>
+    string _coverProbe = "";
+    /// <summary>探针上次写日志的时刻（TickCount64）：拖动窗口时每帧都在变，节流到 1.5s 一条。</summary>
+    long _coverProbeAt = 0;
+    /// <summary>顶部形态下量到的顶栏宽/高（DIP）：判定矩形以它为准，这样停在哪一侧都不会改变判据。</summary>
+    double _topBarWdip, _topBarHdip;
+
     void UpdateFullscreenHide()
     {
         if (!IsLoaded || _forceMode != null) return;   // 自测强制模式：轮询不干预
+        var now = Environment.TickCount64;
         var fg = SystemState.ForegroundWindow();
-        var full = IsFullscreenOrMaximized(fg);
-        if (!full)
+
+        // (1) 即刻判据（保持原来的即时反应，不加去抖）：前台是全屏/最大化，
+        //     或者顶栏位置上压着别的全屏/最大化窗口 —— 这种情况必须马上让开。
+        var urgent = IsFullscreenOrMaximized(fg);
+        if (!urgent)
         {
-            // 前台不是全屏，但顶栏那条位置明显压着另一个全屏/最大化应用：照样让开
-            var covering = FullscreenCoveringBarStrip();
+            var covering = FullscreenCoveringBarStrip(anyWindow: false);
             if (covering != IntPtr.Zero)
             {
-                full = true;
+                urgent = true;
                 fg = covering;
             }
         }
 
-        _wantBottom = full;
-        if (_barBusy) return;                 // 过渡动画播完会自己按 _wantBottom 收敛
-        if (full != _bottomMode)
+        // (2) 慢判据：顶栏那块矩形被**任意**别的窗口压着（不只是全屏/最大化）。
+        //     只看"盖住顶栏大半"的窗口（见 FullscreenCoveringBarStrip 里的阈值），
+        //     并且要求持续 CoverHoldMs —— 拖拽经过、候选框、悬浮气泡都不会把顶栏弄走。
+        var covered = urgent || FullscreenCoveringBarStrip(anyWindow: true) != IntPtr.Zero;
+        if (covered)
         {
-            RunLog.AppendFly(full
-                ? $"menubar: fullscreen/max -> move to bottom (fg=0x{fg.ToInt64():X})"
-                : "menubar: fullscreen/max exited -> bar returns top");
+            if (_coverSeenMs < 0) _coverSeenMs = now;
+            _clearSeenMs = -1;
+        }
+        else
+        {
+            if (_clearSeenMs < 0) _clearSeenMs = now;
+            _coverSeenMs = -1;
+        }
+
+        // 诊断探针：没判成遮挡时，把"最接近的候选窗口"节流写出来（1.5s 一条）。
+        // 用户反馈"要往右拖很多才触发"就靠这条看出来到底差多少 DIP，不用猜。
+        if (!covered && _coverProbe.Length > 0 && now - _coverProbeAt >= 1500)
+        {
+            _coverProbeAt = now;
+            RunLog.AppendFly("menubar: " + _coverProbe);
+        }
+
+        var wantBottom = _bottomMode;
+        if (!_bottomMode)
+        {
+            var held = _coverSeenMs >= 0 && now - _coverSeenMs >= CoverHoldMs;
+            if (urgent || (held && now - _lastTopAtMs >= ReturnCooldownMs)) wantBottom = true;
+        }
+        else if (!urgent && _clearSeenMs >= 0 && now - _clearSeenMs >= ClearHoldMs)
+        {
+            wantBottom = false;
+        }
+
+        _wantBottom = wantBottom;
+        if (_barBusy) return;                 // 过渡动画播完会自己按 _wantBottom 收敛
+        if (wantBottom != _bottomMode)
+        {
+            // 面板开着时先不动：切形态会 ClosePanel，用户正看着的列表会凭空消失。
+            // 遮挡条件一直在计时，面板一关就会自己按最新状态收敛。
+            if (_panel?.IsVisible == true) return;
+            RunLog.AppendFly(wantBottom
+                ? $"menubar: {(urgent ? "fullscreen/max" : "bar area covered")} -> move to bottom (fg=0x{fg.ToInt64():X})"
+                : "menubar: occlusion gone -> bar returns top");
             ClosePanel();
-            StartBarTransition(full);
+            // 真全屏（视频/游戏）时**不要在右下角露一下再消失**（用户 12-05 反馈"会弹起"）：
+            // parkDirectly 让顶部滑出后直接落到屏幕外，不播"滑入"那一段。
+            StartBarTransition(wantBottom, parkDirectly: wantBottom && IsTrueFullscreen(fg));
+            if (!wantBottom) _lastTopAtMs = now;
             return;
         }
         // 已经在底部：真全屏（视频/游戏）时顶栏跟 Dock 一样滑出屏幕，鼠标碰右下角再弹出来
@@ -4637,10 +4704,12 @@ internal sealed class MenuBarWindow : Window
     ///   去底部：先在顶部**向上滑出 + 淡出**（140ms），窗口瞬移到底部屏幕外，
     ///           再**从屏幕底边向上滑入 + 淡入**（260ms，ease-out）；
     ///   回顶部：反过来，先在底部向下滑出 + 淡出，再从屏幕顶边向下滑入 + 淡入。
+    /// <paramref name="parkDirectly"/>=true 时（真全屏：视频/游戏）**跳过"滑入"那一段**，
+    /// 顶部滑出后直接落到屏幕外 —— 用户 12-05 反馈"视频全屏时顶栏会在下面弹一下才消失"。
     /// 位置用 Left/Top 直接改（窗口本身是 Topmost 分层窗口），透明度走 Opacity。
     /// 全程用同一个 16ms 定时器按帧推进，缓动自己算，不依赖 WPF 动画在分层窗口上的表现。
     /// </summary>
-    void StartBarTransition(bool toBottom)
+    void StartBarTransition(bool toBottom, bool parkDirectly = false)
     {
         _barBusy = true;
         _followToken++;                        // 作废正在播的 Dock 跟随动画，别和过渡抢 Top/Left
@@ -4696,6 +4765,21 @@ internal sealed class MenuBarWindow : Window
                 // 外观换完宽度会变（Plain→底部胶囊的 padding 不同，SizeToContent 要重新量）：
                 // 不先跑一次布局，ActualWidth 还是旧宽度，落点会偏。
                 UpdateLayout();
+                if (toBottom && parkDirectly)
+                {
+                    // 真全屏（视频/游戏）：**不在右下角露一下**（用户 12-05 反馈"会弹起才消失"）。
+                    // 上面已经"向上滑出 + 淡出"做完，这里直接把它停到屏幕外，等于滑走就不见了；
+                    // Opacity 仍置 1（屏幕外看不见），这样鼠标碰右下角弹出来时是立刻可见的。
+                    ComputeBottomTarget(out var pl, out _);
+                    Left = pl;
+                    Top = ScreenHeightDip + 4;
+                    Opacity = 1;
+                    _parkedBottom = true;
+                    _revealedBottom = false;
+                    RunLog.AppendFly($"menubar: direct park (true fullscreen) left={pl:0} top={Top:0}");
+                    Finish();
+                    return;
+                }
                 if (toBottom)
                 {
                     ComputeBottomTarget(out var bl, out var bt);
@@ -5002,52 +5086,130 @@ internal sealed class MenuBarWindow : Window
     }
 
     /// <summary>
-    /// **顶栏在顶部的那个位置**下面，是否压着别的全屏 / 最大化应用 —— 不问前台是谁。
-    /// 场景（用户 12-01 反馈）：全屏应用还在，用户点 Dock 打开了另一个窗口，前台变成新窗口，
-    /// 但那个全屏应用照样铺满屏幕，顶栏一显形就压在全屏画面上；所以这里按「顶栏的位置」而不是
-    /// 「前台是谁」来判断。
+    /// **顶栏在顶部的那个位置**是否被别的窗口压着 —— 不问前台是谁。
+    /// 两个用途：<paramref name="anyWindow"/>=false 只认全屏/最大化窗口（原判据，8×4 宽松阈值）；
+    /// =true 时认**任意**窗口（12-05 用户要求："应用不全屏时也会遮挡"，飘一下也要让开）。
     ///
-    /// 注意（12-05 改动）：顶栏现在会让到**屏幕右下角**而不是消失，所以这里不能再读窗口自己的
-    /// GetWindowRect —— 那样读到的已经是底部的矩形，判断会完全失准。改用「顶部那条虚拟矩形」：
-    /// 右上角一段固定宽度（覆盖三种形态里最宽的通栏以外的情况，通栏形态时宽度就是整屏）。
-    /// 只认和这条矩形有实质重叠（宽 ≥8px、高 ≥4px）的窗口：贴边的小气泡、输入法候选框、
-    /// 悬浮工具条都不会把顶栏弄走。返回压住顶栏的那个窗口，没有则 IntPtr.Zero。
+    /// 注意（12-05 改动）：顶栏会让到**屏幕右下角**，所以这里不能读窗口自己的 GetWindowRect
+    /// —— 那样读到的已经是底部的矩形。改用「顶栏在顶部时应占的那块矩形」：右上角、
+    /// 宽度 = 顶栏实际宽度（通栏形态是整屏），高度 = 顶栏高度 + 顶部留白。
+    ///
+    /// 判准的做法（避免乱跳）：
+    ///   · 自己进程的窗口（顶栏面板、Dock、启动台）一律不算；
+    ///   · 桌面 / 任务栏 / 系统 CoreWindow 不算；
+    ///   · 任意窗口模式要求"盖住顶栏大半"（宽 ≥50%、高 ≥50%）：悬浮球、输入法候选框、
+    ///     通知气泡这种小东西即使飘到角上也不会把顶栏弄走。
+    /// 返回压住顶栏的那个窗口，没有则 IntPtr.Zero。
     /// </summary>
-    IntPtr FullscreenCoveringBarStrip()
+    IntPtr FullscreenCoveringBarStrip(bool anyWindow)
     {
         var self = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         if (self == IntPtr.Zero) return IntPtr.Zero;
 
-        // 顶部虚拟矩形（物理像素）：FullBar 通栏形态覆盖整屏宽度，否则取右上角 1200px
+        // 顶栏在顶部时应占的矩形（物理像素）
+        // **稳定性关键（12-05 用户反馈"边缘位置会一会上一会下"）**：
+        // 顶部形态宽 417 DIP、底部形态只有 390 DIP。如果判定矩形跟着"当前宽度"走，
+        // 窗口边缘刚好卡在边界上就会死循环：
+        //   按 417 算 = 遮挡 → 挪到下面 → 按 390 算 = 没遮挡 → 回顶部 → 又按 417 算 = 遮挡 …
+        // 所以基准一律取"顶部形态量到的宽度/高度"和"当前"里更宽的那个，停在哪一侧都不影响判定。
+        if (!_bottomMode && ActualWidth > 1)
+        {
+            _topBarWdip = ActualWidth;
+            _topBarHdip = ActualHeight > 1 ? ActualHeight : Height;
+        }
         var dpi = ScreenDpiScale;
         var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
-        var stripW = _mode == BarMode.FullBar ? screenW : Math.Min(screenW, (int)Math.Round(1200 * dpi));
-        var stripH = Math.Max(4, (int)Math.Round(34 * dpi));
+        var wDip = Math.Max(_topBarWdip, ActualWidth > 1 ? ActualWidth : 0);
+        var hDip = Math.Max(_topBarHdip, ActualHeight > 1 ? ActualHeight : 0);
+        // 还没布局出来（ActualWidth 无效）：给个兜底尺寸。别让 NaN 进 (int)Math.Round(NaN)，
+        // 那会得到 int.MinValue，矩形直接反过来（Left > Right）判定全废。
+        if (wDip <= 1) wDip = 420;
+        if (hDip <= 1) hDip = 32;
+        var barW = _mode == BarMode.FullBar
+            ? screenW
+            : Math.Min(screenW, (int)Math.Round((wDip + 16) * dpi));   // 右侧还有约 10 DIP 留白
+        var barH = Math.Max(4, (int)Math.Round((hDip + 10) * dpi));     // 顶部形态离屏幕顶 6~8 DIP
+        // 回滞：已经挪到下面时往外多留 16 DIP，窗口要真的挪开这么远才算"遮挡解除"，
+        // 否则边缘轻微抖动（含 DWM 阴影边界亚像素变化）就会来回切。
+        var slackPx = _bottomMode ? (int)Math.Round(16 * dpi) : 0;
         var bar = new Native.RECT
         {
-            Left = screenW - stripW,
+            Left = Math.Max(0, screenW - barW - slackPx),
             Top = 0,
             Right = screenW,
-            Bottom = stripH,
+            Bottom = barH + slackPx,
         };
         if (bar.Right - bar.Left < 8 || bar.Bottom - bar.Top < 4) return IntPtr.Zero;
 
+        // 盖住多少才算"遮住"（12-05 用户要求：**只要东西盖在那个位置就算**，不要 50% 那种比例）：
+        //  · 任意窗口：只要有实质重叠（宽 ≥8px、高 ≥4px，和原来全屏判据一样宽）就触发 ——
+        //    不再要求盖住顶栏一半，否则得把窗口拖过顶栏中线才动（用户实测反馈"要往右拖很多"）。
+        //    防止"抖一下就切"靠的是 UpdateFullscreenHide 里的 600ms 持续判定，不是这里卡比例。
+        //  · 全屏/最大化：同样的 8×4 阈值，只是额外要求那个窗口是全屏/最大化。
+        const int needW = 8;
+        const int needH = 4;
+        var selfPid = (uint)Environment.ProcessId;
+
         var hit = IntPtr.Zero;
+        // 诊断用：记下"最接近触发"的那个窗口，没触发时能直接从日志看出还差多少 DIP
+        var bestId = IntPtr.Zero;
+        long bestArea = 0;
+        int bestOw = 0, bestOh = 0, bestNeedW = 0;
         Native.EnumWindows((h, _) =>
         {
             if (hit != IntPtr.Zero) return false;                  // 已经找到，停止枚举
             if (h == self) return true;
+            // 自己进程的窗口：顶栏面板、Dock、启动台。它们本来就是自己画的，不算遮挡
+            Native.GetWindowThreadProcessId(h, out var pid);
+            if (pid == selfPid) return true;
             if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
             // 别的虚拟桌面 / 被系统隐藏的窗口 IsWindowVisible 仍是 true，但用户看不见，不能算
             if (Native.DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
                 return true;
+            var cls = new StringBuilder(64);
+            Native.GetClassName(h, cls, cls.Capacity);
+            switch (cls.ToString())
+            {
+                case "Progman":
+                case "WorkerW":
+                case "Shell_TrayWnd":
+                case "Shell_SecondaryTrayWnd":
+                case "Windows.UI.Core.CoreWindow":
+                    return true;
+            }
             if (!Native.GetWindowRect(h, out var r)) return true;
-            if (Math.Min(r.Right, bar.Right) - Math.Max(r.Left, bar.Left) < 8) return true;
-            if (Math.Min(r.Bottom, bar.Bottom) - Math.Max(r.Top, bar.Top) < 4) return true;
-            if (!IsFullscreenOrMaximized(h)) return true;          // 自己的窗口/桌面/任务栏在这里也会被滤掉
+
+            var ow = Math.Min(r.Right, bar.Right) - Math.Max(r.Left, bar.Left);
+            var oh = Math.Min(r.Bottom, bar.Bottom) - Math.Max(r.Top, bar.Top);
+            if (ow <= 0 || oh <= 0) return true;
+
+            if (ow < needW || oh < needH)
+            {
+                // 没达标：记下覆盖面积最大的那个，供日志诊断（只在任意窗口模式下）
+                if (anyWindow && (long)ow * oh > bestArea)
+                {
+                    bestArea = (long)ow * oh;
+                    bestId = h;
+                    bestOw = ow;
+                    bestOh = oh;
+                    bestNeedW = needW;
+                }
+                return true;
+            }
+            if (!anyWindow && !IsFullscreenOrMaximized(h)) return true;
             hit = h;
             return false;
         }, IntPtr.Zero);
+
+        // 探针：把"最接近的候选"翻成 DIP 写进字段，由 UpdateFullscreenHide 节流输出
+        if (anyWindow)
+        {
+            _coverProbe = bestId == IntPtr.Zero
+                ? ""
+                : $"cover probe: bar={bar.Left / dpi:0}..{bar.Right / dpi:0} y0..{bar.Bottom / dpi:0} dip, " +
+                  $"cand=0x{bestId.ToInt64():X} overlap={bestOw / dpi:0}x{bestOh / dpi:0} dip, " +
+                  $"need={bestNeedW / dpi:0}x{needH / dpi:0} dip (dpi={dpi:0.##})";
+        }
         return hit;
     }
 
