@@ -91,6 +91,15 @@ internal sealed class StageManager : IDisposable
     /// <summary>有新的顶层窗口出现（Dock 的事件钩子会立刻推一下，不等 300ms 轮询）。</summary>
     private bool _discoverSoon;
     private bool _discoverQueued;
+    /// <summary>
+    /// 这个时刻之前的前台变化一律不当成"用户想切组"。
+    /// 最小化之后系统会把焦点交给别的窗口，那个前台事件不代表用户想看别的应用 ——
+    /// 12-06 用户要求：最小化后舞台空着，等他自己点缩略图，不要自动把别的应用推上来。
+    /// </summary>
+    private long _noAutoSwitchUntil;
+    private const long NoAutoSwitchAfterMinimizeMs = 2000;
+    /// <summary>上次重算"缩略图列有没有被界面压住"的时刻（鼠标钩子里节流用）。</summary>
+    private long _coverAt;
 
     private DispatcherTimer? _tick;
 
@@ -199,7 +208,7 @@ internal sealed class StageManager : IDisposable
                 l.DodgeEnded += OnDodgeEnded;
                 _layer = l;
             }
-            _layer.UpdateSide(_wantRight);
+            _layer.UpdateSide(_layout);
             _layer.SetStackNearHit(_layout.PointerNearStack);
 
             // macOS 的台前调度不盖桌面：桌面照常可见，只是窗口被收走。所以这里不抓任何背景。
@@ -427,7 +436,7 @@ internal sealed class StageManager : IDisposable
             _sideQueued = true;      // 动画忙：Tick 空闲时重放
             return;
         }
-        _layer.UpdateSide(right);
+        _layer.UpdateSide(_layout);
         _layer.SetStackNearHit(_layout.PointerNearStack);
         PushScene(null);            // 新槽位整列弹簧滑过去
         RunLog.AppendFly($"stage: stack side -> {(right ? "right" : "left")}");
@@ -445,11 +454,57 @@ internal sealed class StageManager : IDisposable
         try
         {
             var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
-            if (!dragging) return;                       // 松开后的恢复由渲染线程自己判断
-            if (_layout.PointerNearStack(x, y))
-                _layer.BeginDodge();                     // 拖着窗口靠近缩略图列：整列让开
+            if (dragging && _layout.PointerNearStack(x, y))
+                _layer.BeginDodge();                     // 拖着窗口靠近缩略图列：整列提前让开
+            // 拖动中窗口矩形一直在变：节流重算"有没有界面压在列上"，让位判定跟得上（钩子线程，只发信号）
+            var now = _clock.ElapsedMilliseconds;
+            if (now - _coverAt > 80)
+            {
+                _coverAt = now;
+                _ = Task.Run(() => { try { _layer?.SetStackCovered(IsStackCovered()); } catch { } });
+            }
         }
         catch { /* 钩子线程上的异常不能往外抛 */ }
+    }
+
+    /// <summary>
+    /// 有没有别的应用界面压在缩略图列上（窗口被挪到列上 / 最大化 / 全屏）。
+    /// 压着就让整列让开，鼠标移到列上再弹回来（见 StageLayer 的避让判定）。
+    /// </summary>
+    private bool IsStackCovered()
+    {
+        var l = _layout;
+        if (l == null) return false;
+        var self = (uint)Environment.ProcessId;
+        var minOverlap = 12 * _dpi;      // 擦边不算：至少压进来这么多才算"界面在列上"
+        var covered = false;
+
+        Native.EnumWindows((h, _) =>
+        {
+            try
+            {
+                if (covered) return false;
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
+                Native.GetWindowThreadProcessId(h, out var pid);
+                if (pid == 0 || pid == self) return true;          // 自己的图层 / Dock / 顶栏不算
+                var ex = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
+                if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
+                var cls = new System.Text.StringBuilder(64);
+                Native.GetClassName(h, cls, 64);
+                if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return true;
+                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
+                    return true;                                   // 别的虚拟桌面上的窗口
+                var r = RunningApps.VisibleRectPx(h);
+                if (r == null || !RunningApps.IsUsableRect(r.Value)) return true;
+                var v = r.Value;
+                var ox = Math.Min(v.Right, l.CardLeft + l.CardWidth) - Math.Max(v.Left, l.CardLeft);
+                var oy = Math.Min(v.Bottom, l.ColumnBottom) - Math.Max(v.Top, l.ColumnTop);
+                if (ox > minOverlap && oy > minOverlap) covered = true;
+            }
+            catch { /* 单个窗口取不到矩形不影响其它 */ }
+            return true;
+        }, IntPtr.Zero);
+        return covered;
     }
 
     private void OnDodgeEnded()
@@ -523,6 +578,7 @@ internal sealed class StageManager : IDisposable
     public void OnForeground(IntPtr hwnd)
     {
         if (!_enabled || hwnd == IntPtr.Zero) return;
+        if (_clock.ElapsedMilliseconds < _noAutoSwitchUntil) return;   // 刚最小化：焦点变化不算切组
         if (!_wins.TryGetValue(hwnd, out var w)) return;
         _layer?.AnchorBack();
         if (!w.InStack || Native.IsIconic(hwnd)) return;
@@ -537,6 +593,7 @@ internal sealed class StageManager : IDisposable
     public void MinimizeNow(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+        _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterMinimizeMs;
         if (!_wins.TryGetValue(hwnd, out var w))
         {
             Native.MinimizeWindow(hwnd);      // 没跟踪到：动作必须补上，动画交给系统
@@ -560,6 +617,7 @@ internal sealed class StageManager : IDisposable
         var layer = _layer;
         if (layer == null) { Native.MinimizeWindow(w.Hwnd); return; }
         var epoch = _epoch;
+        _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterMinimizeMs;
         _mode = Mode.Switching;
         // 看门狗按 _switchAt 判断"卡死超 4 秒"。这里不刷新的话它拿的还是上一次切换的起点：
         // 最小化动画开跑才 130ms 就被误判超时强拉 force recover（12-06 日志 10:20:37 实录），
@@ -613,6 +671,7 @@ internal sealed class StageManager : IDisposable
     public bool OnMinimize(IntPtr hwnd)
     {
         if (!_enabled || _mode == Mode.Off) return false;
+        _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterMinimizeMs;
         if (!_wins.TryGetValue(hwnd, out var w)) return false;   // 没跟踪的窗口交给 Dock 正常处理
         if (w.InStack) return true;              // 本来就在卡片列里：没什么可播的
         // 接管就关掉系统过渡：Dock 侧认领如果也压在这扇窗口上，会以为 genie 要播——
@@ -751,7 +810,7 @@ internal sealed class StageManager : IDisposable
             var w = wins[i];
             try
             {
-                var s = RunningApps.CaptureViaDwm(w.Hwnd, 1280);
+                var s = RunningApps.CaptureViaDwm(w.Hwnd, 960);
                 if (s != null && RunningApps.IsUnusableShot(s)) s = null;
                 shots[i] = (w, s, RunningApps.VisibleRectPx(w.Hwnd));
             }
@@ -863,15 +922,17 @@ internal sealed class StageManager : IDisposable
         long tMark = 0, tCapture = 0, tPark = 0, tSettle = 0, tPaint = 0;
         try
         {
-            // 1) 马上要被代理盖住的窗口先抓一张最新画面（抓图期间屏幕上什么都没变）
-            if (!skipCapture)
-                await CaptureAsync(toStack.Where(w => !Native.IsIconic(w.Hwnd) && !w.Parked).ToList());
+            // 1) 抓图与舞台矩形并行：点击后屏幕完全静止的抓图是切换"慢半拍"的主体（实测 77~333ms），
+            //    布局是纯数学，排在抓图后面就是白等（12-06f）。
+            var captureTask = skipCapture
+                ? Task.CompletedTask
+                : CaptureAsync(toStack.Where(w => !Native.IsIconic(w.Hwnd) && !w.Parked).ToList());
+            // 2) 目标组的舞台矩形（按窗口自己的尺寸算）—— 先算出来，2b 的 Fresh 摆位马上要用
+            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList());
+            await captureTask;
             if (epoch != _epoch) return;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
             tCapture = tMark;
-
-            // 2) 目标组的舞台矩形（按窗口自己的尺寸算）
-            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList());
 
             // 2b) 刚出现的窗口立刻摆到它的舞台矩形上（赶在它被用户看清之前）。
             //     从 Dock 打开的应用不该"先在应用自己要的位置露一下，再跳到舞台"——
@@ -918,9 +979,10 @@ internal sealed class StageManager : IDisposable
                 if (!oldSlots.TryGetValue(w, out var from)) continue;      // 原来不在卡片列里：不播
                 var to = i < stageRects.Count ? stageRects[i] : w.RectPx;
                 entering.Add((w, to));
+                // omega 58 ≈ ~170ms 收敛；NeedEnter = 到位即报 EnterDone，第 6 步不等旧组尾巴
                 scene.Above.Add(MakeQuad(w, w.AboveQuadId, from, to,
                     delayMs, alpha: 1, hitTest: false, above: true,
-                    tilt: 0, fromTilt: 1, omega: 40));
+                    tilt: 0, fromTilt: 1, omega: 58, needEnter: true));
             }
 
             layer.Show(true, scene.Above.Count > 0);     // 先显示再提交：渲染线程处理新场景时过渡层必须已经可见
@@ -946,8 +1008,12 @@ internal sealed class StageManager : IDisposable
             tPark = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
 
-            // 6) 等两组代理都收敛（入场代理用快弹簧，这一段就是"真窗口还没上屏"的死区）
-            await WaitSettledAsync(900);
+            // 6) 只等入场代理到位（卡片列→舞台那一段）。旧组滑进卡片列的尾巴不等了：
+            //    视线焦点已经在舞台上，列那边的尾巴收没收完根本看不出来 —— 12-06f 之前
+            //    这里等全场收敛（settle 实测 335~470ms），是"过程感明显"的最大一段。
+            //    没有入场代理（新窗口直入 / 只进列）照旧等收敛，promote 才不会吃掉飞行中的代理。
+            if (entering.Count > 0) await WaitEnterDoneAsync(layer, 500);
+            else await WaitSettledAsync(500);
             if (epoch != _epoch) return;
             tSettle = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
@@ -962,6 +1028,10 @@ internal sealed class StageManager : IDisposable
             }
             tPaint = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
+
+            // 7b) 揭示已经完成（用户看到真窗口了），这里只等旧组滑进卡片列的尾巴落定
+            //     —— promote 换层时静态卡才冒出来，飞行中的代理没落定就会和它重影一瞬。
+            if (entering.Count > 0) await WaitSettledAsync(400);
 
             // 8) 两阶段换层：
             //    8a) 背景层开始画 toStack 的静态卡片，过渡层的代理原地留着（已收敛，不会动），
@@ -1024,6 +1094,22 @@ internal sealed class StageManager : IDisposable
         layer.Settled += h;
         try { await Task.WhenAny(tcs.Task, Task.Delay(maxMs)); }
         finally { layer.Settled -= h; }
+    }
+
+    /// <summary>等入场代理（卡片列→舞台）到位：渲染线程在最后一张 NeedEnter 代理收敛时回调一次。</summary>
+    private async Task WaitEnterDoneAsync(StageLayer layer, int maxMs)
+    {
+        var tcs = new TaskCompletionSource();
+        Action? h = null;
+        h = () => { layer.EnterDone -= h; tcs.TrySetResult(); };
+        layer.EnterDone += h;
+        try
+        {
+            // 先挂事件再查标记：查到 false 说明到位事件已经在挂上之前发过了，直接过
+            if (!layer.HasPendingEnter) return;
+            await Task.WhenAny(tcs.Task, Task.Delay(maxMs));
+        }
+        finally { layer.EnterDone -= h; }
     }
 
     /// <summary>等这批真窗口画好内容：连续两次（间隔 40ms）DWM 抓图都"有内容"就算画好。</summary>
@@ -1148,12 +1234,14 @@ internal sealed class StageManager : IDisposable
     /// 飞行中的代理不带应用角标（IconTexKey=0）：角标只在停稳的静态卡上出现。
     /// 12-06 用户反馈"切换动画带上图标，动画一完图标突然消失会闪一下"——代理撤掉时角标跟着消失就是那个闪。</summary>
     private StageQuad MakeQuad(Win w, int id, WRect from, WRect to, double delayMs,
-        double alpha, bool hitTest, bool above, double tilt = 0, double fromTilt = 0, double omega = 0)
+        double alpha, bool hitTest, bool above, double tilt = 0, double fromTilt = 0, double omega = 0,
+        bool needEnter = false)
     {
         return new StageQuad
         {
             Id = id,
             TexKey = w.TexKey,
+            NeedEnter = needEnter,
             X = to.Left, Y = to.Top, W = to.Width, H = to.Height,
             HasFrom = true,
             FromX = from.Left, FromY = from.Top, FromW = from.Width, FromH = from.Height,
@@ -1248,6 +1336,11 @@ internal sealed class StageManager : IDisposable
         var now = _clock.ElapsedMilliseconds;
         if (now - _anchorAt > 2000) { _anchorAt = now; _layer.AnchorBack(); }
 
+        // 缩略图列上有没有别的应用界面压着（窗口挪过来 / 最大化 / 全屏）：
+        // 压着就让位，鼠标移到列上再弹回来。枚举窗口放后台线程，别占 UI 线程。
+        var layer = _layer;
+        _ = Task.Run(() => { try { layer.SetStackCovered(IsStackCovered()); } catch { } });
+
         // 忙标记自愈：某个早已放弃的流程把 _busy 攥在手里不放（历史上真出过），收回来
         ReapStaleBusy(now);
 
@@ -1306,7 +1399,7 @@ internal sealed class StageManager : IDisposable
             if (_sideQueued)
             {
                 _sideQueued = false;
-                _layer?.UpdateSide(_wantRight);
+                _layer?.UpdateSide(_layout);
                 if (_layer != null && _layout != null) _layer.SetStackNearHit(_layout.PointerNearStack);
                 PushScene(null);
             }

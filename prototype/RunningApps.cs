@@ -25,11 +25,15 @@ internal static class RunningApps
     };
 
     /// <summary>
-    /// 输入法进程不进 Dock：输入时它们会弹出候选/状态窗口，被当成"应用"塞进 Dock。
-    /// Dock 只画应用，不画输入法（输入法状态在顶栏菜单栏里）。
+    /// 不进 Dock 的进程：输入法（候选/状态窗）+ 常驻后台工具。
+    /// 输入法弹候选窗会被当"应用"塞进 Dock；后台工具（如 Ruiss 跨屏键鼠：
+    /// 它的全屏护盾窗 RuissShieldWindow 切屏瞬间短暂可见，面积 2.7M + 带标题，
+    /// 骗过面积过滤，Dock 和台前调度缩略图里就会冒出来，12-06 实测探针）整进程不收。
     /// </summary>
     private static readonly HashSet<string> SkipProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
+        // 后台工具（整进程过滤：护盾/边缘热区/托盘窗都不是"应用"）
+        "ruiss",
         // 微信输入法（WeType）
         "wetype_renderer", "wetype_server", "wetype_service", "wetype_update", "WeType", "WeChatIME",
         "SogouInput", "SGTool", "SogouImeBroker", "SogouCloud",

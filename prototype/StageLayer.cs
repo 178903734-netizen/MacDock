@@ -33,6 +33,8 @@ internal struct StageQuad
     public double FromTilt;
     /// <summary>这一张的弹簧角频率（0 = 用默认 OmegaMove）。入场代理用更快的弹簧换更短的死区。</summary>
     public double Omega;
+    /// <summary>入场代理（卡片列→舞台）：到位即触发 EnterDone，UI 线程用它提前揭示真窗口（12-06f）。</summary>
+    public bool NeedEnter;
     public double RadiusPx, ShadowPx, ShadowAlpha;
     /// <summary>画序：小的先画（被后画的盖住）。悬停的卡片抬到别的卡片上面。</summary>
     public int Z;
@@ -190,6 +192,8 @@ float4 PSMain(VSOut i) : SV_Target
         public double IconRatio, IconRadiusRatio;
         public bool Seen;
         public bool Animating;
+        /// <summary>入场代理：到位后配合 _enterPending 触发 EnterDone（渲染线程读）。</summary>
+        public bool NeedEnter;
         /// <summary>悬停展开倍率（1 = 原大小）。展开在渲染线程里做：卡片跟着指针连续变化。</summary>
         public double Expand = 1, VExpand;
         /// <summary>拖拽避让量 0..1（0 = 原位，1 = 完全滑出屏幕）。弹簧驱动。</summary>
@@ -217,7 +221,7 @@ float4 PSMain(VSOut i) : SV_Target
     private const int VertCapacity = MaxQuads * 6;
     /// <summary>代理纹理宽度上限（像素）：再大对堆叠缩略图没有收益，显存却是平方级。</summary>
     private const int MaxTexWidth = 1280;
-    private const double OmegaMove = 28;
+    private const double OmegaMove = 46;
     private const double AlphaDurMs = 150;
     /// <summary>悬停卡片放大倍率（对齐 macOS：悬停的缩略图显著变大、向侧面展开）。</summary>
     private const double HoverExpand = 1.12;
@@ -273,6 +277,27 @@ float4 PSMain(VSOut i) : SV_Target
     private int _vx, _vy, _vw, _vh;
     /// <summary>缩略图列在哪一侧（决定透视的"侧身"方向和角标挂哪一角）。</summary>
     private bool _right;
+    /// <summary>背景层四周的留白（阴影+展开）和角标外悬量：换边时用它重算背景层的 X。</summary>
+    private int _pad, _badge;
+    /// <summary>
+    /// 避让会话期间背景层被抬到了 TOPMOST：缩略图滑回来时必须压在应用窗口上面，还得能点选。
+    /// 会话结束（指针离开列附近 + 整列已滑回原位）才放回"所有应用窗口下面"。
+    /// </summary>
+    private volatile bool _topRaised;
+    /// <summary>有别的应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）。由调度器推过来。</summary>
+    private volatile bool _covered;
+
+    /// <summary>告诉渲染层"缩略图列现在被应用界面压着"。可以在后台线程调用。</summary>
+    public void SetStackCovered(bool covered)
+    {
+        if (covered == _covered) return;
+        _covered = covered;
+        _wake.Set();
+    }
+
+    /// <summary>背景层左上角的 X（物理像素）。左列时角标悬在卡片左缘外侧，右列时悬在右缘外侧。</summary>
+    private int BackX(StageLayout layout) =>
+        (int)Math.Floor(layout.Right ? layout.CardLeft - _pad : layout.CardLeft - _pad - _badge);
 
     /// <summary>最新场景里"能吃点击的卡片矩形"（屏幕物理像素）+ 对应 id。渲染线程写、UI 线程读。</summary>
     private readonly object _hitLock = new();
@@ -293,6 +318,18 @@ float4 PSMain(VSOut i) : SV_Target
     /// <summary>一段动画收敛（所有弹簧到位、所有淡入淡出走完）时回调一次。</summary>
     public event Action? Settled;
 
+    /// <summary>
+    /// 入场代理（卡片列 → 舞台）到位：不用等整场动画收敛，UI 线程用这个决定何时揭示真窗口
+    /// （12-06f：切换时长压缩到一半的主开关 —— 以前要等两组弹簧全收敛才揭示，可见过程太长）。
+    /// </summary>
+    public event Action? EnterDone;
+
+    /// <summary>还有入场代理在飞（true = UI 线程可以挂 EnterDone 等）。</summary>
+    public bool HasPendingEnter => _enterPending;
+
+    /// <summary>入场代理是否还没到位（UI 线程提交场景时置位，渲染线程清零）。仅对 NeedEnter 的代理计时。</summary>
+    private volatile bool _enterPending;
+
     // ---------------- 生命周期 ----------------
 
     public bool Initialize(Dispatcher ui, StageLayout layout)
@@ -310,14 +347,15 @@ float4 PSMain(VSOut i) : SV_Target
             _fly.X = _vx; _fly.Y = _vy; _fly.W = _vw; _fly.H = _vh;
             // 背景层只盖缩略图列：卡片只占屏幕一条，4K 全屏 swapchain 每帧要合成 830 万像素，
             // 缩到列宽之后只有 ~1/7。顺带的好处是它不再压在舞台/桌面上，命中判定范围也小了一圈。
-            var pad = (int)Math.Ceiling(layout.ShadowReserve);
-            var badge = (int)Math.Ceiling(layout.BadgeSize * (StageLayout.BadgeOverhang + 0.1));
-            var bx = Math.Clamp((int)Math.Floor(layout.CardLeft) - pad - badge, _vx, _vx + _vw - 16);
-            var bw = Math.Clamp((int)Math.Ceiling(layout.CardWidth) + pad * 2 + badge, 16, _vx + _vw - bx);
-            var by = Math.Clamp((int)Math.Floor(layout.ColumnTop) - pad, _vy, _vy + _vh - 16);
-            var bh = Math.Clamp((int)Math.Ceiling(layout.ColumnBottom - layout.ColumnTop) + pad * 2,
-                16, _vy + _vh - by);
-            _back.X = bx; _back.Y = by; _back.W = bw; _back.H = bh;
+            //
+            // 尺寸对左右两边是同一个值（列宽、列高、阴影留白都跟贴哪一侧无关），只有 X 不同 ——
+            // 所以换边时整块平移窗口就行，swapchain 一次定死永不 resize（resize 会冻结 86~133ms）。
+            _pad = (int)Math.Ceiling(layout.ShadowReserve);
+            _badge = (int)Math.Ceiling(layout.BadgeSize * (StageLayout.BadgeOverhang + 0.1));
+            _back.W = (int)Math.Ceiling(layout.CardWidth) + _pad * 2 + _badge;
+            _back.H = (int)Math.Ceiling(layout.ColumnBottom - layout.ColumnTop) + _pad * 2;
+            _back.X = BackX(layout);
+            _back.Y = (int)Math.Floor(layout.ColumnTop) - _pad;
 
             CreateWindows();
             if (_back.Hwnd == IntPtr.Zero || _fly.Hwnd == IntPtr.Zero) return false;
@@ -508,24 +546,53 @@ float4 PSMain(VSOut i) : SV_Target
     {
         if (dodge == _stackDodged) return;
         _stackDodged = dodge;
+        if (dodge) RaiseTop();   // 让开之前先抬到最上：等它滑回来时必须压在应用窗口上面、并且点得到
         _wake.Set();
-        if (!dodge)
-            try { _ui?.BeginInvoke(new Action(() => { try { DodgeEnded?.Invoke(); } catch { } })); } catch { }
+    }
+
+    /// <summary>把背景层抬到 TOPMOST（缩略图要盖在用户拖过来的窗口上面，并且吃点击）。</summary>
+    private void RaiseTop()
+    {
+        if (_topRaised) return;
+        _topRaised = true;
+        if (_back.Hwnd == IntPtr.Zero) return;
+        // HWND_TOPMOST | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        Native.SetWindowPos(_back.Hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
     }
 
     /// <summary>把整列缩略图滑出屏幕（用户把窗口拖到列上时调用，带弹簧动画）。</summary>
     public void BeginDodge() => ApplyDodge(true);
 
-    /// <summary>避让结束（整列滑回原位）时在 UI 线程回调一次。</summary>
+    /// <summary>避让会话结束（整列已滑回原位、指针离开列附近，背景层放回应用窗口下面）时在 UI 线程回调一次。</summary>
     public event Action? DodgeEnded;
 
-    /// <summary>缩略图列换到另一侧（设置页切换左右时调用；卡片弹簧会从旧位置滑过去）。</summary>
-    public void UpdateSide(bool right)
+    /// <summary>
+    /// 缩略图列换到另一侧（设置页切换左右时调用；卡片弹簧会从旧位置滑过去）。
+    /// 背景层整块平移到新的一侧：左右两边的列宽/列高完全相同，只挪 X，不碰 swapchain 尺寸。
+    /// </summary>
+    public void UpdateSide(StageLayout layout)
     {
-        _right = right;
+        _right = layout.Right;
         _stackDodged = false;   // 换边/重开时清掉避让状态，否则卡片会卡在屏幕外
+        _topRaised = false;
+        _covered = false;       // 布局变了，下一轮 Tick 会重新判定有没有界面压着
         foreach (var rt in _rts.Values) rt.Dg = 0;   // 换边时清掉残留避让，避免卡片从屏幕外滑回来
+        MoveBack(layout);
+        AnchorBack();
         _wake.Set();
+    }
+
+    /// <summary>把背景层窗口挪到布局指定的那一侧（只挪位置，大小永远不变）。</summary>
+    private void MoveBack(StageLayout layout)
+    {
+        var x = BackX(layout);
+        var y = (int)Math.Floor(layout.ColumnTop) - _pad;
+        if (x == _back.X && y == _back.Y) return;
+        _back.X = x; _back.Y = y;
+        _back.Dirty = true;
+        if (_back.Hwnd == IntPtr.Zero) return;
+        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE（z 序交给 AnchorBack）
+        Native.SetWindowPos(_back.Hwnd, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
     }
 
     /// <summary>卡片当帧的显示矩形：悬停展开 + 邻卡推挤 + 拖拽避让位移都在里面。</summary>
@@ -802,6 +869,7 @@ float4 PSMain(VSOut i) : SV_Target
     public void AnchorBack()
     {
         if (_back.Hwnd == IntPtr.Zero) return;
+        if (_topRaised) return;   // 避让会话中：缩略图必须压在窗口上面，别把它沉下去
         var self = (uint)Environment.ProcessId;
 
         // EnumWindows 自上而下给出 z 序
@@ -944,19 +1012,38 @@ float4 PSMain(VSOut i) : SV_Target
             }
         }
 
+        // 入场代理（卡片列→舞台）全部到位 → 通知 UI 线程提前揭示真窗口（12-06f：
+        // 以前要等整场收敛，可见过程多出"旧组滑列尾巴"那 ~300ms）。只看 NeedEnter 的代理，
+        // 旧组滑进卡片列的收敛早晚不用等——入场代理已经把视线焦点带到舞台上了。
+        if (_enterPending)
+        {
+            var flying = false;
+            foreach (var rt in _rts.Values)
+                if (rt.NeedEnter && (!rt.Started || rt.Animating)) { flying = true; break; }
+            if (!flying)
+            {
+                _enterPending = false;
+                try { _ui?.BeginInvoke(new Action(() => { try { EnterDone?.Invoke(); } catch { } })); } catch { }
+            }
+        }
+
         // 悬停展开时把上下相邻的卡片推开（中心距离越近推得越多，跟着展开程度连续变化）
         ComputeHoverPush();
 
-        // 避让恢复：指针回到缩略图列附近且左键已松开（不在拖拽中）→ 整列滑回
-        if (_stackDodged && _havePt && _nearStack != null)
+        // 避让判定（12-06 用户要求）：
+        //   · 有应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）→ 整列让开；
+        //   · 拖着窗口靠近列 → 提前让开；
+        //   · 鼠标停在列上（没在拖东西）→ 整列弹回来，压在窗口上面并且点得到；
+        //   · 鼠标移走、界面挪开不压列了 → 恢复原位。
+        try
         {
-            try
-            {
-                var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
-                if (!dragging && _nearStack(_lastPt.X, _lastPt.Y)) ApplyDodge(false);
-            }
-            catch { /* GetAsyncKeyState 失败就等下一帧 */ }
+            var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+            var near = _havePt && _nearStack != null && _nearStack(_lastPt.X, _lastPt.Y);
+            var hover = near && !dragging;
+            var wantDodge = (_covered || (dragging && near)) && !hover;
+            if (wantDodge != _stackDodged) ApplyDodge(wantDodge);
         }
+        catch { /* GetAsyncKeyState 失败就等下一帧 */ }
 
         if (_back.Visible && (_back.Dirty || _back.Animating)) DrawLayer(_back, scene, above: false);
         if (_fly.Visible && (_fly.Dirty || _fly.Animating)) DrawLayer(_fly, scene, above: true);
@@ -966,6 +1053,17 @@ float4 PSMain(VSOut i) : SV_Target
 
         anyAnim = _back.Animating || _fly.Animating;
         IsAnimating = anyAnim;
+
+        // 避让会话收尾：整列已经滑回原位、指针离开了列附近、列上也没有界面压着
+        // → 把背景层放回"所有应用窗口下面"。
+        // 不能在"滑回来"那一刻就沉下去：那样缩略图刚回到窗口上面就又被挡住，用户点不到。
+        if (_topRaised && !_stackDodged && !anyAnim && !_covered &&
+            (!_havePt || _nearStack == null || !_nearStack(_lastPt.X, _lastPt.Y)))
+        {
+            _topRaised = false;
+            try { _ui?.BeginInvoke(new Action(() => { try { DodgeEnded?.Invoke(); } catch { } })); } catch { }
+        }
+
         Interlocked.Increment(ref _frameSeq);
         Interlocked.Exchange(ref _renderedGen, gen);
         _frameSignal.Set();
@@ -979,9 +1077,9 @@ float4 PSMain(VSOut i) : SV_Target
 
         // 静止时不空转：无限期睡到有人叫醒（提交场景 / 上传纹理 / 悬停变化 / 显隐 / 换边）。
         // 以前是每 120ms 全量跑一遍弹簧 + 重建命中数组，常驻 CPU 和 GC。
-        // 只有"整列避让中"需要轮询指针位置（要判断鼠标有没有回到列附近），那时才短等。
+        // 只有"整列避让中 / 背景层还抬着 / 列被界面压着"需要轮询指针位置（要判断鼠标有没有回到列附近），那时才短等。
         if (anyAnim) return;
-        _wake.WaitOne(_stackDodged ? 30 : -1);
+        _wake.WaitOne(_stackDodged || _topRaised || _covered ? 30 : -1);
     }
 
     /// <summary>把新场景绑到运行期状态上：已有的改目标（弹簧从当前值接着走），新出现的按 From 起步。</summary>
@@ -1012,6 +1110,7 @@ float4 PSMain(VSOut i) : SV_Target
             }
             else rt.Omega = q.Omega > 0 ? q.Omega : OmegaMove;
             rt.Above = above;
+            rt.NeedEnter = q.NeedEnter;
             rt.TexKey = q.TexKey;
             rt.TX = q.X; rt.TY = q.Y; rt.TW = q.W; rt.TH = q.H;
             rt.TTilt = q.Tilt;
@@ -1038,6 +1137,12 @@ float4 PSMain(VSOut i) : SV_Target
 
         foreach (var q in scene.Back) Bind(q, false);
         foreach (var q in scene.Above) Bind(q, true);
+
+        // 入场代理在这里（渲染线程）置位：本帧检测在 Rebind 之后，代理一定已经绑定，
+        // 不会出现"UI 线程刚置位、旧帧还没绑定就误判全部到位"的提前放行。
+        if (scene.Above.Count > 0)
+            foreach (var q in scene.Above)
+                if (q.NeedEnter) { _enterPending = true; break; }
 
         foreach (var id in _rts.Where(kv => !kv.Value.Seen).Select(kv => kv.Key).ToList())
             _rts.Remove(id);

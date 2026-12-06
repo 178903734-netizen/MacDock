@@ -74,9 +74,10 @@ internal sealed class StageLayout
 
         if (right)
         {
-            // 列贴右边：角标悬在卡片右缘外侧，舞台往左缩这么多
+            // 列贴右边：角标悬在卡片右缘外侧（朝屏幕外），舞台只需要让出卡片本身 + 边距 ——
+            // 和左列完全镜像：左列时角标朝左悬，舞台同样不多扣角标。
             l.CardLeft = vx + vw - margin - l.CardWidth;
-            var stageRight = l.CardLeft - margin - l.BadgeSize * BadgeOverhang;
+            var stageRight = l.CardLeft - margin;
             l.Stage = new WRect(vx + margin, vy + top,
                 Math.Max(64, stageRight - (vx + margin)), Math.Max(64, vh - top - bottom));
         }
