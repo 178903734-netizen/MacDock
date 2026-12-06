@@ -283,6 +283,10 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
 
+    /// <summary>z 序相邻窗口（cmd: 2 = GW_HWNDNEXT，即本窗口正下方那一个）。</summary>
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 

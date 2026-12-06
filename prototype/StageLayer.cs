@@ -25,7 +25,14 @@ internal struct StageQuad
     public double FromX, FromY, FromW, FromH;
     public double Alpha;                   // 目标不透明度
     public double FromAlpha;               // 新建时的起始不透明度（做淡入）
+    /// <summary>这次淡入淡出用多少毫秒（0 = 默认 AlphaDurMs）。揭示真窗口时代理要短促地退场。</summary>
+    public double AlphaMs;
     public double DelayMs;                 // 起始前先原地停这么久（stagger / 等真窗口先撤）
+    /// <summary>
+    /// 已存在的代理改目标矩形时的延迟（毫秒）：卡片列重排用。
+    /// 切换时先让代理飞、静态卡晚一拍再落位，整列不会和飞行同时抖。
+    /// </summary>
+    public double MoveDelayMs;
     /// <summary>透视倾斜量 0..1（1 = 卡片列里那种"侧身"；0 = 正对屏幕）。</summary>
     public double Tilt;
     /// <summary>新建时代理的起始倾角（false = 直接落在目标角度上）。</summary>
@@ -185,6 +192,12 @@ float4 PSMain(VSOut i) : SV_Target
         public double Alpha, FromAlpha, ToAlpha, AlphaStart, AlphaDur;
         public double StartAt;
         public bool Started;
+        /// <summary>
+        /// 待生效的新目标（&gt;= 0 = 到 StagedAt 这一刻才交给弹簧）。给"等他先飞完、我再落位"用：
+        /// 卡片列的静态卡在切换时不是立刻跟着重排，而是原地等一拍再滑到新槽位。
+        /// </summary>
+        public double StagedAt = -1;
+        public double StagedX, StagedY, StagedW, StagedH, StagedTilt;
         public double RadiusPx, ShadowPx, ShadowAlpha;
         public int Z;
         public bool HitTest;
@@ -326,6 +339,18 @@ float4 PSMain(VSOut i) : SV_Target
 
     /// <summary>还有入场代理在飞（true = UI 线程可以挂 EnterDone 等）。</summary>
     public bool HasPendingEnter => _enterPending;
+
+    /// <summary>
+    /// 过渡层（盖在真窗口上面那一层）里的代理是不是都落定了 —— 换层前用。
+    /// 只看 Above：背景层卡片列的重排慢一档、时间长一点，但它不影响"代理和静态卡重影"，
+    /// 所以换层不该等它（等它会把"揭示真窗口"推迟到 400ms 以上，只见代理不动）。
+    /// </summary>
+    public bool AboveSettled()
+    {
+        foreach (var rt in _rts.Values)
+            if (rt.Above && (rt.Animating || !rt.Started || rt.StagedAt >= 0)) return false;
+        return true;
+    }
 
     /// <summary>入场代理是否还没到位（UI 线程提交场景时置位，渲染线程清零）。仅对 NeedEnter 的代理计时。</summary>
     private volatile bool _enterPending;
@@ -906,8 +931,12 @@ float4 PSMain(VSOut i) : SV_Target
         }
 
         // SetWindowPos(h, anchor) 是把 h 放到 anchor 正下方 —— 正好是"所有应用窗口下面、桌面上面"
-        if (anchor != IntPtr.Zero)
-            Native.SetWindowPos(_back.Hwnd, anchor, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+        if (anchor == IntPtr.Zero) return;
+        // 已经就在 anchor 正下方：别再 SetWindowPos。z 序一改 DWM 会重新合成这块区域，
+        // 缩略图列会跟着闪一下 —— 每 2 秒的兜底轮询 + 每次前台变化都无条件重锚，
+        // 切换那一下正好赶上就是"整个屏幕晃一下"。
+        if (Native.GetWindow(_back.Hwnd, 2 /* GW_HWNDNEXT */) == anchor) return;
+        Native.SetWindowPos(_back.Hwnd, anchor, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
     }
 
     // ---------------- 渲染线程 ----------------
@@ -966,6 +995,22 @@ float4 PSMain(VSOut i) : SV_Target
                 rt.Started = true;
                 rt.AlphaStart = ms;
             }
+            // 改期的新目标：到点才交给弹簧。没到点就原地待着（但算"还没收敛"，
+            // 否则渲染线程会判定整场静止、直接睡过去，排队的目标永远等不到人叫醒）。
+            if (rt.StagedAt >= 0)
+            {
+                if (ms < rt.StagedAt)
+                {
+                    rt.Animating = true;
+                    if (rt.Above) _fly.Animating = true; else _back.Animating = true;
+                }
+                else
+                {
+                    rt.TX = rt.StagedX; rt.TY = rt.StagedY; rt.TW = rt.StagedW; rt.TH = rt.StagedH;
+                    rt.TTilt = rt.StagedTilt;
+                    rt.StagedAt = -1;
+                }
+            }
             StepSpring(ref rt.X, ref rt.Vx, rt.TX, rt.Omega, dt);
             StepSpring(ref rt.Y, ref rt.Vy, rt.TY, rt.Omega, dt);
             StepSpring(ref rt.W, ref rt.Vw, rt.TW, rt.Omega, dt);
@@ -997,7 +1042,7 @@ float4 PSMain(VSOut i) : SV_Target
                 Math.Abs(rt.VTilt) < 0.05 &&
                 Math.Abs(rt.Expand - wantExpand) < 0.002 && Math.Abs(rt.VExpand) < 0.02 &&
                 Math.Abs(rt.Dg - wantDg) < 0.002 && Math.Abs(rt.VDg) < 0.02 &&
-                rt.AlphaStart < 0;
+                rt.AlphaStart < 0 && rt.StagedAt < 0;
             if (settled)
             {
                 rt.X = rt.TX; rt.Y = rt.TY; rt.W = rt.TW; rt.H = rt.TH;
@@ -1112,8 +1157,33 @@ float4 PSMain(VSOut i) : SV_Target
             rt.Above = above;
             rt.NeedEnter = q.NeedEnter;
             rt.TexKey = q.TexKey;
-            rt.TX = q.X; rt.TY = q.Y; rt.TW = q.W; rt.TH = q.H;
-            rt.TTilt = q.Tilt;
+
+            // 目标矩形改期：已有代理（已经在屏上的静态卡）遇到 MoveDelayMs > 0 时，
+            // 新目标先记账、到点才交给弹簧 —— 切换刚开始那几十毫秒整列保持不动，
+            // 视线跟着飞行的代理走，之后整列再轻轻沉到新位置（读成"让位"，不是"抖一下"）。
+            var retarget = Math.Abs(rt.TX - q.X) > 0.4 || Math.Abs(rt.TY - q.Y) > 0.4 ||
+                           Math.Abs(rt.TW - q.W) > 0.4 || Math.Abs(rt.TH - q.H) > 0.4 ||
+                           Math.Abs(rt.TTilt - q.Tilt) > 0.002;
+            var sameStaged = rt.StagedAt >= 0 &&
+                             Math.Abs(rt.StagedX - q.X) < 0.4 && Math.Abs(rt.StagedY - q.Y) < 0.4 &&
+                             Math.Abs(rt.StagedW - q.W) < 0.4 && Math.Abs(rt.StagedH - q.H) < 0.4 &&
+                             Math.Abs(rt.StagedTilt - q.Tilt) < 0.002;
+            if (sameStaged)
+            {
+                // 还是那个排队中的目标：让它继续等（连续提交同一份场景不该把计时推后）
+            }
+            else if (rt.Started && q.MoveDelayMs > 0 && retarget)
+            {
+                rt.StagedAt = ms + q.MoveDelayMs;
+                rt.StagedX = q.X; rt.StagedY = q.Y; rt.StagedW = q.W; rt.StagedH = q.H;
+                rt.StagedTilt = q.Tilt;
+            }
+            else
+            {
+                rt.TX = q.X; rt.TY = q.Y; rt.TW = q.W; rt.TH = q.H;
+                rt.TTilt = q.Tilt;
+                rt.StagedAt = -1;
+            }
             rt.RadiusPx = q.RadiusPx;
             rt.ShadowPx = q.ShadowPx;
             rt.ShadowAlpha = q.ShadowAlpha;
@@ -1129,7 +1199,7 @@ float4 PSMain(VSOut i) : SV_Target
             {
                 rt.FromAlpha = rt.Started ? rt.Alpha : q.FromAlpha;
                 rt.ToAlpha = q.Alpha;
-                rt.AlphaDur = AlphaDurMs;
+                rt.AlphaDur = q.AlphaMs > 0 ? q.AlphaMs : AlphaDurMs;
                 rt.AlphaStart = rt.Started ? ms : -1;   // 没开始过的等 DelayMs 到了再计时
             }
             if (!rt.Started) rt.StartAt = ms + Math.Max(0, q.DelayMs);
@@ -1170,8 +1240,13 @@ float4 PSMain(VSOut i) : SV_Target
             var dTilt = rt.Tilt;
             // 避让中透视归零：整张卡正对屏幕滑出，不带着角度 disappearing
             if (rt.Dg > 0.001) dTilt *= Math.Max(0, 1 - rt.Dg * 1.4);
-            var sa = rt.ShadowAlpha * (rt.Expand > 1.001 ? 1.5 : 1);
-            var sp = rt.ShadowPx * (rt.Expand > 1.001 ? 1.3 : 1);
+            // 阴影跟着透视一起收敛：正对屏幕（= 这一张正盖着舞台上的真窗口）时，
+            // 卡片那圈又大又重的阴影会绕真窗口多出一圈暗边，撤代理（淡出）时那圈边跟着
+            // 消失 —— 这就是"缩略图换真窗口那一下看得出来"的来源之一。
+            // 透视越接近 0，阴影越接近系统窗口自带的软影（更小更淡），换手时边缘不跳。
+            var look = Math.Clamp(dTilt, 0, 1);
+            var sa = rt.ShadowAlpha * (0.58 + 0.42 * look) * (rt.Expand > 1.001 ? 1.5 : 1);
+            var sp = rt.ShadowPx * (0.60 + 0.40 * look) * (rt.Expand > 1.001 ? 1.3 : 1);
             var xf = MakeTilt(dr, dTilt);
             PushQuad(t, rt.TexKey, dr.Width, dr.Height, rt.RadiusPx, sp, sa, rt.Alpha, false, xf);
 

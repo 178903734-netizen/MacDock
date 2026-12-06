@@ -99,6 +99,25 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     private long _noAutoSwitchUntil;
     private const long NoAutoSwitchAfterMinimizeMs = 2000;
+
+    // ---------------- 切换动画参数（12-06o：往"mac 那种一下就位"的手感调） ----------------
+    //
+    // 用户反馈："点切换其中一个窗口，其他窗口会往后退一下，整个屏幕会有点晃"。
+    // 根因不是某一段动画不好，而是点下去那一瞬间"所有东西同时动"：两组代理在飞，
+    // 卡片列还在按新组合重新居中/重排 —— 整屏一起位移就读成"晃"。
+    // 现在：飞行的代理先走，静态卡晚一拍、按列里的顺序（从上到下）用更软的弹簧落位。
+
+    /// <summary>卡片列重排用的弹簧角频率（46 ≈ 200ms，32 ≈ 300ms）：比飞行慢一档，才是"让位"。</summary>
+    private const double StripReflowOmega = 32;
+    /// <summary>静态卡重排的起手延迟（毫秒）：先让代理飞起来，眼睛跟上去了再动列。</summary>
+    private const double StripReflowDelayMs = 90;
+    /// <summary>相邻两张卡的起手间隔（毫秒）：整列从上往下一张张落位。</summary>
+    private const double StripReflowStaggerMs = 18;
+    /// <summary>
+    /// 揭示真窗口时代理退场的淡出时长（毫秒）。以前 150ms：那一整段是"缩略图"和"真窗口"
+    /// 两张画面在叠着溶，用户能直接看出来；压到 90ms 就只读成"清晰了一下"。
+    /// </summary>
+    private const double RevealFadeMs = 90;
     /// <summary>上次重算"缩略图列有没有被界面压住"的时刻（鼠标钩子里节流用）。</summary>
     private long _coverAt;
 
@@ -759,9 +778,10 @@ internal sealed class StageManager : IDisposable
             Native.MinimizeWindow(w.Hwnd);
 
             // 4) 等代理滑进列里收敛，然后提升成静态卡（和切换组同一条规则）
-            await WaitSettledAsync(700);
+            //    只等过渡层：卡片列自己的重新落位在背景层，不该拖住"最小化完成"这一步。
+            await WaitAboveIdleAsync(layer, 700);
             if (epoch != _epoch) return;
-            layer.UpdateScene(BuildScene(ComputeSlots()));
+            layer.UpdateScene(SteadyScene());
             layer.Show(true, false);
             EnableTransitions(w.Hwnd);
             _mode = Mode.Idle;
@@ -841,7 +861,8 @@ internal sealed class StageManager : IDisposable
         var win = _wins.Values.FirstOrDefault(w => w.StackQuadId == id);
         if (win == null) return;
         if (_busy || _mode != Mode.Idle) { _pendingGroupId = win.GroupId; return; }
-        _ = SwitchToGroupAsync(win.GroupId);
+        // 点哪张卡就把那扇窗口带上舞台（macOS：缩略图=窗口，不是"切到那个应用"）
+        _ = SwitchToGroupAsync(win.GroupId, win.Hwnd);
     }
 
     // ---------------- 发现 / 同步 ----------------
@@ -983,23 +1004,28 @@ internal sealed class StageManager : IDisposable
 
     // ---------------- 切换 ----------------
 
-    private async Task SwitchToGroupAsync(int groupId)
+    /// <summary>
+    /// 切到某一组。prefer = 用户点中的那一扇卡片对应的窗口：它要成为舞台上"独占前台"的那扇
+    /// （macOS 点哪张缩略图就把那扇窗口带到前面，不是随便挑组里第一扇）。
+    /// </summary>
+    private async Task SwitchToGroupAsync(int groupId, IntPtr prefer = default)
     {
         var g = _groups.FirstOrDefault(x => x.Id == groupId);
         if (g == null) return;
         var toStage = g.Wins.Where(w => w.InStack).ToList();
         if (toStage.Count == 0)
         {
-            ActivateTop(g);
+            ActivateTop(g, prefer == default ? null : g.Wins.FirstOrDefault(w => w.Hwnd == prefer));
             return;
         }
         var toStack = _wins.Values.Where(w => !w.InStack).ToList();
-        await TransitionAsync(toStack, toStage);
+        var active = prefer != default ? toStage.FindIndex(w => w.Hwnd == prefer) : -1;
+        await TransitionAsync(toStack, toStage, activeIndex: active);
         // 切过去之后把组里的主窗口带前台：macOS 点缩略图 = 这组变成"正在用"的那组
-        ActivateTop(g);
+        ActivateTop(g, active >= 0 ? toStage[active] : null);
     }
 
-    private static void ActivateTop(Group g)
+    private static void ActivateTop(Group g, Win? prefer = null)
     {
         // 12-06l：组里全是最小化窗口时以前直接静默返回（w == null 什么都不做）——
         // 用户点 Dock 图标/预览卡片就"点了没反应"（12-06 实录：explorer 组唯一窗口被
@@ -1007,7 +1033,7 @@ internal sealed class StageManager : IDisposable
         // SwitchToGroupAsync 的 toStage 为空、这里找不到醒着的窗口，点击凭空消失）。
         // macOS 语义：点图标永远把应用唤起来 —— 没有醒着的就还原第一个（Activate 自带
         // iconic→RestoreWindow），还原上台的后续交给 OnForeground 正常交接。
-        var w = g.Wins.FirstOrDefault(x => !Native.IsIconic(x.Hwnd)) ?? g.Wins.FirstOrDefault();
+        var w = prefer ?? g.Wins.FirstOrDefault(x => !Native.IsIconic(x.Hwnd)) ?? g.Wins.FirstOrDefault();
         if (w != null) RunningApps.Activate(w.Hwnd);
     }
 
@@ -1042,7 +1068,7 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     private async Task TransitionAsync(List<Win> toStack, List<Win> toStage,
         Dictionary<Win, WRect>? fromOverride = null, bool skipCapture = false,
-        double delayMs = 0, int epoch = -1)
+        double delayMs = 0, int epoch = -1, int activeIndex = -1)
     {
         if (_layer == null || _mode == Mode.Switching) return;
         if (toStack.Count == 0 && toStage.Count == 0) return;
@@ -1084,7 +1110,8 @@ internal sealed class StageManager : IDisposable
                 : toStack.Where(w => !Native.IsIconic(w.Hwnd) && w.TexKey != 0).ToList();
             // 2) 目标组的舞台矩形（按窗口自己的尺寸算）—— 2b 的 Fresh 摆位马上要用。
             //     12-06h 堆叠排布：活动窗口独占舞台，其余压后面露边（见 StageLayout.StageRects）。
-            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList(), ActiveStageIndex(toStage));
+            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList(),
+                activeIndex >= 0 && activeIndex < toStage.Count ? activeIndex : ActiveStageIndex(toStage));
             tMark = _clock.ElapsedMilliseconds - _switchAt;
             tCapture = 0;   // 抓图已转后台（只负责刷新卡片纹理），不再计入切换耗时
 
@@ -1108,7 +1135,11 @@ internal sealed class StageManager : IDisposable
             var newSlots = ComputeSlots();
 
             // 4) 一次提交：Back 只画"没在动"的卡片；Above 画两组正在滑的代理。
-            var scene = BuildScene(newSlots, skipBack: toStack);
+            //    静态卡（留在列里的那些）这时候不跟着重排：它们的槽位马上会变（整列要重新居中），
+            //    跟着一起动就是"点一下，整屏都在抖"。这里让它们原地等一拍（MoveDelayMs），
+            //    飞行中的代理先把视线带走，之后整列再从下往上轻轻沉到新槽位。
+            var scene = BuildScene(newSlots, skipBack: toStack, omega: StripReflowOmega,
+                moveDelayMs: StripReflowDelayMs, staggerMs: StripReflowStaggerMs);
             var idx = 0;
             foreach (var w in toStack)
             {
@@ -1185,7 +1216,9 @@ internal sealed class StageManager : IDisposable
             //    这里等全场收敛（settle 实测 335~470ms），是"过程感明显"的最大一段。
             //    没有入场代理（新窗口直入 / 只进列）照旧等收敛，promote 才不会吃掉飞行中的代理。
             if (entering.Count > 0) await WaitEnterDoneAsync(layer, 500);
-            else await WaitSettledAsync(500);
+            else if (toStack.Count > 0) await WaitAboveIdleAsync(layer, 500);
+            // 只剩"目标组直接上台"（开启台前调度 / 新窗口直入）时没有任何代理要等：
+            // 开启路径做过实测，多等一层会白花上千毫秒（UI 线程在开启阶段还忙着抓图/还原）。
             if (epoch != _epoch) return;
             tSettle = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
@@ -1201,14 +1234,32 @@ internal sealed class StageManager : IDisposable
             tPaint = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
 
-            // 7b) 揭示已经完成（用户看到真窗口了），这里只等旧组滑进卡片列的尾巴落定
-            //     —— promote 换层时静态卡才冒出来，飞行中的代理没落定就会和它重影一瞬。
-            if (entering.Count > 0) await WaitSettledAsync(400);
+            // 7a) 同时等两件事（都异步，不占 UI 线程）：
+            //     · 旧组滑进卡片列的尾巴落定（promote 换层时静态卡才冒出来，飞行中会和它重影）；
+            //     · 目标真窗口真的画出内容（连续两次抓图都有内容）。不等就淡出代理，
+            //       会看到"代理淡了、下面还是没画完的黑窗口"那一闪 —— 以前只有注释写着要等，
+            //       实现早被删了（WaitPaintedAsync 一直是死代码）。
+            // 7a) 同时等两件事（都异步，不占 UI 线程）：
+            //     · 过渡层的飞行代理落定（promote 换层时静态卡才冒出来，飞行中会和它重影）；
+            //     · 刚掀开的那扇真窗口真的画出内容（连续两次抓图都有内容）。不等就淡出代理，
+            //       会看到"代理淡了、下面还是没画完的黑窗口"那一闪 —— 以前只有注释写着要等，
+            //       实现早被删了（WaitPaintedAsync 一直是死代码）。只等"从缩略图里展开"的那些，
+            //       已经在舞台上的同组窗口一直是画着的，不用等。
+            var painted = WaitPaintedAsync(
+                entering.Select(e => e.W.Hwnd).Where(h => !Native.IsIconic(h)).ToList(), 150, 230);
+            //     换层只等过渡层（飞行代理）落定：卡片列的重新落位比飞行慢一档，
+            //     但它在背景层，晚一点落完不会被换层切断 —— 等它只会让代理多盖住真窗口 100ms+。
+            //     入场代理 step 6 已经等过了，这里要等的只有"滑进卡片列"的那批。
+            if (toStack.Count > 0) await WaitAboveIdleAsync(layer, 320);
+            await painted;
+            if (epoch != _epoch) return;
 
             // 8) 两阶段换层：
             //    8a) 背景层开始画 toStack 的静态卡片，过渡层的代理原地留着（已收敛，不会动），
             //        入场代理原地淡出。像素完全一样，所以这一帧两层重合也看不出重影。
-            var promote = BuildScene(ComputeSlots());
+            //        淡出用 RevealFadeMs（90ms）：这一层"缩略图溶成真窗口"的时间越短，
+            //        越只读成"清晰了一下"，不至于看出是两张画面在交叠。
+            var promote = SteadyScene();
             foreach (var w in toStack)
             {
                 if (w.TexKey == 0 || !newSlots.TryGetValue(w, out var s)) continue;
@@ -1218,13 +1269,16 @@ internal sealed class StageManager : IDisposable
             foreach (var (w, to) in entering)
             {
                 promote.Above.Add(MakeQuad(w, w.AboveQuadId, to, to,
-                    0, alpha: 0, hitTest: false, above: true, tilt: 0, fromTilt: 0));
+                    0, alpha: 0, hitTest: false, above: true, tilt: 0, fromTilt: 0, alphaMs: RevealFadeMs));
             }
             layer.UpdateScene(promote);
             await layer.WaitForSceneAsync(200);          // 背景层的卡片真的上屏了
+            // 等入场代理真的淡完再撤过渡层：以前这一句紧接着就是 8b，
+            // 90~150ms 的淡出只演了不到一帧就被整层撤掉 —— 用户看到的就是"啪一下换成真窗口"。
+            await WaitAboveIdleAsync(layer, 220);
 
-            //    8b) 过渡层清空并收起
-            layer.UpdateScene(BuildScene(ComputeSlots()));
+            //    8b) 过渡层清空并收起（同一份 Back 参数：卡片列还在沉位，别把它的排队目标顶掉）
+            layer.UpdateScene(SteadyScene());
             await layer.WaitForSceneAsync(200);
             layer.Show(true, false);
             // 代理撤了，系统过渡要还给这批窗口（否则它们以后最大化/还原都没有系统动画）
@@ -1270,6 +1324,22 @@ internal sealed class StageManager : IDisposable
         layer.Settled += h;
         try { await Task.WhenAny(tcs.Task, Task.Delay(maxMs)); }
         finally { layer.Settled -= h; }
+    }
+
+    /// <summary>
+    /// 等过渡层里的代理全部落定（轮询渲染层状态，最多 maxMs）。
+    /// 以前用 WaitSettledAsync 等"全场收敛"：卡片列重排变慢之后，那会白白多等 100ms+，
+    /// 期间真窗口一直被代理盖着不动。
+    /// </summary>
+    private static async Task WaitAboveIdleAsync(StageLayer layer, int maxMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxMs)
+        {
+            if (layer.AboveSettled()) return;
+            await Task.Delay(8);
+        }
+        RunLog.AppendFly($"stage: above-idle timeout after {sw.ElapsedMilliseconds}ms");
     }
 
     /// <summary>等入场代理（卡片列→舞台）到位：渲染线程在最后一张 NeedEnter 代理收敛时回调一次。</summary>
@@ -1369,13 +1439,15 @@ internal sealed class StageManager : IDisposable
         return result;
     }
 
-    private StageScene BuildScene(Dictionary<Win, WRect>? slots, IEnumerable<Win>? skipBack = null)
+    private StageScene BuildScene(Dictionary<Win, WRect>? slots, IEnumerable<Win>? skipBack = null,
+        double omega = 0, double moveDelayMs = 0, double staggerMs = 0)
     {
         // macOS 的台前调度不盖桌面：背景层只画左侧卡片列，桌面照常透出来。
         var scene = new StageScene { BackdropTexKey = 0 };
         slots ??= ComputeSlots();
         var skip = skipBack != null ? new HashSet<Win>(skipBack) : null;
         var z = 0;
+        var n = 0;
         foreach (var kv in slots)
         {
             if (skip != null && skip.Contains(kv.Key)) continue;
@@ -1394,6 +1466,10 @@ internal sealed class StageManager : IDisposable
                 Z = hovered ? 10000 : z++,
                 Tilt = 1,                    // 缩略图卡片带 macOS 那种"侧身"透视
                 HitTest = true,
+                Omega = omega,
+                // 整列重排要"晚一拍、按顺序"落位：数组顺序就是列里的上下顺序，
+                // 从上往下一张接一张滑，读成"整列让开"，不是"所有卡片同时抽一下"。
+                MoveDelayMs = moveDelayMs + (staggerMs > 0 ? Math.Min(n++, 6) * staggerMs : 0),
                 IconTexKey = IconTexFor(w.ExePath),
                 IconRatio = StageLayout.BadgeRatio,
                 IconRadiusRatio = StageLayout.BadgeRadiusRatio,
@@ -1411,7 +1487,7 @@ internal sealed class StageManager : IDisposable
     /// 12-06 用户反馈"切换动画带上图标，动画一完图标突然消失会闪一下"——代理撤掉时角标跟着消失就是那个闪。</summary>
     private StageQuad MakeQuad(Win w, int id, WRect from, WRect to, double delayMs,
         double alpha, bool hitTest, bool above, double tilt = 0, double fromTilt = 0, double omega = 0,
-        bool needEnter = false)
+        bool needEnter = false, double alphaMs = 0)
     {
         return new StageQuad
         {
@@ -1422,6 +1498,7 @@ internal sealed class StageManager : IDisposable
             HasFrom = true,
             FromX = from.Left, FromY = from.Top, FromW = from.Width, FromH = from.Height,
             Alpha = alpha, FromAlpha = 1,
+            AlphaMs = alphaMs,
             DelayMs = delayMs,
             Tilt = tilt,
             HasFromTilt = true,
@@ -1435,6 +1512,13 @@ internal sealed class StageManager : IDisposable
             IconTexKey = 0,
         };
     }
+
+    /// <summary>
+    /// 静止场景：卡片列"落位"的参数每次都一样（慢一档 + 晚一拍 + 逐张错开）。
+    /// 切换/最小化的收尾提交都走它，免得后一次提交用默认弹簧把前一次排队好的重排顶掉。
+    /// </summary>
+    private StageScene SteadyScene() => BuildScene(ComputeSlots(), omega: StripReflowOmega,
+        moveDelayMs: StripReflowDelayMs, staggerMs: StripReflowStaggerMs);
 
     private void PushScene(StageScene? scene)
     {
@@ -1475,12 +1559,44 @@ internal sealed class StageManager : IDisposable
             Native.ShowWindow(w.Hwnd, Native.SW_RESTORE);
             if (Native.IsIconic(w.Hwnd)) Native.RestoreWindow(w.Hwnd);
         }
+        var to = WindowRectFor(w.Hwnd, r);
         Native.SetWindowPos(w.Hwnd, IntPtr.Zero,
-            (int)r.Left, (int)r.Top, (int)r.Width, (int)r.Height,
+            to.X, to.Y, to.W, to.H,
             0x0004 | 0x0010);           // SWP_NOZORDER | SWP_NOACTIVATE
         w.RectPx = r;
         w.MovedByUs = true;
         w.Parked = false;
+    }
+
+    /// <summary>
+    /// "想让它可见的那块矩形" → SetWindowPos 该传的窗口矩形。
+    ///
+    /// Win10/11 的窗口矩形比肉眼可见的那圈多出左/右/下各约 8px 的缩放热区（完全透明）。
+    /// 以前直接按可见矩形摆：真窗口的可见部分比代理小一圈、还往里偏几个像素 ——
+    /// 代理一淡出就"缩一下/挪一下"，正是"缩略图换真窗口那一下看得出来"。
+    /// 边框厚度按这扇窗口自己的（窗口矩形 - 可见矩形）量，量不出来（停车矩形/异常值）就原样使用。
+    /// </summary>
+    private static (int X, int Y, int W, int H) WindowRectFor(IntPtr hwnd, WRect visible)
+    {
+        double l = 0, t = 0, r = 0, b = 0;
+        try
+        {
+            var wr = RunningApps.WindowRectPx(hwnd);
+            var vis = RunningApps.VisibleRectPx(hwnd);
+            if (wr != null && vis != null && vis.Value.Width > 8 && vis.Value.Height > 8)
+            {
+                l = vis.Value.Left - wr.Value.Left;
+                t = vis.Value.Top - wr.Value.Top;
+                r = wr.Value.Right - vis.Value.Right;
+                b = wr.Value.Bottom - vis.Value.Bottom;
+                const double maxPad = 128;   // 比这还大就不是缩放热区了（窗口在停车/异常状态）
+                if (l < 0 || t < 0 || r < 0 || b < 0 || l > maxPad || t > maxPad || r > maxPad || b > maxPad)
+                    l = t = r = b = 0;
+            }
+        }
+        catch { l = t = r = b = 0; }
+        return ((int)Math.Round(visible.Left - l), (int)Math.Round(visible.Top - t),
+                (int)Math.Round(visible.Width + l + r), (int)Math.Round(visible.Height + t + b));
     }
 
     private static void DisableTransitions(IntPtr hwnd)

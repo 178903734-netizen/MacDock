@@ -1,5 +1,61 @@
 # Changelog
 
+## 2026-12-06o（台前调度切换动画：整屏晃一下 / 缩略图换真窗口那一下看得出来）
+
+> 用户反馈原话：「我点切换其中一个窗口，其他窗口会往后退一下，这整个屏幕会有点晃动的感觉」；
+> 「切换不有个缩略图和真实窗口切换的画面么，还是很明显的」；方向：「尽可能接近原生 mac 台前调度」。
+
+### 根因（四条，各自独立）
+1. **点下去所有东西同时动**：两组代理在飞的同时，卡片列按新组合重排（新增/移走一组 → 整列
+   重新垂直居中、必要时整体缩比），静态卡用默认弹簧（ω46 ≈ 200ms）跟着一起走 —— 整屏一起位移，
+   读成"晃一下 / 其他窗口往后退"。
+2. **"缩略图换真窗口"那一下的淡出从来没演完**：`8a` 提交 promote 场景后只 `WaitForSceneAsync(200)`
+   （≈1 帧）就 `8b` 把过渡层清空，150ms 的淡出只跑了不到一帧就整层被撤 —— 用户看到的是"啪一下换成真窗口"。
+3. **代理贴在真窗口位置时带的是"卡片外观"**：圆角 10dip + 20dip/0.34 的大阴影。真窗口所在位置多出
+   一圈卡片影，代理一撤那圈影跟着消失 —— 交接处多一道可见的边。
+4. **真窗口摆位比代理小一圈**：`SetWindowPos` 用的是 `EXTENDED_FRAME_BOUNDS`（可见矩形），
+   而 Win10/11 的窗口矩形比可见矩形外扩约 8px（透明缩放热区）→ 真窗口可见部分比代理窄 16px、
+   偏爱往里几个像素，代理一撤就"缩一下"。
+
+### 改动
+- `StageLayer.StageQuad` 新增 `MoveDelayMs`（已有代理改目标的延迟）与 `AlphaMs`（本次淡入淡出时长）；
+  `Rebind` 把延迟目标记账到 `QuadRt.Staged*`，渲染线程到点才交给弹簧；排队期间算"未收敛"，
+  否则渲染线程会判定静止直接睡过去。
+- `StageManager.BuildScene(slots, skipBack, omega, moveDelayMs, staggerMs)`：卡片列落位用
+  `StripReflowOmega = 32`（慢一档）+ `StripReflowDelayMs = 90`（等代理先飞）+ `StripReflowStaggerMs = 18`
+  （从上往下一张张落）。新增 `SteadyScene()` 统一这组参数，切换/最小化的收尾提交都走它，
+  免得后一次提交用默认弹簧把排队好的重排顶掉。
+- 揭示真窗口：新增 `WaitAboveIdleAsync`（只等过渡层落定，不等背景层重排），promote 之后
+  等淡出真的演完（`RevealFadeMs = 90`）再撤层；同时用一直没人调用的 `WaitPaintedAsync`
+  等真窗口画出内容（上限 150ms/硬 230ms），避免"代理淡了、下面是还没画完的黑窗口"。
+- `DrawLayer`：阴影跟着透视收敛（`look = clamp(tilt)`，正对屏幕时 0.6 倍模糊 / 0.58 倍不透明度，
+  接近系统窗口软影），静态卡（tilt=1）外观不变。
+- `StageManager.WindowRectFor`：把"想让它可见的矩形"换算成 `SetWindowPos` 的窗口矩形
+  （按该窗口自己的窗口矩形-可见矩形量边框，异常值丢弃）→ 真窗口可见部分与代理完全对齐。
+- `StageLayer.AnchorBack`：`GetWindow(hwnd, GW_HWNDNEXT)` 已经等于目标锚点就跳过 `SetWindowPos`。
+  以前每 2 秒兜底 + 每次前台变化都无条件重锚，z 序一改 DWM 重新合成那块区域，缩略图列会闪一下。
+- `OnStageClick` → `SwitchToGroupAsync(groupId, prefer)` → `TransitionAsync(activeIndex)`：
+  点哪张卡就把那扇窗口带上舞台（以前总是组里第一扇非最小化窗口当前台）。
+- 等待条件收紧：没有"入列代理"时（开启台前调度 / 新窗口直入）不再等过渡层 ——
+  这一条来自实测，上一版在 UI 线程忙的开启路径上白等了 1155ms。
+
+### 实测（本机 4K/175%，fly.log）
+- 开启路径：改前 `cost=1712ms park=79 settle=168 tail=1457` + `above-idle timeout after 1155ms`；
+  改后 `cost=795ms park=123 settle=289 paint=4 tail=375`，无超时、无 force recover。
+- 点击切组（用户真实点击，toStack=1 toStage=1）：改前 `cost=447~976ms settle=280~893`；
+  改后 `cost=358~706ms settle=244~354`（settle 变短是因为换层不再等卡片列重排）。
+- 一次 `park=1992ms` 的异常记录（20:40:42）：`Park` 里 `SetWindowPos` 撞上无响应窗口的系统超时，
+  与本次改动无关，未处理，见"未解决"。
+- 自检 `--stage selftest`：`hit card=1 / stage=-1 / geom=ok / drawn=True`；
+  `click=` 断言失败是既有 harness 问题（期望值没算上 `_back.X/_back.Y` 偏移），
+  已用改动前的 HEAD 二进制复跑确认同样 exit=4。
+
+### 未解决 / 未验证
+- 手感（是否"丝滑、无闪烁"）只能人眼看：日志能证明时序与流程走通，不能证明观感。
+- `park` 偶发 1~2 秒（无响应窗口的 SetWindowPos 系统超时）没处理。
+- 代理贴到舞台上时仍是 960px 宽的快照，被放大到舞台尺寸会偏软；淡出压到 90ms 后只读成"清晰了一下"，
+  但没有根本上解决分辨率差。
+
 ## 2026-12-06n（台前调度：12-06m 漏了 cloaked，文件夹仍点不开）
 
 > 12-06m 装上后用户实测：「我刚刚点了 根本没有反应 那个文件夹」。
