@@ -679,6 +679,27 @@
                                             <ToggleButton x:Name="TaskbarSwitch" Grid.Column="1" Style="{StaticResource Switch}"
                                                           VerticalAlignment="Center" Click="OnTaskbarClick" />
                                         </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="台前调度缩略图位置" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="缩略图列贴屏幕左侧还是右侧（开着时切换会带动画滑过去）" />
+                                            </StackPanel>
+                                            <Border Grid.Column="1" Style="{StaticResource SegmentBox}">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="StageSideLeft" GroupName="StageSide" Style="{StaticResource Segment}"
+                                                                 Content="左" Tag="left" Checked="OnStageSideChecked" />
+                                                    <RadioButton x:Name="StageSideRight" GroupName="StageSide" Style="{StaticResource Segment}"
+                                                                 Content="右" Tag="right" Checked="OnStageSideChecked" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

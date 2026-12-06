@@ -104,6 +104,10 @@ public partial class DockWindow : Window
     //      WPF 窗口只剩输入宿主（内容为空 → 没有 WPF 渲染回调，软件渲染成本归零）----
     private DCompDockLayer? _gpu;
     private bool _gpuTried;
+    // ---- 台前调度（StageManager）：一组窗口在舞台、其余组缩成快照排在右侧 ----
+    private StageManager? _stage;
+    private IntPtr _stageHook;
+    private Native.WinEventProc? _stageProc;
     private readonly Dictionary<DockEntry, int> _gpuKeys = new();   // 条目 → 稳定纹理 key（>=1000）
     private int _gpuKeySeq = 1000;
     // 角标位图缓存：上次渲染的计数（变了才重渲 + 上传 GPU）
@@ -251,13 +255,42 @@ public partial class DockWindow : Window
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _tipWindow = new TipWindow();
-        _tipWindow.Warmup();     // 首次 Show() 的建窗/建渲染面要几十毫秒，放到启动时做，别落在第一次悬停的动画里
         _preview = new WindowPreviewWindow();
-        _preview.Warmup();
         _preview.Chosen += OnPreviewChosen;
         _preview.CloseRequested += OnPreviewCloseRequested;
-        FlyLayer.EnsureHost();   // 切片版兜底，预热避免首次卡顿
-        EnsureDCompFly();        // DComp 替身层（主用）
+        // 重预热（气泡/预览渲染面、切片兜底层）+ 台前调度的开启动画（要抓一整轮窗口快照，1~5s）：
+        // 全部挪到首帧渲染之后再做。以前它们排在 OnLoaded 里同步跑，开机冷启动时任务栏
+        // 要等这一整段跑完才开始切（用户 12-05 反馈"打开电脑软件出来太慢"的直接来源）。
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try
+            {
+                // 启动自愈：上一轮崩溃/强杀可能留下停在屏幕外的孤儿窗口（台前调度停靠的），
+                // 趁台前调度还没开（它在 ApplicationIdle 才开）先扫一遍搬回来。
+                // 优先级顺序是关键：Background 先于 ApplicationIdle，rescue 一定跑完才开始停靠。
+                RunningApps.RescueOffscreenWindows();
+            }
+            catch (Exception ex) { RunLog.AppendFly("rescue: startup failed " + ex.Message); }
+        }), System.Windows.Threading.DispatcherPriority.Background);
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try
+            {
+                _tipWindow?.Warmup();       // 首次 Show() 的建窗/建渲染面要几十毫秒，别落在第一次悬停的动画里
+                _preview?.Warmup();
+                FlyLayer.EnsureHost();      // 切片版兜底，预热避免首次卡顿
+            }
+            catch (Exception ex) { RunLog.AppendFly("dock: warmup failed " + ex.Message); }
+        }), System.Windows.Threading.DispatcherPriority.Background);
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try
+            {
+                if (AppSettings.Current.StageManager) SetStageManager(true);
+            }
+            catch (Exception ex) { RunLog.AppendFly("stage: startup enable failed " + ex.Message); }
+        }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        EnsureDCompFly();        // DComp 替身层（主用，最小化动画要用，保持在启动路径上）
         EnsureGpuLayer();        // Dock 本体的 GPU 渲染层（波浪/图标/底座全部走 DComp）
         BuildFromScratch();
         RebuildVisuals();
@@ -294,8 +327,9 @@ public partial class DockWindow : Window
         if (_tipWindow != null) VirtualDesktop.Register(_tipWindow);
         if (_preview != null) VirtualDesktop.Register(_preview);
 
-        // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来
-        DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
+        // 启动动画：任务栏截图替身从原位滑下去，Dock 从屏幕底部浮上来。
+        // 开机要"秒出"：这里只等一帧布局（16ms），不再等 120ms。
+        DispatcherTimer startTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
         startTimer.Tick += (_, _) =>
         {
             startTimer.Stop();
@@ -333,11 +367,16 @@ public partial class DockWindow : Window
         VirtualDesktop.SelfCloaked -= OnVirtualDesktopCloaked;
         VirtualDesktop.DesktopSwitched -= OnExternalDesktopSwitch;
         VirtualDesktop.BeforeFollow = null;
-        _refreshTimer.Stop();
+        try { _refreshTimer.Stop(); } catch { }
+        // 台前调度的还原必须最先做：它把窗口挪到了屏幕外，进程一旦结束就没人知道那些窗口
+        // 该回哪。先还原窗口（纯 Win32 调用，不依赖 GPU），再收渲染层 —— 顺序反了的话
+        // GPU 层销毁中的异常/耗时都可能让还原被跳过，窗口就永远停在屏幕外。
+        try { _stage?.Dispose(); _stage = null; } catch { }
+        try { _gpu?.Dispose(); _gpu = null; } catch { }
         _waveWatchdog?.Stop();
         _uiPump?.Stop();
         _fullScreenTimer?.Stop();
-        try { _gpu?.Dispose(); _gpu = null; } catch { }
+        if (_stageHook != IntPtr.Zero) Native.UnhookWinEvent(_stageHook);
         try { _tipWindow?.Close(); } catch { }
         try { _preview?.Close(); } catch { }
         _previewTrackTimer?.Stop();
@@ -414,6 +453,8 @@ public partial class DockWindow : Window
     {
         try
         {
+            // 台前调度缩略图列换边（设置页左/右）：相同值时 SetStackSide 自己会短路
+            try { _stage?.SetStackSide(AppSettings.Current.StageStackRight); } catch { }
             if (!IsLoaded || _visuals.Count == 0)
             {
                 ReadSettingsIntoFields();     // 还没建图标：只记下参数，OnLoaded 布局时用
@@ -606,7 +647,7 @@ public partial class DockWindow : Window
             // 1. 确保 Dock 在屏幕外（OnLoaded 已经预先移出去），截图里不会拍进 Dock 自己
             _sliding = true;
             Top = screenH;
-            await Task.Delay(80);
+            await Task.Delay(16);
 
             // 2. 截图任务栏（此刻还可见）
             var bar = Taskbar.FindBar();
@@ -761,6 +802,26 @@ public partial class DockWindow : Window
         {
             // 提不到最前不影响功能
         }
+    }
+
+    /// <summary>台前调度当前是否开着（顶栏图标按它显示激活态）。</summary>
+    internal bool StageManagerOn => _stage?.Enabled ?? false;
+
+    internal void ToggleStageManager() => SetStageManager(!StageManagerOn);
+
+    /// <summary>开关台前调度，并把状态记进设置（下次启动自动恢复）。</summary>
+    internal void SetStageManager(bool on)
+    {
+        if (on == StageManagerOn) return;
+        AppSettings.Current.StageManager = on;
+        AppSettings.Current.Apply();
+        if (on)
+        {
+            _stage ??= new StageManager(Dispatcher, VisualTreeHelper.GetDpi(this).DpiScaleX, RefreshRunning);
+            _stage.SetEnabled(true);
+        }
+        else _stage?.SetEnabled(false);
+        RunLog.AppendFly($"stage: toggle on={on}");
     }
 
     /// <summary>
@@ -1080,6 +1141,12 @@ public partial class DockWindow : Window
         if (_launchpad is { IsVisible: true } && fg == new WindowInteropHelper(_launchpad).Handle) return;
 
         var full = IsFullScreenWindow(fg);
+        // 台前调度：真全屏时先收起来（窗口全部还原、图层隐藏），退出全屏再重开
+        if (_stage is { Enabled: true })
+        {
+            if (full) _stage.Suspend();
+            else _stage.Resume();
+        }
         var screenHDip = ScreenHeightDip;
         var targetTop = Math.Round(screenHDip - Height);
 
@@ -1589,16 +1656,29 @@ public partial class DockWindow : Window
 
     private void InstallAppsHook()
     {
-        _appsProc = (_, _, hwnd, idObject, idChild, _, _) =>
+        _appsProc = (_, evt, hwnd, idObject, idChild, _, _) =>
         {
             if (hwnd == IntPtr.Zero) return;
             if (idObject != 0 || idChild != 0) return;   // OBJID_WINDOW=0：只看顶层窗口本身
+            // 台前调度：新窗口一出现就立刻通知它（别等 150ms 合并刷新后的 300ms 轮询）——
+            // 晚一步就是"窗口先在桌面上闪一下，然后再被挪上舞台"。
+            if (evt == Native.EVENT_OBJECT_CREATE || evt == Native.EVENT_OBJECT_SHOW ||
+                evt == Native.EVENT_SYSTEM_FOREGROUND)
+                try { _stage?.OnWindowAppeared(); } catch { /* 通知失败不影响 Dock 刷新 */ }
             ScheduleAppsRefresh();
         };
         _appsHook = Native.SetWinEventHook(Native.EVENT_OBJECT_CREATE, Native.EVENT_OBJECT_HIDE,
             IntPtr.Zero, _appsProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
         _appsSystemHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_MINIMIZEEND,
             IntPtr.Zero, _appsProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        // 台前调度：前台切到堆叠里的某一组时，把它切上舞台（macOS 台前调度的行为）
+        _stageProc = (_, _, hwnd, idObject, idChild, _, _) =>
+        {
+            if (hwnd == IntPtr.Zero || idObject != 0 || idChild != 0) return;
+            Dispatcher.BeginInvoke(new Action(() => _stage?.OnForeground(hwnd)));
+        };
+        _stageHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+            IntPtr.Zero, _stageProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
         RunLog.AppendFly($"apps: event hooks object=0x{_appsHook} system=0x{_appsSystemHook}");
     }
 
@@ -3691,7 +3771,10 @@ public partial class DockWindow : Window
         {
             // 角标/通知联动失败不影响切换窗口
         }
-        if (win.Minimized && !_busyRestoring && !_busyMinAnim && !_animLayerBusy)
+        // 台前调度开着：点预览卡片 = 切到那一组（最小化的由它还原上舞台，别播 genie）
+        if (StageManagerOn && _stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath)) return;
+        // 台前调度开着时不要播 genie：它和舞台交接会叠成两段动画（界面闪一下）
+        if (win.Minimized && !_busyRestoring && !_busyMinAnim && !_animLayerBusy && !StageManagerOn)
             AnimateRestore(entry, win);
         else
             RunningApps.Activate(win.Hwnd);
@@ -4309,6 +4392,9 @@ public partial class DockWindow : Window
             RecycleBin.Open();
             return;
         }
+        // 台前调度开着时点图标 = 把这一组切上舞台（当前组已经在舞台上就是激活它）
+        if (_stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath)) return;
+
         // 替身层正被上一段动画占用时不能直接 return（用户只会感觉"点了没反应"）：
         // 排队 200ms 后重试，最多 3 次（≈600ms，覆盖一段 380+170ms 的还原动画）。
         if (_busyRestoring || _busyMinAnim || _animLayerBusy || _restoreQueueBusy)
@@ -5775,7 +5861,18 @@ public partial class DockWindow : Window
     {
         RunLog.AppendFly($"winEvent evt=0x{evt:X} hwnd={hwnd} idObject={idObject}");
         if (idObject != 0 || evt != Native.EVENT_SYSTEM_MINIMIZESTART) return;
-        Dispatcher.BeginInvoke(() => AnimateMinimize(hwnd));
+        Dispatcher.BeginInvoke(() =>
+        {
+            // 台前调度开着时最小化 = 滑进缩略图列（不再播 genie）；
+            // 它接管的同时会把该窗口的系统过渡关掉——认领如果正压在这扇窗口上必须撤掉，
+            // 否则镜面替身会一直停在原地（用户 12-05 反馈的"图标消失/割裂"之一）。
+            if (_stage is { Enabled: true } && _stage.OnMinimize(hwnd))
+            {
+                if (_pendingClaim != null && _pendingClaim.Value.Hwnd == hwnd) DropPendingClaim();
+                return;
+            }
+            AnimateMinimize(hwnd);
+        });
     }
 
     /// <summary>开始一段最小化动画前的占位/去重。返回 false 表示这段动画不该播。</summary>
@@ -6444,6 +6541,13 @@ public partial class DockWindow : Window
                 // 按下之后指针动了 = 用户在拖窗口/拖选，不是最小化：预盖的替身必须马上撤掉，
                 // 否则它停在原位、真窗口在动，看起来就是"两个界面，然后其中一个突然消失"。
                 CancelClaimIfDragged(Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam));
+                // 台前调度：指针位置喂给它（拖窗口靠近缩略图列 → 整列避让；松手移回来 → 滑回）
+                try
+                {
+                    var mp = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                    _stage?.OnPointer(mp.pt.X, mp.pt.Y);
+                }
+                catch { /* 钩子线程异常不能外抛 */ }
                 return Native.CallNextHookEx(_llMouseHook, nCode, wParam, lParam);
             }
             if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_LBUTTONUP)
@@ -6552,6 +6656,12 @@ public partial class DockWindow : Window
         {
             // 标准按钮和几何都没认出来，但点击确实落在标题条右侧按钮区。
             // 不再猜"是不是最小化"：一律放行 + 认领，等 0x16 事件证明（见 TryClaimMinimize）。
+            // 台前调度跟踪的窗口除外：它的最小化由台前调度接管（MinimizeNow/OnMinimize），
+            // 认领的"后台抓全窗快照 + 预盖镜像"不但用不上，还和拖动打架——
+            // 每次拖动起手（标题栏按下）都白抓一整窗再全撤（12-06 日志 10:49:09：
+            // claim candidate → armed → dropped by window move），拖动起手那一下卡顿就是它。
+            if (StageManagerOn && _stage is { Enabled: true } && _stage.Handles(root))
+                return false;
             TryClaimMinimize(root, x, y);
             return false;
         }
@@ -6688,8 +6798,14 @@ public partial class DockWindow : Window
         }
         _pendingMinClick = null;
 
-        // 拦截成立：up 也吞掉，后面自己最小化 + 播替身
+        // 拦截成立：up 也吞掉，后面自己补动作
         RunLog.AppendFly($"minhook: intercept minimize hwnd={min.Value.Hwnd}");
+        // 台前调度开着且跟踪着这扇窗口：最小化 = 滑进缩略图列（不吸进 Dock）
+        if (_stage is { Enabled: true } && _stage.Handles(min.Value.Hwnd))
+        {
+            _stage.MinimizeNow(min.Value.Hwnd);
+            return true;
+        }
         Dispatcher.BeginInvoke(DispatcherPriority.Input,
             new Action(async () => await MinimizeInterceptedAsync(min.Value.Hwnd, min.Value.Prep)));
         return true;

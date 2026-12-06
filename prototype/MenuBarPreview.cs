@@ -171,6 +171,10 @@ internal sealed class MenuBarWindow : Window
     Border? _taskbarItem;
     Shapes.Path? _taskbarGlyph;
     bool _taskbarShown;
+    /// <summary>顶栏「台前调度」开关：图标 + 激活态底色（台前调度开着时亮起）。</summary>
+    Border? _stageItem;
+    Shapes.Path? _stageGlyph;
+    bool _stageOn;
     /// <summary>控制中心里和「通知」并排的「任务栏」小卡（只 Dock 模式显示，点击同一条切换路径）。</summary>
     Border? _taskbarCard;
     /// <summary>已经提醒过的系统通知 ID（新的才弹横幅，避免每次轮询都重复弹）。</summary>
@@ -231,6 +235,8 @@ internal sealed class MenuBarWindow : Window
     const string GSun = "M8 12 A 4 4 0 1 0 16 12 A 4 4 0 1 0 8 12 Z M12 2 L12 4.5 M12 19.5 L12 22 M2 12 L4.5 12 M19.5 12 L22 12 M4.9 4.9 L6.7 6.7 M17.3 17.3 L19.1 19.1 M19.1 4.9 L17.3 6.7 M6.7 17.3 L4.9 19.1";
     /// <summary>任务栏：一块屏幕轮廓 + 底部一条栏位（栏位上三个小点）。</summary>
     const string GTaskbar = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z M3 14.5 H21 M7.5 17 H7.6 M11.5 17 H11.6 M15.5 17 H15.6";
+    // 台前调度：左边一大块舞台 + 右边一列堆叠
+    const string GStage = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z M15 4.5 V19.5 M17.2 8 H18.8 M17.2 12 H18.8 M17.2 16 H18.8";
     /// <summary>桌面总览：两块并排的屏幕（= 多个虚拟桌面），中间留缝。</summary>
     const string GDesktopOverview = "M4 5.5 H9.5 A1.5 1.5 0 0 1 11 7 V17 A1.5 1.5 0 0 1 9.5 18.5 H4 A1.5 1.5 0 0 1 2.5 17 V7 A1.5 1.5 0 0 1 4 5.5 Z " +
                                     "M14.5 5.5 H20 A1.5 1.5 0 0 1 21.5 7 V17 A1.5 1.5 0 0 1 20 18.5 H14.5 A1.5 1.5 0 0 1 13 17 V7 A1.5 1.5 0 0 1 14.5 5.5 Z";
@@ -565,6 +571,13 @@ internal sealed class MenuBarWindow : Window
         _right.Children.Add(_taskbarItem);
         UpdateTaskbarToggle();
 
+        // 台前调度开关：点一下把窗口收成"一组在舞台、其余在右侧堆叠"。
+        _stageGlyph = Glyph(GStage, 16, 1.4, _barIconBrush);
+        _stageItem = Item(_stageGlyph, ToggleStage, "台前调度（当前组在舞台，其余组缩到右侧）");
+        _stageItem.MouseLeave += StageLeave;
+        _right.Children.Add(_stageItem);
+        UpdateStageToggle();
+
         // 控制中心（双药丸）
         _ccItem = Item(ControlCenterIcon(), () => Toggle(PanelKind.ControlCenter), "控制中心");
         _right.Children.Add(_ccItem);
@@ -603,6 +616,7 @@ internal sealed class MenuBarWindow : Window
         _toggleItems.Add(("bt", _btItem));
         _toggleItems.Add(("vol", _volItem));
         _toggleItems.Add(("taskbar", _taskbarItem));
+        _toggleItems.Add(("stage", _stageItem));
         _toggleItems.Add(("cc", _ccItem));
         _toggleItems.Add(("clock", _clockItem));
         ApplyBarVisibility();
@@ -794,6 +808,31 @@ internal sealed class MenuBarWindow : Window
 
     static readonly Brush TaskbarOnBg = Frozen(0x2E, 0x0A, 0x84, 0xFF);
 
+    /// <summary>顶栏「台前调度」开关：交给 Dock 窗口去切（只有 Dock 在跑时才有意义）。</summary>
+    void ToggleStage()
+    {
+        if (Application.Current?.MainWindow is not DockWindow dock) return;
+        ClosePanel();
+        dock.ToggleStageManager();
+        UpdateStageToggle();
+    }
+
+    /// <summary>按台前调度的真实开关状态刷新图标：开着 = 强调蓝 + 底色。</summary>
+    void UpdateStageToggle()
+    {
+        if (_stageItem == null || _stageGlyph == null) return;
+        var on = Application.Current?.MainWindow is DockWindow dock && dock.StageManagerOn;
+        _stageOn = on;
+        _stageGlyph.Stroke = on ? Accent : _barIconBrush;
+        if (!_stageItem.IsMouseOver)
+            _stageItem.Background = on ? TaskbarOnBg : Brushes.Transparent;
+    }
+
+    void StageLeave(object? s, MouseEventArgs e)
+    {
+        if (_stageItem != null && _stageOn) _stageItem.Background = TaskbarOnBg;
+    }
+
     /// <summary>
     /// 顶栏「桌面总览」图标：直接转发系统自带的任务视图（Win+Tab）——微软自己的多桌面总览。
     /// 系统没有公开 API 能"打开它"，只能模拟这个系统快捷键；点空白处由系统自己回到桌面。
@@ -819,6 +858,7 @@ internal sealed class MenuBarWindow : Window
             if (item == null) continue;
             var show = cfg.BarShown(key);
             if (key == "taskbar" && !dockRunning) show = false;
+            if (key == "stage" && !dockRunning) show = false;
             // 底部模式（顶栏让到右下角、和 Dock 同一行）：砍掉后台应用那排小图标，
             // 给 Dock 让出宽度（用户 12-05 选的方案）。九宫格按钮不在 _toggleItems 里，照样能开面板。
             if (key == "apps" && _bottomMode) show = false;
@@ -902,6 +942,7 @@ internal sealed class MenuBarWindow : Window
     void UpdateClock()
     {
         UpdateTaskbarToggle();
+        UpdateStageToggle();
         var t = DateTime.Now;
         // 用户要求：星期前面也带日期，如「11月30日 周日 20:57」
         _clock.Text = t.ToString("M月d日") + " " + WeekName(t) + " " + t.ToString("HH:mm");
@@ -5043,6 +5084,7 @@ internal sealed class MenuBarWindow : Window
         if (_barSep != null) _barSep.Background = separator;
         if (_wifiIcon != null) _wifiIcon.Source = WifiIcon.CreateImage(WifiIconLevel, wifiColor);
         UpdateTaskbarToggle();      // 任务栏开着 = 强调蓝、关着 = 主色，要用新主色重刷一次
+        UpdateStageToggle();
     }
 
     /// <summary>屏幕尺寸必须用物理像素 ÷ DPI：AppBar 注册后 SystemParameters 会跟着工作区变。</summary>

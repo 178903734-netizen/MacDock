@@ -438,6 +438,83 @@ internal static class RunningApps
         lock (VisibleRectsLock) VisibleRects[hwnd] = (rectPx, DateTime.UtcNow);
     }
 
+    /// <summary>
+    /// 启动自愈：把"完全在虚拟屏外"的可见窗口搬回屏幕。
+    /// 台前调度把窗口挪到屏幕外停靠，正常退出会还原；但崩溃 / 被强杀 / 还原被跳过时，
+    /// 这些窗口就成了没人认领的孤儿 —— 用户看到的就是"软件开着但界面不见了"（12-06 实例：
+    /// msedge / claude / 公众号排版器停在 2229 处，救援脚本才搬回来）。
+    /// 判据刻意保守：只搬"完全在虚拟屏外"的窗口，部分出屏的（用户自己拖出去一半）不动。
+    /// 排除自己、桌面、输入法；搬回时保持尺寸，级联摆放避开屏幕边缘。
+    /// </summary>
+    public static int RescueOffscreenWindows()
+    {
+        var moved = 0;
+        try
+        {
+            var vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+            var vy = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+            var vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
+            var vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
+            var self = Environment.ProcessPath;
+            var targets = new List<(IntPtr H, Rect R, string Proc)>();
+
+            Native.EnumWindows((h, _) =>
+            {
+                try
+                {
+                    if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
+                    Native.GetWindowThreadProcessId(h, out var pid);
+                    if (pid == 0) return true;
+                    var path = Native.GetProcessPath(pid);
+                    if (string.IsNullOrEmpty(path)) return true;
+                    if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
+                    var cls = new StringBuilder(256);
+                    Native.GetClassName(h, cls, 256);
+                    var clsName = cls.ToString();
+                    if (SkipClasses.Contains(clsName) || clsName.Contains("IME", StringComparison.OrdinalIgnoreCase)) return true;
+                    var proc = Path.GetFileNameWithoutExtension(path);
+                    if (SkipProcesses.Contains(proc)) return true;
+
+                    var r = WindowRectPx(h);
+                    if (r == null) return true;
+                    var rr = r.Value;
+                    if (rr.Width < 160 || rr.Height < 100) return true;      // 小挂件/气泡不动
+                    // 完全在虚拟屏外（左右上下都不挨着）才算孤儿；部分出屏的不动
+                    var outside = rr.Right <= vx + 8 || rr.Bottom <= vy + 8 ||
+                                  rr.Left >= vx + vw - 8 || rr.Top >= vy + vh - 8;
+                    // 抵达区（-32000 的最小化停靠区）另算：那是系统行为，不 rescue
+                    if (outside && !IsParkedRect(rr))
+                        targets.Add((h, rr, proc));
+                }
+                catch { /* 单个窗口失败不影响扫描 */ }
+                return true;
+            }, IntPtr.Zero);
+
+            var i = 0;
+            foreach (var (h, r, proc) in targets)
+            {
+                try
+                {
+                    var x = vx + 160 + (i % 6) * 90;
+                    var y = vy + 160 + (i % 6) * 70;
+                    Native.SetWindowPos(h, IntPtr.Zero, x, y, (int)r.Width, (int)r.Height,
+                        0x0004 | 0x0010);          // SWP_NOZORDER | SWP_NOACTIVATE
+                    RememberVisibleRect(h, new Rect(x, y, r.Width, r.Height));
+                    RunLog.AppendFly($"rescue: moved {proc} hwnd={h} from {RunLog.F(r.Left)},{RunLog.F(r.Top)} to {x},{y}");
+                    moved++;
+                }
+                catch { /* 搬不动就算了，别影响其它 */ }
+                i++;
+            }
+            if (moved > 0) RunLog.AppendFly($"rescue: total {moved} orphan window(s) brought back");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("rescue: scan failed " + ex.Message);
+        }
+        return moved;
+    }
+
     public static Rect? GetLastVisibleRect(IntPtr hwnd, TimeSpan maxAge)
     {
         lock (VisibleRectsLock)

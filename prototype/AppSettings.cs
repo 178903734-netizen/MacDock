@@ -33,6 +33,10 @@ internal sealed class AppSettings
     public double Magnify { get; set; } = 1.0;
     /// <summary>开机自动启动（写入 HKCU\...\Run，见 AutoStart）。</summary>
     public bool AutoStart { get; set; } = true;
+    /// <summary>台前调度：只有一组窗口在舞台上，其余组缩成静态快照排在右侧（见 StageManager）。</summary>
+    public bool StageManager { get; set; } = false;
+    /// <summary>台前调度缩略图列贴哪一侧：true = 右侧（舞台在左），false = 左侧（macOS 默认）。</summary>
+    public bool StageStackRight { get; set; } = false;
 
     // ---- 顶栏 ----
     /// <summary>
@@ -51,6 +55,7 @@ internal sealed class AppSettings
         ("bt", "蓝牙", "蓝牙状态图标"),
         ("vol", "声音", "音量图标（点开是音量滑块）"),
         ("taskbar", "任务栏开关", "点一下在 Dock 栏和 Windows 原生任务栏之间切换"),
+        ("stage", "台前调度", "点一下开关台前调度（当前组在舞台，其余组缩到右侧堆叠）"),
         ("cc", "控制中心", "两组药丸图标，点开是控制中心"),
         ("clock", "日期与时间", "顶栏最右边的时间，点开是通知中心"),
     };

@@ -1,0 +1,1233 @@
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Vortice.D3DCompiler;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DirectComposition;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+using WRect = System.Windows.Rect;
+
+namespace MacDockPrototype;
+
+/// <summary>一个代理（窗口快照）或应用角标的静态描述。矩形是屏幕物理像素。</summary>
+internal struct StageQuad
+{
+    public int Id;             // 稳定 id：同一个 id 换目标矩形 = 弹簧从当前位置滑过去
+    public int TexKey;
+    public double X, Y, W, H;              // 目标矩形
+    public bool HasFrom;                   // 新建时代理从 From 出发；false = 直接出现在目标处
+    public double FromX, FromY, FromW, FromH;
+    public double Alpha;                   // 目标不透明度
+    public double FromAlpha;               // 新建时的起始不透明度（做淡入）
+    public double DelayMs;                 // 起始前先原地停这么久（stagger / 等真窗口先撤）
+    /// <summary>透视倾斜量 0..1（1 = 卡片列里那种"侧身"；0 = 正对屏幕）。</summary>
+    public double Tilt;
+    /// <summary>新建时代理的起始倾角（false = 直接落在目标角度上）。</summary>
+    public bool HasFromTilt;
+    public double FromTilt;
+    /// <summary>这一张的弹簧角频率（0 = 用默认 OmegaMove）。入场代理用更快的弹簧换更短的死区。</summary>
+    public double Omega;
+    public double RadiusPx, ShadowPx, ShadowAlpha;
+    /// <summary>画序：小的先画（被后画的盖住）。悬停的卡片抬到别的卡片上面。</summary>
+    public int Z;
+    /// <summary>是否参与命中测试（只有卡片吃点击/悬停，角标和背景一律穿透）。</summary>
+    public bool HitTest;
+    /// <summary>左下角应用角标：IconTexKey = 0 表示这张卡没有角标。</summary>
+    public int IconTexKey;
+    /// <summary>角标边长 = 卡片宽度 × 这个比例（跟随卡片动画一起走，所以只存比例不存矩形）。</summary>
+    public double IconRatio;
+    /// <summary>角标圆角 = 角标边长 × 这个比例。</summary>
+    public double IconRadiusRatio;
+}
+
+/// <summary>一次完整的舞台场景（不可变；UI 线程构建，渲染线程整份读取）。</summary>
+internal sealed class StageScene
+{
+    public int BackdropTexKey;                 // 0 = 不画背景
+    public double BackdropAlpha = 1;
+    public List<StageQuad> Back = new();       // 画在背景层（所有应用窗口下面）
+    public List<StageQuad> Above = new();      // 画在过渡层（TOPMOST，盖住真窗口）
+}
+
+/// <summary>
+/// 台前调度的 GPU 渲染层。
+///
+/// 两个窗口、两个 swapchain，共用一个 D3D 设备和一个渲染线程：
+///  · 背景层（非 TOPMOST，锚在所有应用窗口下面、桌面上面）：模糊桌面 + 右侧堆叠里的静态快照；
+///  · 过渡层（TOPMOST、点击穿透）：只在交接/滑入期间画"正在动的代理"，用来盖住正在重绘的真窗口。
+///
+/// 为什么必须是两层：舞台上的真窗口必须压在背景层之上（否则被背景糊掉），
+/// 而交接时又必须有东西盖在真窗口之上（否则真窗口没画完的那几帧会露黑）。这两件事一个 z 序做不到。
+///
+/// 圆角和阴影在像素着色器里用 SDF 做（不开 MSAA）：全屏 4K swapchain 上 MSAA 的填充量不可接受，
+/// 而 SDF 抗锯齿只需要 1px 的边缘过渡。
+/// </summary>
+internal sealed class StageLayer : IDisposable
+{
+    // 注意：这段着色器里绝对不能出现非 ASCII 字符（连注释也不行）——
+    // D3DCompiler 把源码当 ANSI 读，中文注释会让它报 "unexpected end of file"。
+    private const string Hlsl = @"
+struct VSIn  { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 g : TEXCOORD1; float4 a : TEXCOORD2; float4 b : TEXCOORD3; };
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 g : TEXCOORD1; float4 a : TEXCOORD2; float4 b : TEXCOORD3; };
+
+VSOut VSMain(VSIn i)
+{
+    VSOut o;
+    o.pos = float4(i.pos, 0.0f, 1.0f);
+    o.uv  = i.uv;
+    o.g   = i.g;
+    o.a   = i.a;
+    o.b   = i.b;
+    return o;
+}
+
+Texture2D    tex0  : register(t0);
+SamplerState samp0 : register(s0);
+
+// Signed distance to a rounded rect: negative inside, positive outside.
+float sdRoundRect(float2 p, float2 halfSize, float r)
+{
+    float2 q = abs(p - halfSize) - (halfSize - r);
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+float4 PSMain(VSOut i) : SV_Target
+{
+    // g.xy = pixel offset from the content rect's top-left; g.zw = content rect size
+    // a.x = content alpha; a.y = shadow alpha; a.z = corner radius; a.w = shadow blur
+    float2 size = max(i.g.zw, float2(1.0f, 1.0f));
+    float r = min(i.a.z, min(size.x, size.y) * 0.5f);
+    float d = sdRoundRect(i.g.xy, size * 0.5f, r);
+    float cover = saturate(0.5f - d);                 // 1px anti-aliased content coverage
+
+    float blur = max(i.a.w, 0.001f);
+    float ds = sdRoundRect(i.g.xy - float2(0.0f, blur * 0.6f), size * 0.5f, r);
+    float sh = i.a.y * saturate(1.0f - ds / blur);
+    sh = sh * sh * (3.0f - 2.0f * sh);                // soften the falloff
+
+    // Proxy textures are opaque window screenshots: do NOT multiply by the texture's
+    // own alpha - GDI bitmaps often leave it at 0, which would make the whole card vanish.
+    // b.x = 1 means this quad is an app icon: respect the texture alpha (icons have
+    // transparent corners). Icon textures are uploaded premultiplied (Pbgra32), so
+    // rgb * (coverage * alpha) is already the correct premultiplied color in both cases.
+    float4 s = tex0.Sample(samp0, i.uv);
+    float ta = i.b.x > 0.5f ? s.a : 1.0f;
+    float ca = cover * i.a.x * ta;
+    float outA = ca + sh * (1.0f - ca);
+    // Premultiplied output: the shadow is pure black (rgb = 0).
+    return float4(s.rgb * cover * i.a.x, outA);
+}
+";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Vertex
+    {
+        public Vector2 Pos;
+        public Vector2 Uv;
+        public Vector4 G;
+        public Vector4 A;
+        public Vector4 B;
+    }
+
+    /// <summary>
+    /// 一张卡片的透视变换：绕卡片中心的竖轴转一个角度，投影到屏幕上。
+    /// 角标和卡片共用同一个变换，所以角标是"贴在那张斜卡片上"的，不会和卡片边缘错位。
+    /// 局部坐标 (lx, ly) 以卡片左上角为原点，单位是卡片自己的像素。
+    /// </summary>
+    private readonly struct TiltXform
+    {
+        public readonly double Cx, Cy, W, H, Cos, Sin, Focal;
+
+        public TiltXform(double cx, double cy, double w, double h, double cos, double sin, double focal)
+        {
+            Cx = cx; Cy = cy; W = w; H = h; Cos = cos; Sin = sin; Focal = focal;
+        }
+
+        public bool Tilted => Sin != 0;
+
+        /// <summary>局部坐标 → 屏幕物理像素。dx&gt;0（靠右）的一侧更远 → 更小。</summary>
+        public void Project(double lx, double ly, out double px, out double py)
+        {
+            var dx = lx - W / 2.0;
+            var dy = ly - H / 2.0;
+            var s = Sin == 0 ? 1.0 : Focal / (Focal + dx * Sin);
+            px = Cx + dx * Cos * s;
+            py = Cy + dy * s;
+        }
+    }
+
+    private sealed class TexEntry
+    {
+        public ID3D11Texture2D? Tex;
+        public ID3D11ShaderResourceView? Srv;
+        public int W, H;
+    }
+
+    /// <summary>每个代理的运行期动画状态（按 Id 索引；换目标矩形时弹簧从当前值接着走）。</summary>
+    private sealed class QuadRt
+    {
+        public int Id;
+        public bool Above;
+        public int TexKey;
+        public double X, Y, W, H;
+        public double Vx, Vy, Vw, Vh;
+        public double TX, TY, TW, TH;
+        public double Tilt, VTilt, TTilt;
+        public double Omega;
+        public double Alpha, FromAlpha, ToAlpha, AlphaStart, AlphaDur;
+        public double StartAt;
+        public bool Started;
+        public double RadiusPx, ShadowPx, ShadowAlpha;
+        public int Z;
+        public bool HitTest;
+        public int IconTexKey;
+        public double IconRatio, IconRadiusRatio;
+        public bool Seen;
+        public bool Animating;
+        /// <summary>悬停展开倍率（1 = 原大小）。展开在渲染线程里做：卡片跟着指针连续变化。</summary>
+        public double Expand = 1, VExpand;
+        /// <summary>拖拽避让量 0..1（0 = 原位，1 = 完全滑出屏幕）。弹簧驱动。</summary>
+        public double Dg, VDg;
+        /// <summary>悬停展开把邻卡推开的方向偏移（渲染线程每帧由 ComputeHoverPush 重算，不弹簧）。</summary>
+        public double PushY;
+    }
+
+    private sealed class LayerTarget
+    {
+        public IntPtr Hwnd;
+        /// <summary>本层在屏幕上的矩形（物理像素）。背景层只盖缩略图列，过渡层盖整个虚拟屏。</summary>
+        public int X, Y, W, H;
+        public IDXGISwapChain1? Swap;
+        public ID3D11Texture2D? Buf;
+        public ID3D11RenderTargetView? Rtv;
+        public IDCompositionTarget? Target;
+        public IDCompositionVisual? Visual;
+        public bool Dirty;
+        public bool Visible;
+        public bool Animating;
+    }
+
+    private const int MaxQuads = 96;
+    private const int VertCapacity = MaxQuads * 6;
+    /// <summary>代理纹理宽度上限（像素）：再大对堆叠缩略图没有收益，显存却是平方级。</summary>
+    private const int MaxTexWidth = 1280;
+    private const double OmegaMove = 28;
+    private const double AlphaDurMs = 150;
+    /// <summary>悬停卡片放大倍率（对齐 macOS：悬停的缩略图显著变大、向侧面展开）。</summary>
+    private const double HoverExpand = 1.12;
+    /// <summary>
+    /// 堆叠卡片的最大倾斜角（弧度）。macOS 的堆叠缩略图是"侧过身"的：靠屏幕那一侧的边缘更远、更矮。
+    /// 左列时右缘（朝舞台那面）更远；右列时反过来，由 tilt 的符号决定。
+    ///
+    /// 12-06 用户反馈"整个缩略图都挤变形了"：原来的 15°/1.55 让近侧边比远侧边高约 14%，
+    /// 梯形太夸张。改成 11°/2.5 → 高度差约 6.7%，倾斜感在、内容不再被挤扁。
+    /// </summary>
+    private const double MaxTiltRad = 11.0 * Math.PI / 180.0;
+    /// <summary>透视焦距系数：焦距 = 卡片对角线 × 这个数。越小透视越明显。</summary>
+    private const double TiltFocal = 2.5;
+
+    private readonly Vertex[] _verts = new Vertex[VertCapacity];
+    private readonly int[] _quadTex = new int[MaxQuads];
+    private int _vertCount;
+
+    private readonly Dictionary<int, TexEntry> _textures = new();
+    private readonly Dictionary<int, QuadRt> _rts = new();
+    private readonly object _gpuLock = new();
+    private readonly object _sceneLock = new();
+    private readonly AutoResetEvent _wake = new(false);
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    private StageScene _scene = new();
+    private bool _sceneDirty = true;
+
+    private ID3D11Device _device = null!;
+    private ID3D11DeviceContext _context = null!;
+    private IDCompositionDevice _dcomp = null!;
+    private ID3D11VertexShader _vs = null!;
+    private ID3D11PixelShader _ps = null!;
+    private ID3D11Buffer _vb = null!;
+    private ID3D11SamplerState _sampler = null!;
+    private ID3D11BlendState _blend = null!;
+    private ID3D11RasterizerState _raster = null!;
+    private ID3D11InputLayout _layout = null!;
+
+    private readonly LayerTarget _back = new();
+    private readonly LayerTarget _fly = new();
+
+    private Dispatcher? _ui;
+    private Thread? _thread;
+    private volatile bool _stopRequested;
+    private bool _wasAnimating;
+    private long _frameSeq;
+    private long _sceneGen;
+    private long _renderedGen;
+    private readonly ManualResetEventSlim _frameSignal = new(false);
+    private long _errAt;
+
+    private int _vx, _vy, _vw, _vh;
+    /// <summary>缩略图列在哪一侧（决定透视的"侧身"方向和角标挂哪一角）。</summary>
+    private bool _right;
+
+    /// <summary>最新场景里"能吃点击的卡片矩形"（屏幕物理像素）+ 对应 id。渲染线程写、UI 线程读。</summary>
+    private readonly object _hitLock = new();
+    private (int Id, WRect Rect)[] _hitCards = Array.Empty<(int, WRect)>();
+    private int _hoverId;
+    private bool _trackingLeave;
+    /// <summary>绘制排序用的复用列表（每帧不清空重建会产生 GC，动画期间 60fps）。</summary>
+    private readonly List<QuadRt> _drawOrder = new();
+
+    public IntPtr BackHwnd => _back.Hwnd;
+    public IntPtr FlyHwnd => _fly.Hwnd;
+    public bool IsAnimating { get; private set; }
+
+    /// <summary>背景层空白处被点到（屏幕物理像素）。在创建窗口的线程（UI 线程）上回调。</summary>
+    public event Action<int, int>? Click;
+    /// <summary>悬停的卡片 id 变了（0 = 没有悬停）。UI 线程回调。</summary>
+    public event Action<int>? HoverChanged;
+    /// <summary>一段动画收敛（所有弹簧到位、所有淡入淡出走完）时回调一次。</summary>
+    public event Action? Settled;
+
+    // ---------------- 生命周期 ----------------
+
+    public bool Initialize(Dispatcher ui, StageLayout layout)
+    {
+        try
+        {
+            _ui = ui;
+            _vx = (int)layout.Virtual.Left;
+            _vy = (int)layout.Virtual.Top;
+            _vw = Math.Max(16, (int)layout.Virtual.Width);
+            _vh = Math.Max(16, (int)layout.Virtual.Height);
+            _right = layout.Right;
+
+            // 过渡层盖整个虚拟屏（代理要飞到舞台上）。
+            _fly.X = _vx; _fly.Y = _vy; _fly.W = _vw; _fly.H = _vh;
+            // 背景层只盖缩略图列：卡片只占屏幕一条，4K 全屏 swapchain 每帧要合成 830 万像素，
+            // 缩到列宽之后只有 ~1/7。顺带的好处是它不再压在舞台/桌面上，命中判定范围也小了一圈。
+            var pad = (int)Math.Ceiling(layout.ShadowReserve);
+            var badge = (int)Math.Ceiling(layout.BadgeSize * (StageLayout.BadgeOverhang + 0.1));
+            var bx = Math.Clamp((int)Math.Floor(layout.CardLeft) - pad - badge, _vx, _vx + _vw - 16);
+            var bw = Math.Clamp((int)Math.Ceiling(layout.CardWidth) + pad * 2 + badge, 16, _vx + _vw - bx);
+            var by = Math.Clamp((int)Math.Floor(layout.ColumnTop) - pad, _vy, _vy + _vh - 16);
+            var bh = Math.Clamp((int)Math.Ceiling(layout.ColumnBottom - layout.ColumnTop) + pad * 2,
+                16, _vy + _vh - by);
+            _back.X = bx; _back.Y = by; _back.W = bw; _back.H = bh;
+
+            CreateWindows();
+            if (_back.Hwnd == IntPtr.Zero || _fly.Hwnd == IntPtr.Zero) return false;
+            CreateDevice();
+            CreatePipeline();
+            BindComposition();
+            _thread = new Thread(RenderLoop)
+            {
+                IsBackground = true,
+                Name = "dcomp-stage-render",
+                Priority = ThreadPriority.AboveNormal,
+            };
+            _thread.Start();
+            RunLog.AppendFly($"stage: layer ready virtual={_vw}x{_vh}@{_vx},{_vy} " +
+                             $"back={_back.W}x{_back.H}@{_back.X},{_back.Y}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage: layer init failed " + ex);
+            Dispose();
+            return false;
+        }
+    }
+
+    private Native.WndProcDelegate? _wndProc;
+
+    private void CreateWindows()
+    {
+        const int WS_POPUP = unchecked((int)0x80000000);
+        const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+        const int WS_EX_TOPMOST = 0x00000008;
+        const int WS_EX_TRANSPARENT = 0x00000020;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        var className = "MacDockStage_" + Environment.ProcessId;
+        var hInst = Native.GetModuleHandleW(null);
+        _wndProc = OnWndProc;
+        var wc = new Native.WNDCLASSEXW
+        {
+            cbSize = (uint)Marshal.SizeOf<Native.WNDCLASSEXW>(),
+            style = 0,
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
+            hInstance = hInst,
+            hbrBackground = IntPtr.Zero,
+            lpszClassName = className,
+        };
+        if (Native.RegisterClassExW(ref wc) == 0)
+            RunLog.AppendFly($"stage: RegisterClassEx failed err={Marshal.GetLastWin32Error()}");
+
+        // 背景层：要收点击（点堆叠 = 切换，点空白 = 显示桌面），所以不能点穿透，也不能抢焦点。
+        // 12-06 起它只盖缩略图列（不再全屏）：舞台和桌面都不在它下面，命中判定范围也小了一圈。
+        _back.Hwnd = Native.CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            className, "", WS_POPUP, _back.X, _back.Y, _back.W, _back.H,
+            IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
+        // 过渡层：TOPMOST + 点击穿透，只负责"盖住正在重绘的真窗口"。
+        _fly.Hwnd = Native.CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            className, "", WS_POPUP, _fly.X, _fly.Y, _fly.W, _fly.H,
+            IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
+
+        if (_back.Hwnd == IntPtr.Zero || _fly.Hwnd == IntPtr.Zero)
+        {
+            RunLog.AppendFly($"stage: CreateWindowEx failed err={Marshal.GetLastWin32Error()}");
+            return;
+        }
+        try { VirtualDesktop.RegisterHandle(_back.Hwnd); } catch { }
+        try { VirtualDesktop.RegisterHandle(_fly.Hwnd); } catch { }
+    }
+
+    private IntPtr OnWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        const int WM_NCHITTEST = 0x0084;
+        const int WM_MOUSEACTIVATE = 0x0021;
+        const int WM_LBUTTONDOWN = 0x0201;
+        const int WM_MOUSEMOVE = 0x0200;
+        const int WM_MOUSELEAVE = 0x02A3;
+
+        if (hWnd == _fly.Hwnd)
+        {
+            if (msg == WM_NCHITTEST) return new IntPtr(-1);        // HTTRANSPARENT
+            if (msg == WM_MOUSEACTIVATE) return new IntPtr(3);     // MA_NOACTIVATE
+            return Native.DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+
+        if (msg == WM_MOUSEACTIVATE) return new IntPtr(3);         // 点了也别抢焦点
+
+        // 只有卡片本身吃鼠标，其余地方一律 HTTRANSPARENT（穿透给下面的窗口）。
+        //
+        // 背景层现在只盖缩略图列，但列里的空白同样要穿透 —— 否则用户点在卡片缝隙里
+        // 就被我们吃掉，表现成"在主应用里点东西，反而变成了切换应用"。
+        if (msg == WM_NCHITTEST)
+        {
+            // WM_NCHITTEST 的 lParam 是屏幕坐标（本窗口无边框，客户区起点就是 _back.X,_back.Y）
+            var sx = (short)(lParam.ToInt64() & 0xFFFF);
+            var sy = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            return new IntPtr(HitCard(sx, sy) != 0 ? 1 : -1);       // HTCLIENT / HTTRANSPARENT
+        }
+
+        if (msg == WM_MOUSEMOVE)
+        {
+            var sx = _back.X + (short)(lParam.ToInt64() & 0xFFFF);
+            var sy = _back.Y + (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            UpdateHover(HitCard(sx, sy));
+            if (!_trackingLeave)
+            {
+                // 只有卡片吃鼠标，移到卡片外面就收不到消息了，靠 TME_LEAVE 清掉悬停
+                _trackingLeave = true;
+                var tme = new Native.TRACKMOUSEEVENT
+                {
+                    cbSize = Marshal.SizeOf<Native.TRACKMOUSEEVENT>(),
+                    dwFlags = 0x00000002,          // TME_LEAVE
+                    hwndTrack = hWnd,
+                };
+                Native.TrackMouseEvent(ref tme);
+            }
+            return IntPtr.Zero;
+        }
+
+        if (msg == WM_MOUSELEAVE)
+        {
+            _trackingLeave = false;
+            UpdateHover(0);
+            return IntPtr.Zero;
+        }
+
+        if (msg == WM_LBUTTONDOWN)
+        {
+            var x = (short)(lParam.ToInt64() & 0xFFFF);
+            var y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            try { Click?.Invoke(_back.X + x, _back.Y + y); } catch { }
+            return IntPtr.Zero;
+        }
+        return Native.DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    /// <summary>屏幕坐标命中的卡片 id（0 = 没命中）。只看卡片本身，角标和空白都算穿透。</summary>
+    private int HitCard(int sx, int sy)
+    {
+        (int Id, WRect Rect)[] cards;
+        lock (_hitLock) cards = _hitCards;
+        for (var i = cards.Length - 1; i >= 0; i--)
+        {
+            var r = cards[i].Rect;
+            if (sx >= r.Left && sx <= r.Right && sy >= r.Top && sy <= r.Bottom) return cards[i].Id;
+        }
+        return 0;
+    }
+
+    /// <summary>UI 线程用：屏幕坐标命中的卡片 id（含悬停展开后的实际矩形）。</summary>
+    public int HitCardId(int sx, int sy) => HitCard(sx, sy);
+
+    private void UpdateHover(int id)
+    {
+        if (id == _hoverId) return;
+        _hoverId = id;
+        _wake.Set();          // 悬停要立刻起弹簧：渲染线程空闲时是无限等待，得叫醒它
+        try { _ui?.BeginInvoke(new Action(() => { try { HoverChanged?.Invoke(id); } catch { } })); } catch { }
+    }
+
+    // ---------------- 拖拽避让（把窗口拖到缩略图列上，整列让开；鼠标移过来再滑回来） ----------------
+
+    private volatile bool _stackDodged;
+    private Native.POINT _lastPt;
+    private bool _havePt;
+    /// <summary>判定"指针在缩略图列附近"的回调（UI 线程提供，内部按布局实现）。返回 true = 该躲。</summary>
+    private Func<double, double, bool>? _nearStack;
+
+    /// <summary>整列当前处于避让状态（真窗口此刻不需要给它让位）。</summary>
+    public bool StackDodged => _stackDodged;
+
+    /// <summary>注册"指针是否在缩略图列附近"的判定（UI 线程在布局就绪后调用一次）。</summary>
+    public void SetStackNearHit(Func<double, double, bool> near) => _nearStack = near;
+
+    /// <summary>
+    /// 每次鼠标移动（LL 钩子由 Dock 侧转发进来，也可以是本层 WM_MOUSEMOVE）都记一笔指针位置：
+    /// 避让状态下指针回到列附近 → 触发 un-dodge，卡片整列淡入滑回。
+    /// </summary>
+    public void NotifyPointer(int x, int y)
+    {
+        _lastPt = new Native.POINT { X = x, Y = y };
+        _havePt = true;
+    }
+
+    private void ApplyDodge(bool dodge)
+    {
+        if (dodge == _stackDodged) return;
+        _stackDodged = dodge;
+        _wake.Set();
+        if (!dodge)
+            try { _ui?.BeginInvoke(new Action(() => { try { DodgeEnded?.Invoke(); } catch { } })); } catch { }
+    }
+
+    /// <summary>把整列缩略图滑出屏幕（用户把窗口拖到列上时调用，带弹簧动画）。</summary>
+    public void BeginDodge() => ApplyDodge(true);
+
+    /// <summary>避让结束（整列滑回原位）时在 UI 线程回调一次。</summary>
+    public event Action? DodgeEnded;
+
+    /// <summary>缩略图列换到另一侧（设置页切换左右时调用；卡片弹簧会从旧位置滑过去）。</summary>
+    public void UpdateSide(bool right)
+    {
+        _right = right;
+        _stackDodged = false;   // 换边/重开时清掉避让状态，否则卡片会卡在屏幕外
+        foreach (var rt in _rts.Values) rt.Dg = 0;   // 换边时清掉残留避让，避免卡片从屏幕外滑回来
+        _wake.Set();
+    }
+
+    /// <summary>卡片当帧的显示矩形：悬停展开 + 邻卡推挤 + 拖拽避让位移都在里面。</summary>
+    private WRect DisplayRect(QuadRt rt)
+    {
+        var cx = rt.X + rt.W / 2;
+        var cy = rt.Y + rt.H / 2;
+        var w = rt.W * rt.Expand;
+        var h = rt.H * rt.Expand;
+        // 避让：沿"远离舞台"的方向滑出屏幕
+        var od = rt.Dg * (_vw * 0.55 + Math.Max(rt.W, rt.H));
+        var ox = _right ? od : -od;
+        return new WRect(cx - w / 2 + ox, cy - h / 2 + rt.PushY, w, h);
+    }
+
+    /// <summary>
+    /// 悬停卡片展开时把上下相邻的卡片推开：离得越近推得越多，量跟着展开程度连续变化。
+    /// 只做当帧偏移（不弹簧），卡片的弹簧本身就带着平滑。
+    /// </summary>
+    private void ComputeHoverPush()
+    {
+        QuadRt? hover = null;
+        foreach (var rt in _rts.Values)
+            if (!rt.Above && rt.HitTest && rt.Id == _hoverId && rt.Expand > 1.001) { hover = rt; break; }
+        if (hover == null)
+        {
+            foreach (var rt in _rts.Values) rt.PushY = 0;
+            return;
+        }
+        var k = Math.Clamp((hover.Expand - 1) / (HoverExpand - 1), 0, 1);   // 展开程度 0..1
+        var need = Math.Max(0, hover.H * (HoverExpand - 1) / 2 - 8) + 4;     // 需要让出的高度
+        var range = hover.H * (HoverExpand - 1) * 2 + 160;                   // 只推这个范围内的邻卡
+        foreach (var rt in _rts.Values)
+        {
+            if (ReferenceEquals(rt, hover) || rt.Above || !rt.HitTest) { rt.PushY = 0; continue; }
+            var dyc = (rt.Y + rt.H / 2) - (hover.Y + hover.H / 2);
+            if (dyc == 0) { rt.PushY = 0; continue; }
+            var fall = Math.Clamp(1 - Math.Abs(dyc) / Math.Max(1, range), 0, 1);
+            rt.PushY = Math.Sign(dyc) * need * k * fall;
+        }
+    }
+
+    /// <summary>把"现在能吃点击的卡片矩形"同步给 UI 线程（每帧刷新，卡片在动画中也能点准）。</summary>
+    private void RefreshHitCards()
+    {
+        List<(int, WRect)>? list = null;
+        foreach (var rt in _rts.Values)
+        {
+            if (!rt.HitTest || rt.Above || rt.Alpha <= 0.01) continue;
+            (list ??= new List<(int, WRect)>()).Add((rt.Id, DisplayRect(rt)));
+        }
+        lock (_hitLock) _hitCards = list != null ? list.ToArray() : Array.Empty<(int, WRect)>();
+    }
+
+    private void CreateDevice()
+    {
+        D3D11.D3D11CreateDevice(
+            null,
+            DriverType.Hardware,
+            DeviceCreationFlags.BgraSupport,
+            new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0 },
+            out _device,
+            out _context).CheckError();
+    }
+
+    private void CreatePipeline()
+    {
+        var vsBlob = Compiler.Compile(Hlsl, "VSMain", "stageVS", "vs_4_0");
+        var psBlob = Compiler.Compile(Hlsl, "PSMain", "stagePS", "ps_4_0");
+        _vs = _device.CreateVertexShader(vsBlob.Span);
+        _ps = _device.CreatePixelShader(psBlob.Span);
+        _layout = _device.CreateInputLayout(new[]
+        {
+            new InputElementDescription("POSITION", 0, Format.R32G32_Float, 0, 0),
+            new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float, 8, 0),
+            new InputElementDescription("TEXCOORD", 1, Format.R32G32B32A32_Float, 16, 0),
+            new InputElementDescription("TEXCOORD", 2, Format.R32G32B32A32_Float, 32, 0),
+            new InputElementDescription("TEXCOORD", 3, Format.R32G32B32A32_Float, 48, 0),
+        }, vsBlob.Span);
+        _vb = _device.CreateBuffer(new BufferDescription(
+            (uint)(VertCapacity * Marshal.SizeOf<Vertex>()), BindFlags.VertexBuffer, ResourceUsage.Dynamic,
+            CpuAccessFlags.Write));
+        _sampler = _device.CreateSamplerState(new SamplerDescription
+        {
+            Filter = Filter.MinMagMipLinear,
+            AddressU = TextureAddressMode.Clamp,
+            AddressV = TextureAddressMode.Clamp,
+            AddressW = TextureAddressMode.Clamp,
+            ComparisonFunc = ComparisonFunction.Never,
+        });
+        var desc = BlendDescription.AlphaBlend;
+        desc.RenderTarget[0].SourceBlend = Blend.One;
+        desc.RenderTarget[0].DestinationBlend = Blend.InverseSourceAlpha;
+        desc.RenderTarget[0].SourceBlendAlpha = Blend.One;
+        desc.RenderTarget[0].DestinationBlendAlpha = Blend.InverseSourceAlpha;
+        _blend = _device.CreateBlendState(desc);
+        _raster = _device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid));
+
+        using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+        _dcomp = DComp.DCompositionCreateDevice<IDCompositionDevice>(dxgiDevice);
+    }
+
+    private void BindComposition()
+    {
+        using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgiDevice.GetAdapter();
+        using var factory = adapter.GetParent<IDXGIFactory2>();
+
+        foreach (var t in new[] { _back, _fly })
+        {
+            var desc = new SwapChainDescription1
+            {
+                Width = (uint)t.W,
+                Height = (uint)t.H,
+                Format = Format.B8G8R8A8_UNorm,
+                Stereo = false,
+                SampleDescription = new SampleDescription(1, 0),
+                BufferUsage = Usage.RenderTargetOutput,
+                BufferCount = 2,
+                Scaling = Scaling.Stretch,
+                SwapEffect = SwapEffect.FlipSequential,
+                AlphaMode = AlphaMode.Premultiplied,
+                Flags = SwapChainFlags.None,
+            };
+            t.Swap = factory.CreateSwapChainForComposition(_device, desc);
+            _dcomp.CreateTargetForHwnd(t.Hwnd, true, out var target).CheckError();
+            t.Target = target;
+            t.Visual = _dcomp.CreateVisual();
+            t.Visual.SetContent(t.Swap);
+            t.Target.SetRoot(t.Visual);
+        }
+        _dcomp.Commit();
+    }
+
+    // ---------------- UI 线程入口 ----------------
+
+    /// <summary>整份换场景（原子）。渲染线程下一帧开始按新场景画。</summary>
+    public void UpdateScene(StageScene scene)
+    {
+        lock (_sceneLock)
+        {
+            _scene = scene;
+            _sceneDirty = true;
+            _sceneGen++;
+        }
+        _back.Dirty = true;
+        _fly.Dirty = true;
+        _wake.Set();
+    }
+
+    /// <summary>
+    /// 等"最近一次提交的场景"真的画完一帧（超时返回 false）。交接前用它确认"盖子已经盖上"。
+    /// 必须按场景代次等而不是按帧序号等：按帧序号会被"提交之前渲染线程刚好画了一帧"骗过去，
+    /// 那样真窗口就被撤在代理上屏之前 —— 正好露一帧空窗。
+    /// </summary>
+    public bool WaitForScene(int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (Interlocked.Read(ref _renderedGen) >= Interlocked.Read(ref _sceneGen)) return true;
+            _frameSignal.Reset();
+            if (Interlocked.Read(ref _renderedGen) >= Interlocked.Read(ref _sceneGen)) return true;
+            _frameSignal.Wait(20);
+        }
+        return Interlocked.Read(ref _renderedGen) >= Interlocked.Read(ref _sceneGen);
+    }
+
+    /// <summary>
+    /// WaitForScene 的异步版：交接流程里一律用它。
+    /// 同步版是在调用线程上自旋等待的，而交接流程跑在 UI 线程上 ——
+    /// 等渲染线程的那几十毫秒里 WPF 消息泵整个停住，用户看到的就是"界面卡住不动"。
+    /// </summary>
+    public async Task<bool> WaitForSceneAsync(int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            if (Interlocked.Read(ref _renderedGen) >= Interlocked.Read(ref _sceneGen)) return true;
+            if (sw.ElapsedMilliseconds >= timeoutMs) return false;
+            await Task.Delay(3);
+        }
+    }
+
+    /// <summary>上传/替换一张纹理。同 key 重复上传 = 换内容。可以在后台线程调用（内部有 _gpuLock）。</summary>
+    public void UploadTexture(int key, BitmapSource source, bool mips = true)
+    {
+        if (_device == null) return;
+        try
+        {
+            var src = source;
+            if (src.PixelWidth > MaxTexWidth)
+            {
+                var s = (double)MaxTexWidth / src.PixelWidth;
+                src = new TransformedBitmap(source, new ScaleTransform(s, s));
+                src.Freeze();
+            }
+            var conv = new FormatConvertedBitmap(src, PixelFormats.Pbgra32, null, 0);
+            var w = conv.PixelWidth;
+            var h = conv.PixelHeight;
+            if (w < 2 || h < 2) return;
+            var stride = w * 4;
+            var pixels = new byte[stride * h];
+            conv.CopyPixels(pixels, stride, 0);
+
+            lock (_gpuLock)
+            {
+                DropLocked(key);
+                var tex = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)w,
+                    Height = (uint)h,
+                    MipLevels = mips ? 0u : 1u,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = mips ? BindFlags.ShaderResource | BindFlags.RenderTarget : BindFlags.ShaderResource,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = mips ? ResourceOptionFlags.GenerateMips : ResourceOptionFlags.None,
+                });
+                var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+                try { _context.UpdateSubresource(tex, 0, null, pinned.AddrOfPinnedObject(), (uint)stride, 0); }
+                finally { pinned.Free(); }
+                var srv = _device.CreateShaderResourceView(tex);
+                if (mips) _context.GenerateMips(srv);
+                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h };
+            }
+            _back.Dirty = true;
+            _fly.Dirty = true;
+            _wake.Set();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"stage: upload tex {key} failed {ex.Message}");
+        }
+    }
+
+    public void DropTexture(int key)
+    {
+        lock (_gpuLock) DropLocked(key);
+    }
+
+    private void DropLocked(int key)
+    {
+        if (!_textures.TryGetValue(key, out var t)) return;
+        t.Srv?.Dispose();
+        t.Tex?.Dispose();
+        _textures.Remove(key);
+    }
+
+    /// <summary>显示/隐藏两层。过渡层只在有"盖在真窗口上面的代理"时才显示。</summary>
+    public void Show(bool back, bool fly)
+    {
+        ShowLayer(_back, back);
+        ShowLayer(_fly, fly);
+        _wake.Set();          // 刚显示的层要立刻画一帧：渲染线程空闲时是无限等待，得叫醒它
+    }
+
+    private void ShowLayer(LayerTarget t, bool on)
+    {
+        if (t.Hwnd == IntPtr.Zero) return;
+        if (on == t.Visible) return;
+        t.Visible = on;
+        t.Dirty = true;
+        Native.ShowWindow(t.Hwnd, on ? Native.SW_SHOWNA : Native.SW_HIDE);
+    }
+
+    /// <summary>
+    /// 把背景层重新锚到"所有应用窗口下面、桌面上面"。
+    /// 舞台上的真窗口必须压在背景层之上（否则被背景糊掉），别的应用窗口也必须在它之上（否则被背景挡住看不见）。
+    /// 所以锚点 = z 序里最靠下的那个可见、非 TOPMOST、非桌面的窗口。
+    /// </summary>
+    public void AnchorBack()
+    {
+        if (_back.Hwnd == IntPtr.Zero) return;
+        var self = (uint)Environment.ProcessId;
+
+        // EnumWindows 自上而下给出 z 序
+        var order = new List<IntPtr>();
+        Native.EnumWindows((h, _) =>
+        {
+            if (h != _back.Hwnd && h != _fly.Hwnd) order.Add(h);
+            return true;
+        }, IntPtr.Zero);
+
+        static bool IsDesktop(IntPtr h)
+        {
+            var cls = new System.Text.StringBuilder(64);
+            Native.GetClassName(h, cls, 64);
+            var c = cls.ToString();
+            return c is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
+        }
+
+        IntPtr anchor = IntPtr.Zero;
+        for (var i = 0; i < order.Count; i++)
+        {
+            var h = order[i];
+            if (IsDesktop(h))
+            {
+                // 走到桌面了：锚点 = 桌面上方紧挨着的那一个（没有可用的就干脆不挪）
+                if (anchor == IntPtr.Zero && i > 0) anchor = order[i - 1];
+                break;
+            }
+            if (!Native.IsWindowVisible(h)) continue;
+            if ((Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64() & 0x00000008L) != 0) continue;  // TOPMOST
+            Native.GetWindowThreadProcessId(h, out var pid);
+            if (pid == self) continue;
+            anchor = h;   // 一直往下取，最后留下的就是最靠下的那个应用窗口
+        }
+
+        // SetWindowPos(h, anchor) 是把 h 放到 anchor 正下方 —— 正好是"所有应用窗口下面、桌面上面"
+        if (anchor != IntPtr.Zero)
+            Native.SetWindowPos(_back.Hwnd, anchor, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+    }
+
+    // ---------------- 渲染线程 ----------------
+
+    private void RenderLoop()
+    {
+        var sw = Stopwatch.StartNew();
+        var last = sw.Elapsed.TotalSeconds;
+        while (!_stopRequested)
+        {
+            try
+            {
+                RenderFrameOnce(sw, ref last);
+            }
+            catch (Exception ex)
+            {
+                var t = _clock.ElapsedMilliseconds;
+                if (t - _errAt > 5000)
+                {
+                    _errAt = t;
+                    RunLog.AppendFly($"stage: render error {ex.GetType().Name}: {ex.Message}");
+                }
+                _wake.WaitOne(100);
+            }
+        }
+    }
+
+    private void RenderFrameOnce(Stopwatch sw, ref double last)
+    {
+        StageScene scene;
+        bool dirty;
+        long gen;
+        lock (_sceneLock)
+        {
+            scene = _scene;
+            dirty = _sceneDirty;
+            _sceneDirty = false;
+            gen = _sceneGen;
+        }
+        var now = sw.Elapsed.TotalSeconds;
+        var dt = Math.Min(0.06, Math.Max(0.001, now - last));
+        last = now;
+        var ms = _clock.Elapsed.TotalMilliseconds;
+
+        if (dirty) Rebind(scene, ms);
+
+        var anyAnim = false;
+        _back.Animating = false;
+        _fly.Animating = false;
+        foreach (var rt in _rts.Values)
+        {
+            rt.Animating = false;
+            if (!rt.Started)
+            {
+                if (ms < rt.StartAt) { rt.Animating = true; continue; }
+                rt.Started = true;
+                rt.AlphaStart = ms;
+            }
+            StepSpring(ref rt.X, ref rt.Vx, rt.TX, rt.Omega, dt);
+            StepSpring(ref rt.Y, ref rt.Vy, rt.TY, rt.Omega, dt);
+            StepSpring(ref rt.W, ref rt.Vw, rt.TW, rt.Omega, dt);
+            StepSpring(ref rt.H, ref rt.Vh, rt.TH, rt.Omega, dt);
+            StepSpring(ref rt.Tilt, ref rt.VTilt, rt.TTilt, rt.Omega, dt);
+
+            // 悬停展开：只有"背景层里的卡片"参与；避让中/过渡层代理一律不展开
+            var wantExpand = (!rt.Above && rt.HitTest && rt.Id == _hoverId && !_stackDodged) ? HoverExpand : 1.0;
+            StepSpring(ref rt.Expand, ref rt.VExpand, wantExpand, OmegaMove, dt);
+            // 拖拽避让：dodge = 0 正常显示，1 完全滑出屏幕外
+            var wantDg = (_stackDodged && !rt.Above && rt.HitTest) ? 1.0 : 0.0;
+            StepSpring(ref rt.Dg, ref rt.VDg, wantDg, 22, dt);
+            if (rt.Dg < 0.0006 && wantDg == 0.0) { rt.Dg = 0; rt.VDg = 0; }
+
+            if (rt.AlphaStart >= 0 && rt.AlphaDur > 0)
+            {
+                var u = (ms - rt.AlphaStart) / rt.AlphaDur;
+                if (u >= 1) { rt.Alpha = rt.ToAlpha; rt.AlphaStart = -1; }
+                else rt.Alpha = rt.FromAlpha + (rt.ToAlpha - rt.FromAlpha) * u;
+            }
+            else rt.Alpha = rt.ToAlpha;
+
+            var settled =
+                Math.Abs(rt.X - rt.TX) < 0.3 && Math.Abs(rt.Y - rt.TY) < 0.3 &&
+                Math.Abs(rt.W - rt.TW) < 0.3 && Math.Abs(rt.H - rt.TH) < 0.3 &&
+                Math.Abs(rt.Tilt - rt.TTilt) < 0.002 &&
+                Math.Abs(rt.Vx) < 2 && Math.Abs(rt.Vy) < 2 &&
+                Math.Abs(rt.Vw) < 2 && Math.Abs(rt.Vh) < 2 &&
+                Math.Abs(rt.VTilt) < 0.05 &&
+                Math.Abs(rt.Expand - wantExpand) < 0.002 && Math.Abs(rt.VExpand) < 0.02 &&
+                Math.Abs(rt.Dg - wantDg) < 0.002 && Math.Abs(rt.VDg) < 0.02 &&
+                rt.AlphaStart < 0;
+            if (settled)
+            {
+                rt.X = rt.TX; rt.Y = rt.TY; rt.W = rt.TW; rt.H = rt.TH;
+                rt.Tilt = rt.TTilt;
+                rt.Expand = wantExpand; rt.Dg = wantDg;
+                rt.Vx = rt.Vy = rt.Vw = rt.Vh = rt.VTilt = rt.VExpand = rt.VDg = 0;
+            }
+            else
+            {
+                rt.Animating = true;
+                if (rt.Above) _fly.Animating = true; else _back.Animating = true;
+            }
+        }
+
+        // 悬停展开时把上下相邻的卡片推开（中心距离越近推得越多，跟着展开程度连续变化）
+        ComputeHoverPush();
+
+        // 避让恢复：指针回到缩略图列附近且左键已松开（不在拖拽中）→ 整列滑回
+        if (_stackDodged && _havePt && _nearStack != null)
+        {
+            try
+            {
+                var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+                if (!dragging && _nearStack(_lastPt.X, _lastPt.Y)) ApplyDodge(false);
+            }
+            catch { /* GetAsyncKeyState 失败就等下一帧 */ }
+        }
+
+        if (_back.Visible && (_back.Dirty || _back.Animating)) DrawLayer(_back, scene, above: false);
+        if (_fly.Visible && (_fly.Dirty || _fly.Animating)) DrawLayer(_fly, scene, above: true);
+        _back.Dirty = false;
+        _fly.Dirty = false;
+        RefreshHitCards();
+
+        anyAnim = _back.Animating || _fly.Animating;
+        IsAnimating = anyAnim;
+        Interlocked.Increment(ref _frameSeq);
+        Interlocked.Exchange(ref _renderedGen, gen);
+        _frameSignal.Set();
+
+        if (_wasAnimating && !anyAnim)
+        {
+            _wasAnimating = false;
+            try { _ui?.BeginInvoke(new Action(() => Settled?.Invoke())); } catch { }
+        }
+        else if (anyAnim) _wasAnimating = true;
+
+        // 静止时不空转：无限期睡到有人叫醒（提交场景 / 上传纹理 / 悬停变化 / 显隐 / 换边）。
+        // 以前是每 120ms 全量跑一遍弹簧 + 重建命中数组，常驻 CPU 和 GC。
+        // 只有"整列避让中"需要轮询指针位置（要判断鼠标有没有回到列附近），那时才短等。
+        if (anyAnim) return;
+        _wake.WaitOne(_stackDodged ? 30 : -1);
+    }
+
+    /// <summary>把新场景绑到运行期状态上：已有的改目标（弹簧从当前值接着走），新出现的按 From 起步。</summary>
+    private void Rebind(StageScene scene, double ms)
+    {
+        foreach (var rt in _rts.Values) rt.Seen = false;
+
+        void Bind(StageQuad q, bool above)
+        {
+            if (!_rts.TryGetValue(q.Id, out var rt))
+            {
+                rt = new QuadRt { Id = q.Id };
+                if (q.HasFrom)
+                {
+                    rt.X = q.FromX; rt.Y = q.FromY; rt.W = q.FromW; rt.H = q.FromH;
+                }
+                else
+                {
+                    rt.X = q.X; rt.Y = q.Y; rt.W = q.W; rt.H = q.H;
+                }
+                rt.Alpha = q.FromAlpha;
+                rt.FromAlpha = q.FromAlpha;
+                // 新建的代理：有 FromTilt 就从起始角度翻过来，没有就直接落在目标角度上
+                rt.Tilt = q.HasFromTilt ? q.FromTilt : q.Tilt;
+                rt.VTilt = 0;
+                rt.Omega = q.Omega > 0 ? q.Omega : OmegaMove;
+                _rts[q.Id] = rt;
+            }
+            else rt.Omega = q.Omega > 0 ? q.Omega : OmegaMove;
+            rt.Above = above;
+            rt.TexKey = q.TexKey;
+            rt.TX = q.X; rt.TY = q.Y; rt.TW = q.W; rt.TH = q.H;
+            rt.TTilt = q.Tilt;
+            rt.RadiusPx = q.RadiusPx;
+            rt.ShadowPx = q.ShadowPx;
+            rt.ShadowAlpha = q.ShadowAlpha;
+            rt.Z = q.Z;
+            rt.HitTest = q.HitTest && !above;
+            rt.IconTexKey = q.IconTexKey;
+            rt.IconRatio = q.IconRatio > 0 ? q.IconRatio : StageLayout.BadgeRatio;
+            rt.IconRadiusRatio = q.IconRadiusRatio > 0 ? q.IconRadiusRatio : StageLayout.BadgeRadiusRatio;
+            rt.Seen = true;
+
+            var alphaChanged = Math.Abs(rt.ToAlpha - q.Alpha) > 1e-4 || rt.AlphaStart >= 0;
+            if (alphaChanged || !rt.Started)
+            {
+                rt.FromAlpha = rt.Started ? rt.Alpha : q.FromAlpha;
+                rt.ToAlpha = q.Alpha;
+                rt.AlphaDur = AlphaDurMs;
+                rt.AlphaStart = rt.Started ? ms : -1;   // 没开始过的等 DelayMs 到了再计时
+            }
+            if (!rt.Started) rt.StartAt = ms + Math.Max(0, q.DelayMs);
+        }
+
+        foreach (var q in scene.Back) Bind(q, false);
+        foreach (var q in scene.Above) Bind(q, true);
+
+        foreach (var id in _rts.Where(kv => !kv.Value.Seen).Select(kv => kv.Key).ToList())
+            _rts.Remove(id);
+    }
+
+    private void DrawLayer(LayerTarget t, StageScene scene, bool above)
+    {
+        if (t.Swap == null) return;
+
+        _vertCount = 0;
+        if (!above && scene.BackdropTexKey != 0)
+            PushQuad(t, scene.BackdropTexKey, _vw, _vh, 0, 0, 0, scene.BackdropAlpha, false,
+                new TiltXform(_vx + _vw / 2.0, _vy + _vh / 2.0, _vw, _vh, 1, 0, 1));
+
+        // 按 Z 升序画：悬停抬起来的那张卡 Z 更大，最后画，压住别的卡片
+        _drawOrder.Clear();
+        foreach (var rt in _rts.Values)
+            if (rt.Above == above && rt.Alpha > 0.001) _drawOrder.Add(rt);
+        if (_drawOrder.Count > 1)
+            _drawOrder.Sort(static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) : a.Id.CompareTo(b.Id));
+
+        foreach (var rt in _drawOrder)
+        {
+            var dr = DisplayRect(rt);
+            var dTilt = rt.Tilt;
+            // 避让中透视归零：整张卡正对屏幕滑出，不带着角度 disappearing
+            if (rt.Dg > 0.001) dTilt *= Math.Max(0, 1 - rt.Dg * 1.4);
+            var sa = rt.ShadowAlpha * (rt.Expand > 1.001 ? 1.5 : 1);
+            var sp = rt.ShadowPx * (rt.Expand > 1.001 ? 1.3 : 1);
+            var xf = MakeTilt(dr, dTilt);
+            PushQuad(t, rt.TexKey, dr.Width, dr.Height, rt.RadiusPx, sp, sa, rt.Alpha, false, xf);
+
+            // 应用角标：挂在卡片靠外下角。用卡片同一个透视变换画 ——
+            // 以前角标是正对着画的（tilt=0），卡片一斜角标就悬空、和卡片边缘对不上。
+            if (rt.IconTexKey == 0) continue;
+            var b = dr.Width * rt.IconRatio;
+            if (b < 6) continue;
+            var bx = _right ? dr.Width - b * 0.78 : -b * 0.22;
+            var by = dr.Height - b * 0.72;
+            PushQuad(t, rt.IconTexKey, b, b, b * rt.IconRadiusRatio, b * 0.16, 0.34, rt.Alpha, true, xf, bx, by);
+        }
+
+        // 整个绘制（含 Present）都在 _gpuLock 里：UI 线程上传纹理用的是同一个 context，
+        // D3D11 的 immediate context 不是线程安全的，交错调用会偶发崩溃。
+        lock (_gpuLock)
+        {
+            if (t.Rtv == null)
+            {
+                t.Buf = t.Swap.GetBuffer<ID3D11Texture2D>(0);
+                t.Rtv = _device.CreateRenderTargetView(t.Buf);
+            }
+
+            _context.OMSetRenderTargets(t.Rtv);
+            _context.RSSetViewport(new Viewport(0, 0, t.W, t.H));
+            _context.RSSetState(_raster);
+            _context.IASetInputLayout(_layout);
+            _context.IASetVertexBuffer(0, _vb, (uint)Marshal.SizeOf<Vertex>());
+            _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            _context.VSSetShader(_vs);
+            _context.PSSetShader(_ps);
+            _context.PSSetSampler(0, _sampler);
+            _context.OMSetBlendState(_blend);
+            _context.ClearRenderTargetView(t.Rtv, new Color4(0, 0, 0, 0));
+
+            if (_vertCount > 0)
+            {
+                var mapped = _context.Map(_vb, 0, MapMode.WriteDiscard);
+                try
+                {
+                    var span = mapped.AsSpan<Vertex>(VertCapacity);
+                    _verts.AsSpan(0, _vertCount).CopyTo(span);
+                }
+                finally { _context.Unmap(_vb, 0); }
+
+                for (var q = 0; q < _vertCount / 6; q++)
+                {
+                    if (!_textures.TryGetValue(_quadTex[q], out var e) || e.Srv == null) continue;
+                    _context.PSSetShaderResource(0, e.Srv);
+                    _context.Draw(6, (uint)(q * 6));
+                }
+            }
+
+            var hr = t.Swap.Present(1u, PresentFlags.None);
+            if (hr.Failure && (hr.Code == Vortice.DXGI.ResultCode.DeviceRemoved.Code ||
+                               hr.Code == Vortice.DXGI.ResultCode.DeviceReset.Code))
+                RunLog.AppendFly($"stage: present failed hr=0x{hr.Code:X8}");
+        }
+    }
+
+    /// <summary>一张卡片矩形 + 倾斜量 → 透视变换。tilt 0..1：堆叠里的卡片 1，舞台上 0。</summary>
+    private TiltXform MakeTilt(WRect r, double tilt)
+    {
+        var ang = Math.Clamp(tilt, 0, 1) * MaxTiltRad;
+        var sin = Math.Sin(ang) * (_right ? -1 : 1);   // 右列时透视反向：左缘更远
+        return new TiltXform(
+            r.Left + r.Width / 2.0, r.Top + r.Height / 2.0, r.Width, r.Height,
+            Math.Cos(ang), sin, Math.Sqrt(r.Width * r.Width + r.Height * r.Height) * TiltFocal);
+    }
+
+    /// <summary>
+    /// 画一张卡片（或卡片上的角标）。xf 是它所在卡片的透视变换：
+    /// 卡片自己用 (0,0) 偏移，角标用 (offX,offY) —— 两者走同一套投影，
+    /// 所以角标是"贴在那张斜卡片上"的。着色器拿到的仍是这张图自己的局部坐标，
+    /// 圆角和阴影跟着一起倾斜。
+    /// </summary>
+    private void PushQuad(LayerTarget t, int texKey, double w, double h,
+        double radius, double shadow, double shadowAlpha, double alpha, bool useTexAlpha,
+        TiltXform xf, double offX = 0, double offY = 0)
+    {
+        if (_vertCount + 6 > VertCapacity) return;
+        if (w < 1 || h < 1) return;
+        var pad = Math.Ceiling(shadow * 1.7) + 2;
+        var lx0 = -pad; var ly0 = -pad; var lx1 = w + pad; var ly1 = h + pad;
+
+        float Nx(double px) => (float)((px - t.X) / t.W * 2.0 - 1.0);
+        float Ny(double py) => (float)(1.0 - (py - t.Y) / t.H * 2.0);
+
+        var qi = _vertCount / 6;
+        _quadTex[qi] = texKey;
+        var a = new Vector4((float)alpha, (float)shadowAlpha, (float)radius, (float)shadow);
+        var i = _vertCount;
+        var v = _verts;
+
+        void Put(int idx, double lx, double ly)
+        {
+            // 先在"这张图自己的局部坐标"里算（给着色器的 SDF 用），再换算到卡片的局部坐标做投影
+            xf.Project(offX + lx, offY + ly, out var px, out var py);
+            v[idx] = new Vertex
+            {
+                Pos = new Vector2(Nx(px), Ny(py)),
+                Uv = new Vector2((float)(lx / w), (float)(ly / h)),
+                G = new Vector4((float)lx, (float)ly, (float)w, (float)h),
+                A = a,
+                B = new Vector4(useTexAlpha ? 1f : 0f, 0f, 0f, 0f),
+            };
+        }
+        Put(i, lx0, ly0);
+        Put(i + 1, lx1, ly0);
+        Put(i + 2, lx0, ly1);
+        Put(i + 3, lx1, ly0);
+        Put(i + 4, lx1, ly1);
+        Put(i + 5, lx0, ly1);
+        _vertCount += 6;
+    }
+
+    /// <summary>临界阻尼弹簧（解析解，任意 dt 稳定）。与 Dock 渲染层同一套。</summary>
+    private static void StepSpring(ref double x, ref double v, double target, double omega, double dt)
+    {
+        var delta = x - target;
+        var e = Math.Exp(-omega * dt);
+        var temp = (v + omega * delta) * dt;
+        v = (v - omega * temp) * e;
+        x = target + (delta + temp) * e;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _stopRequested = true;
+            _wake.Set();
+            _thread?.Join(300);
+            lock (_gpuLock)
+            {
+                foreach (var e in _textures.Values) { e.Srv?.Dispose(); e.Tex?.Dispose(); }
+                _textures.Clear();
+                foreach (var t in new[] { _back, _fly })
+                {
+                    t.Rtv?.Dispose();
+                    t.Buf?.Dispose();
+                    t.Visual?.Dispose();
+                    t.Target?.Dispose();
+                    t.Swap?.Dispose();
+                }
+                _raster?.Dispose();
+                _blend?.Dispose();
+                _sampler?.Dispose();
+                _layout?.Dispose();
+                _vb?.Dispose();
+                _ps?.Dispose();
+                _vs?.Dispose();
+                _dcomp?.Dispose();
+                _context?.Dispose();
+                _device?.Dispose();
+            }
+            if (_back.Hwnd != IntPtr.Zero) Native.DestroyWindow(_back.Hwnd);
+            if (_fly.Hwnd != IntPtr.Zero) Native.DestroyWindow(_fly.Hwnd);
+        }
+        catch { /* 退出阶段失败不影响进程结束 */ }
+        _back.Hwnd = IntPtr.Zero;
+        _fly.Hwnd = IntPtr.Zero;
+    }
+}

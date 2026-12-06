@@ -280,6 +280,11 @@ public partial class SettingsWindow : Window
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
 
+            // 台前调度缩略图列贴哪一侧（开着时切换会带动画滑过去）
+            StageSideLeft.IsChecked = !s.StageStackRight;
+            StageSideRight.IsChecked = s.StageStackRight;
+            StageSideLeft.IsEnabled = StageSideRight.IsEnabled = true;
+
             // 顶栏各项显隐
             BarApps.IsChecked = s.BarShown("apps");
             BarOverview.IsChecked = s.BarShown("overview");
@@ -369,6 +374,17 @@ public partial class SettingsWindow : Window
         StatusText.Text = string.IsNullOrEmpty(label)
             ? (shown ? "顶栏已显示该项" : "顶栏已隐藏该项")
             : (shown ? $"顶栏已显示「{label}」" : $"顶栏已隐藏「{label}」");
+    }
+
+    /// <summary>台前调度缩略图列换边：立刻保存 + 广播，Dock 收到后整列带动画滑到新的一侧。</summary>
+    private void OnStageSideChecked(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not RadioButton rb || rb.Tag is not string side) return;
+        AppSettings.Current.StageStackRight = side == "right";
+        Touch(true);
+        StatusText.Text = AppSettings.Current.StageStackRight
+            ? "台前调度缩略图已移到右侧"
+            : "台前调度缩略图已移到左侧";
     }
 
     private void OnStyleChecked(object sender, RoutedEventArgs e)

@@ -21,6 +21,10 @@
     <!-- .NET 8 默认开 TieredPGO：热点方法先跑一段"带插桩的慢代码"再升级。Dock 的波浪/动画函数
          恰好在第一次悬停时处在这个阶段，会多出几十毫秒的不稳定。关掉后 JIT 直接 Tier0 → Tier1。 -->
     <TieredPGO>false</TieredPGO>
+    <!-- 开机冷启动：发布产物预编译（ReadyToRun），JIT 不用再啃 Dock 主程序集，
+         桌面刚起来、磁盘最忙的那几秒能明显提前。 -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>true</PublishReadyToRunComposite>
   </PropertyGroup>
 
   <ItemGroup>

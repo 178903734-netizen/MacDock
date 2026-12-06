@@ -277,6 +277,32 @@ public partial class App : Application
             return;
         }
 
+        // 台前调度开关（自测用）：--stage on|off —— 写进设置后照常启动，Dock 起来时会按设置开/关
+        // --stage selftest：只建舞台渲染层、画一帧、再销毁，不动任何窗口（验证着色器/管线能跑）
+        var stageSelfTest = false;
+        if (e.Args.Length >= 2 && e.Args[0] == "--stage")
+        {
+            if (string.Equals(e.Args[1], "selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                stageSelfTest = true;
+                RunLog.AppendFly("stage selftest: requested");
+            }
+            else
+            {
+                var on = string.Equals(e.Args[1], "on", StringComparison.OrdinalIgnoreCase);
+                AppSettings.Current.StageManager = on;
+                AppSettings.Current.Apply();
+                RunLog.AppendFly($"stage: arg on={on}");
+            }
+        }
+
+        // --stage selftest：只建舞台渲染层，用合成卡片画一帧并截图，然后退出（不动任何真窗口）
+        if (stageSelfTest)
+        {
+            Shutdown(RunStageSelfTest());
+            return;
+        }
+
         // 菜单栏 / 控制中心预览：--menubar [cc|nc|ime|bt|sound|apps]
         // 只起一个独立的顶部菜单栏窗口，不接管任务栏、不影响现有 Dock 的任何逻辑。
         if (e.Args.Length >= 1 && e.Args[0] == "--menubar")
@@ -341,6 +367,21 @@ public partial class App : Application
             catch (Exception tex)
             {
                 RunLog.AppendFly("tray: start failed " + tex.Message);
+            }
+
+            // --exit-after <ms>：自检专用。走和托盘「退出」完全同一条 RequestExit 序列，
+            // 供外部脚本端到端验证“退出后窗口全部还原、任务栏回来”（12-06 排查靠它）。
+            var exitIdx = Array.FindIndex(e.Args, a => string.Equals(a, "--exit-after", StringComparison.OrdinalIgnoreCase));
+            if (exitIdx >= 0 && exitIdx + 1 < e.Args.Length && int.TryParse(e.Args[exitIdx + 1], out var exitMs))
+            {
+                var exitTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(1000, exitMs)) };
+                exitTimer.Tick += (_, _) =>
+                {
+                    exitTimer.Stop();
+                    RunLog.AppendFly("exit-test: RequestExit via --exit-after");
+                    DockWindow.Current?.RequestExit();
+                };
+                exitTimer.Start();
             }
 
             // --settings：装完首次启动 / 自检时直接弹出设置中心
@@ -2245,6 +2286,260 @@ public partial class App : Application
         for (var probe = 40000u; probe > 39000u; probe--)
             if (NotificationStore.QueryPayload(probe) != null) return probe;
         return 0;
+    }
+
+    /// <summary>
+    /// 台前调度渲染层自检：不碰任何真窗口，用合成"窗口快照 + 应用图标"按真实布局画一帧，
+    /// 截屏存到 %LOCALAPPDATA%\MacDockPrototype\stage-selftest.png。
+    /// 用途：改卡片外观（列位置 / 圆角 / 阴影 / 角标）之后能直接看像素结果，不用去动用户的窗口。
+    /// </summary>
+    static int RunStageSelfTest()
+    {
+        StageLayer? layer = null;
+        try
+        {
+            var dpi = Math.Max(1.0, Native.GetDpiForSystem() / 96.0);
+            var layout = StageLayout.Compute(dpi);
+            layer = new StageLayer();
+            if (!layer.Initialize(Application.Current.Dispatcher, layout))
+            {
+                RunLog.AppendFly("stage selftest: layer init failed");
+                return 2;
+            }
+
+            // 三张卡：宽屏 / 竖长 / 普通，正好覆盖宽高比夹取的两端
+            var sizes = new List<Rect>
+            {
+                new(0, 0, 1440, 900), new(0, 0, 900, 1150), new(0, 0, 1200, 760),
+            };
+            var rects = layout.StackRects(new List<IReadOnlyList<Rect>> { sizes })[0];
+            var scene = new StageScene();
+            for (var i = 0; i < rects.Count && i < 3; i++)
+            {
+                var r = rects[i];
+                var texKey = 1000 + i;
+                layer.UploadTexture(texKey, SynthWindow((int)Math.Round(r.Width), (int)Math.Round(r.Height), i));
+                var iconKey = 2000 + i;
+                layer.UploadTexture(iconKey, SynthIcon(160, i));
+                scene.Back.Add(new StageQuad
+                {
+                    Id = 10 + i,
+                    TexKey = texKey,
+                    X = r.Left, Y = r.Top, W = r.Width, H = r.Height,
+                    Alpha = 1, FromAlpha = 1, Tilt = 0,
+                    RadiusPx = 8 * dpi,
+                    ShadowPx = 16 * dpi,
+                    ShadowAlpha = 0.30,
+                    Z = i,
+                    HitTest = true,
+                    IconTexKey = iconKey,
+                    IconRatio = StageLayout.BadgeRatio,
+                    IconRadiusRatio = StageLayout.BadgeRadiusRatio,
+                });
+            }
+
+            layer.Show(true, false);
+            layer.UpdateScene(scene);
+            var drawn = layer.WaitForScene(3000);
+            Thread.Sleep(240);              // 等 DWM 把这一帧真的合成上屏
+            Native.DwmFlush();
+            Thread.Sleep(120);
+
+            // ---- 几何检查：卡片列在舞台左边、卡片互不重叠、整列不出屏 ----
+            var geom = new List<string>();
+            if (rects.Count >= 2)
+            {
+                if (rects[0].Bottom > rects[1].Top + 0.5) geom.Add($"cards overlap {rects[0].Bottom:0}>{rects[1].Top:0}");
+                if (rects[0].Left != rects[1].Left) geom.Add("cards not left aligned");
+            }
+            if (layout.CardLeft + layout.CardWidth > layout.Stage.Left) geom.Add("card column overlaps stage");
+            if (layout.CardLeft - layout.CardWidth * StageLayout.BadgeRatio * 0.22 < 0) geom.Add("badge off screen");
+
+            // ---- 命中测试：卡片本身 HTCLIENT(1)，卡片外一律 HTTRANSPARENT(-1) ----
+            IntPtr Lp(int x, int y) => new((y & 0xFFFF) << 16 | (x & 0xFFFF));
+            var c = rects[0];
+            var insideX = (int)(c.Left + c.Width / 2);
+            var insideY = (int)(c.Top + c.Height / 2);
+            var htInside = Native.SendMessageW(layer.BackHwnd, 0x0084, IntPtr.Zero, Lp(insideX, insideY)).ToInt64();
+            // 舞台中间（真窗口待的地方）必须是穿透的，否则"点主应用变成切换应用"
+            var emptyX = (int)(layout.Stage.Left + layout.Stage.Width / 2);
+            var emptyY = (int)(layout.Stage.Top + layout.Stage.Height / 2);
+            var htOutside = Native.SendMessageW(layer.BackHwnd, 0x0084, IntPtr.Zero, Lp(emptyX, emptyY)).ToInt64();
+            var hx = 0;
+            var hy = 0;
+            layer.Click += (sx, sy) => { hx = sx; hy = sy; };
+            var origin = (short)0;
+            var clientX = insideX - (int)Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+            var clientY = insideY - (int)Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+            Native.SendMessageW(layer.BackHwnd, 0x0201, new IntPtr(1), Lp(clientX, clientY));
+            var clickOk = hx == insideX && hy == insideY;
+
+            var left = Math.Max(0, layout.CardLeft - 40 * dpi);
+            var top = Math.Max(0, layout.ColumnTop - 12 * dpi);
+            var shotW = layout.CardWidth + 72 * dpi;
+            var shotH = Math.Min(layout.ColumnBottom - layout.ColumnTop + 24 * dpi, 1500 * dpi);
+            var shot = RunningApps.CaptureScreen(new Rect(left, top, shotW, shotH));
+            layer.Show(false, false);
+            if (shot == null)
+            {
+                RunLog.AppendFly("stage selftest: capture failed");
+                return 3;
+            }
+            Directory.CreateDirectory(RunLog.Dir);
+            var path = Path.Combine(RunLog.Dir, "stage-selftest.png");
+            using (var fs = File.Create(path))
+            {
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(shot));
+                enc.Save(fs);
+            }
+            var hitOk = htInside == 1 && htOutside == -1;
+            RunLog.AppendFly($"stage selftest: hit card={htInside}(want 1) stage={htOutside}(want -1) " +
+                             $"click=({hx},{hy})want=({insideX},{insideY}) ok={hitOk && clickOk} " +
+                             $"geom={(geom.Count == 0 ? "ok" : string.Join(",", geom))}");
+            RunLog.AppendFly($"stage selftest: ok drawn={drawn} cards={rects.Count} " +
+                             $"card={layout.CardWidth:0}x C_{layout.CardLeft:0} -> {path} " +
+                             $"({shot.PixelWidth}x{shot.PixelHeight})");
+            return hitOk && clickOk && geom.Count == 0 ? 0 : 4;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage selftest: " + ex);
+            return 1;
+        }
+        finally
+        {
+            try { layer?.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>合成一张"窗口快照"：标题栏 + 侧栏 + 内容行，深色/浅色两种。</summary>
+    static BitmapSource SynthWindow(int w, int h, int seed)
+    {
+        w = Math.Max(16, w);
+        h = Math.Max(16, h);
+        var stride = w * 4;
+        var px = new byte[stride * h];
+        var dark = seed != 1;
+        var titleH = Math.Max(10, (int)(h * 0.055));
+        var sideW = (int)(w * (dark ? 0.22 : 0.20));
+        var lineH = Math.Max(6, h / 34);
+
+        void Set(int x, int y, byte r, byte g, byte b)
+        {
+            if (x < 0 || y < 0 || x >= w || y >= h) return;
+            var o = y * stride + x * 4;
+            px[o] = b;
+            px[o + 1] = g;
+            px[o + 2] = r;
+            px[o + 3] = 255;
+        }
+
+        for (var y = 0; y < h; y++)
+        {
+            for (var x = 0; x < w; x++)
+            {
+                byte r, g, b;
+                if (y < titleH)
+                {
+                    if (dark) { r = 58; g = 58; b = 60; }
+                    else { r = 236; g = 236; b = 238; }
+                }
+                else if (x < sideW)
+                {
+                    if (dark) { r = 40; g = 41; b = 44; }
+                    else { r = 243; g = 243; b = 245; }
+                }
+                else
+                {
+                    if (dark) { r = 30; g = 31; b = 34; }
+                    else { r = 252; g = 252; b = 253; }
+
+                    // 内容行：细横条，行内断续（模拟代码/文件名）
+                    if (y % lineH < Math.Max(3, lineH / 3))
+                    {
+                        var t = (x - sideW) % Math.Max(28, w / 4);
+                        if (t < Math.Max(18, w / 7) && x > sideW + w * 0.04 && x < w - w * 0.08)
+                        {
+                            if (dark) { r = 76; g = 82; b = 92; }
+                            else { r = 196; g = 202; b = 212; }
+                        }
+                    }
+                }
+                Set(x, y, r, g, b);
+            }
+        }
+
+        // 左上三个窗口按钮
+        var dot = Math.Max(3, titleH / 3);
+        for (var k = 0; k < 3; k++)
+        {
+            var cx = titleH / 2 + k * (dot + 4);
+            var cy = titleH / 2;
+            var cr = k == 0 ? (byte)236 : k == 1 ? (byte)200 : (byte)90;
+            var cg = k == 0 ? (byte)96 : k == 1 ? (byte)180 : (byte)90;
+            var cb = k == 0 ? (byte)92 : k == 1 ? (byte)80 : (byte)90;
+            for (var yy = -dot; yy <= dot; yy++)
+                for (var xx = -dot; xx <= dot; xx++)
+                    if (xx * xx + yy * yy <= dot * dot / 2)
+                        Set(cx + xx, cy + yy, cr, cg, cb);
+        }
+
+        var bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, px, stride);
+        bmp.Freeze();
+        return bmp;
+    }
+
+    /// <summary>合成一个应用图标：iOS 那种圆角方 + 渐变 + 中间白色图形（带透明角，专测图标 alpha 通路）。</summary>
+    static BitmapSource SynthIcon(int size, int seed)
+    {
+        size = Math.Max(8, size);
+        var stride = size * 4;
+        var px = new byte[stride * size];
+        var radius = 0.245 * size;
+        (byte r, byte g, byte b) top = seed switch
+        {
+            0 => (48, 104, 240),
+            1 => (34, 34, 36),
+            _ => (86, 158, 250),
+        };
+        (byte r, byte g, byte b) bottom = seed switch
+        {
+            0 => (26, 66, 200),
+            1 => (12, 12, 14),
+            _ => (38, 108, 226),
+        };
+        var half = size / 2.0;
+        for (var y = 0; y < size; y++)
+        {
+            var t = y / (double)(size - 1);
+            var r = (byte)(top.r * (1 - t) + bottom.r * t);
+            var g = (byte)(top.g * (1 - t) + bottom.g * t);
+            var b = (byte)(top.b * (1 - t) + bottom.b * t);
+            for (var x = 0; x < size; x++)
+            {
+                // 圆角方的 SDF：d<0 在内部，d 在 −1..0 之间做 1px 抗锯齿
+                var qx = Math.Abs(x + 0.5 - half) - (half - radius);
+                var qy = Math.Abs(y + 0.5 - half) - (half - radius);
+                var d = Math.Sqrt(Math.Max(qx, 0) * Math.Max(qx, 0) + Math.Max(qy, 0) * Math.Max(qy, 0))
+                        + Math.Min(Math.Max(qx, qy), 0) - radius;
+                var a = Math.Clamp(0.5 - d, 0, 1);
+
+                // 中间白色图形（一个圆角块 + 一个圆点，够看出来是对齐的）
+                var inGlyph = Math.Abs(x + 0.5 - half) < size * 0.20 && Math.Abs(y + 0.5 - half) < size * 0.075;
+                var inDot = Math.Abs(x + 0.5 - half) < size * 0.055 && Math.Abs(y + 0.5 - half * 1.42) < size * 0.055;
+                if (inGlyph || inDot) { r = 255; g = 255; b = 255; }
+
+                var o = y * stride + x * 4;
+                px[o] = b;
+                px[o + 1] = g;
+                px[o + 2] = r;
+                px[o + 3] = (byte)Math.Round(a * 255);
+            }
+        }
+        var bmp = BitmapSource.Create(size, size, 96, 96, PixelFormats.Bgra32, null, px, stride);
+        bmp.Freeze();
+        return bmp;
     }
 
     static bool RunBannerSuppressSelfTest()
