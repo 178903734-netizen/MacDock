@@ -1,5 +1,60 @@
 # Changelog
 
+## 2026-12-06e（台前调度第七轮：界面卡住不动 / 缩略图挤变形 / 切换跳跃）
+
+> 用户反馈原话：「台前调度界面卡住不动」「缩略图挤变形了」「切换动画跳跃」。
+
+### 一、"界面卡住不动"：4 个真实缺陷
+1. **`_busy` 会永久卡死（最要命）**：`EnableAsync` 的 finally 写的是
+   `if (epoch == _epoch) _busy = false;` —— 开启过程中被 `Disable/Suspend` 打断（它们 `_epoch++`）
+   就再没人清，之后 `EnableAsync` / `Tick` / `TickAsync` 全被 `_busy` 挡掉，点开关没反应。
+   修复：`EnterBusy()/LeaveBusy()`，任何持有者退出**无条件**归还；另加 `ReapStaleBusy()` 看门狗，
+   `_busy` 挂着超过 8s 强制收回并留日志；`EnableAsync` 入口等 2s 拿不到也回收 + `ForceRecover`。
+2. **UI 线程被同步阻塞**：`layer.WaitForScene(300)` 在 UI 线程上自旋等渲染线程
+   （`_frameSignal.Wait(20)` 循环），交接一次最多冻 UI 300ms。
+   修复：新增 `WaitForSceneAsync`（`await Task.Delay(3)` 轮询 gen），交接流程里 5 处
+   （关闭 / 最小化 / 切换 / 两阶段换层 200ms）全部换成异步版。
+3. **UI 线程和渲染线程抢同一把 `_gpuLock`**：抓图、建纹理、`UpdateSubresource`、`GenerateMips`
+   原来在 UI 线程持锁做，和渲染线程的 `DrawLayer` 互等（"动画先卡一下"）。
+   修复：`CaptureAsync` 的抓图（`Task.Run` + 并行）和上传（`Task.Run` 逐张 `UploadTexture`，
+   内部自带 `_gpuLock`）全部挪到后台线程，UI 线程不再参与 GPU 锁。
+4. **静止时渲染线程空转**：原来 `_wake.WaitOne(120)` 每 120ms 全量跑一遍弹簧 +
+   `RefreshHitCards()` 分配数组，常驻 CPU/GC。
+   修复：静止时 `WaitOne(-1)` 无限期睡到有人叫醒（提交场景 / 上传纹理 / 悬停 / 显隐 / 换边），
+   只有"整列避让中"要轮询指针位置时才短等 30ms。
+   背景层 swapchain 不再开全屏，按层矩形只开卡片列 + 阴影/悬停留白（自检日志
+   `back=606x2160@0,0`，原来 3840×2160 整屏）。
+
+### 二、缩略图"挤变形"
+- 透视收敛：`MaxTiltRad` 15°→11°、`TiltFocal` 1.55→2.5，近侧边比远侧边高约
+  **14~15.7% → 约 7%**（`s = F/(F+dx·sinθ)`，按 288px 卡宽、16:9 卡面算）。
+- 角标跟卡片走同一条透视：`PushQuad` 统一走 `TiltXform.Project(offX, offY)`，
+  不再按未倾斜矩形单独定位（原来卡片斜过去了、角标还留在原位，边缘对不上）。
+
+### 三、切换动画"跳跃"
+- **入场代理恢复**：12-06d 为修"叠影"把入场代理全删了，`toStage` 变成 `SetWindowPos`
+  瞬间落位、零过渡 —— 这是最大的跳点。现在目标组代理从卡片列槽位飞到舞台矩形
+  （`tilt 1→0`，侧身转正对），用快弹簧 `omega 40`；只给"原本就在卡片列里"的窗口播，
+  Fresh 新窗口和已在舞台的同组窗口不播（否则又是叠影）。
+- **删掉 90ms 静止停顿**：代理上屏后 `delayMs 90 → 0`，那一停顿本身就是"卡一下再动"。
+- **换层拆成两阶段**：先把 toStack 静态卡画进背景层、`WaitForSceneAsync(200)` 等它真上屏，
+  再清空过渡层、再等一次 —— 不再"一次提交里同时清空 A 层 + 新增 B 层"
+  （两层是不同的 swapchain，Present 不同步会漏一帧空白或重影）。
+- **退场代理转正对**：`tilt 1 / fromTilt 0`，从舞台上正对的窗口滑进卡片列、途中慢慢侧身，
+  到位角度与静态卡一致，提升到背景层那一帧不会"啪"一下变斜。
+
+### 验证
+- 构建 0 错误 / 19 警告（`dotnet build prototype/MacDockPrototype.csproj -c Release`，exit 0）。
+- `--stage selftest`：`stage: layer ready virtual=3840x2160@0,0 back=606x2160@0,0`、
+  `stage selftest: ok drawn=True cards=3 card=288x geom=ok`（hit/stage/click 断言全过）。
+- 真机 publish-out 启动（PID 28828）：`stage: toggle on=True`、`stage: enabled groups=4 wins=4 staged=1`；
+  两次切换 `cost=658ms(capture=0 park=96 settle=430 paint=5 tail=127)`、
+  `cost=648ms(capture=111 park=44 settle=406 paint=2 tail=85)`；无 `stale busy`、无 `force recover`、
+  `crash.txt` 未新增。
+- 静止空转：渲染线程 `WaitOne(-1)`；逐线程 6s CPU 采样最高 0.28s（≈4.7% of one core），无自旋线程。
+- **未验证**：缩略图观感（约 7% 透视、角标对边）与切换是否还跳，要肉眼确认；
+  UI 冻结只做了代码层修复，没做真人连点压测。
+
 ## 2026-12-06d（台前调度第六轮：切换叠影回归修复 / 拖动起手白抓窗口）
 
 > 用户反馈原话：「切到桌界面 会突然再出现一个主界面叠上去」「拖动界面还是卡卡的」。
