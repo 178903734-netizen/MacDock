@@ -4374,6 +4374,14 @@ public partial class DockWindow : Window
         });
     }
 
+    /// <summary>台前调度的当前组先退进缩略图列，给马上要弹出的新窗口腾出空舞台（12-06j）。
+    /// 只在台前调度开着时有效；抢先交接失败不影响正常启动流程。</summary>
+    private void PreemptStageForNewLaunch()
+    {
+        if (!StageManagerOn || _stage is not { Enabled: true }) return;
+        try { _stage.PreemptStageForLaunch(); } catch { /* 抢先失败不影响启动 */ }
+    }
+
     private void ActivateEntry(DockEntry entry)
     {
         // 点了就算看过了：这个应用在 Dock 上的未读角标整条清空（含被下面"排队重试"分支挡住的点击）
@@ -4432,14 +4440,19 @@ public partial class DockWindow : Window
             // MSIX 包内的 exe（C:\Program Files\WindowsApps\...）不能直接 Start，
             // AppContainer 会拒绝启动，用户看到的就是"点了没反应"。换成 AUMID 激活。
             var packagedAumid = AppsFolder.AumidForExePath(entry.ExePath ?? entry.LaunchTarget);
-            if (packagedAumid != null && AppsFolder.Activate(packagedAumid))
+            if (packagedAumid != null)
             {
-                RunLog.AppendFly($"dock: activate packaged {entry.Name} -> {packagedAumid}");
-                StartLaunchBounce(entry);
-                return;
+                PreemptStageForNewLaunch();   // 12-06j：旧组先退进缩略图列，新窗口落在空舞台上
+                if (AppsFolder.Activate(packagedAumid))
+                {
+                    RunLog.AppendFly($"dock: activate packaged {entry.Name} -> {packagedAumid}");
+                    StartLaunchBounce(entry);
+                    return;
+                }
             }
             try
             {
+                PreemptStageForNewLaunch();    // 12-06j：旧组先退，新窗口弹出前舞台已空
                 Process.Start(new ProcessStartInfo(entry.LaunchTarget) { UseShellExecute = true });
                 // macOS 的"打开应用图标跳一跳"：点击启动后一直弹跳，直到应用窗口出现
                 //（RefreshRunning 检测到 Running 或 4 秒超时后停止）。
@@ -4592,6 +4605,7 @@ public partial class DockWindow : Window
         if (direct != null)
         {
             if (!string.IsNullOrEmpty(exe)) _launchPending.Add(exe);
+            PreemptStageForNewLaunch();       // 12-06j：旧组先退进缩略图列，新窗口落在空舞台上
             try
             {
                 Process.Start(new ProcessStartInfo(direct) { UseShellExecute = true });
@@ -4606,10 +4620,14 @@ public partial class DockWindow : Window
 
         // 6) 回退：反查 AUMID（包内 exe 路径 → AUMID，名字 → AUMID），走 Shell 激活
         var aumid = AppsFolder.AumidForExePath(exe ?? path) ?? AppsFolder.AumidByName(name);
-        if (aumid != null && AppsFolder.Activate(aumid))
+        if (aumid != null)
         {
-            RunLog.AppendFly($"launchpad: activate(fallback) {name} -> {aumid}");
-            return true;
+            PreemptStageForNewLaunch();       // 12-06j：同上，旧组先退再拉新应用
+            if (AppsFolder.Activate(aumid))
+            {
+                RunLog.AppendFly($"launchpad: activate(fallback) {name} -> {aumid}");
+                return true;
+            }
         }
 
         // 7) 最后再试一次原路径（.lnk 本身、文件夹、协议名这类 Shell 能解析的东西）

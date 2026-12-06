@@ -182,40 +182,50 @@ internal sealed class StageLayout
         return result;
     }
 
-    /// <summary>一组窗口在舞台上的矩形。保持各自尺寸，放不下时整体等比缩小；多个窗口横向排开并整体居中。</summary>
-    public List<WRect> StageRects(IReadOnlyList<WRect> windows)
+    /// <summary>
+    /// 一组窗口在舞台上的矩形（12-06h：堆叠 + 露边切换，对齐 macOS 台前调度原版策略）。
+    /// 活动窗口独占舞台（只缩到塞得进、居中）；其余窗口压在它后面、往"远离卡片列"
+    /// 的方向错开 28dip 露出一条边 —— 在 Windows 上点这条露边就是系统原生的"点中置顶"，
+    /// 不用写任何命中逻辑。想并排的用户自己把窗口拖出去摆（调度器平时不收回拖动的窗口）。
+    /// 以前同组一律横向并排再整体等比缩：B站开播放窗时两扇各缩一半，视频太小（12-06 用户反馈）。
+    /// </summary>
+    public List<WRect> StageRects(IReadOnlyList<WRect> windows, int activeIndex = 0)
     {
         var result = new List<WRect>();
         if (windows.Count == 0) return result;
-
-        var gap = 18 * Dpi;
+        if (activeIndex < 0 || activeIndex >= windows.Count) activeIndex = 0;
         var area = Stage;
+        var cx = area.Left + area.Width / 2;
+        var cy = area.Top + area.Height / 2;
 
-        // 单个窗口先各自夹到舞台区内
-        var sizes = new List<(double W, double H)>();
-        foreach (var r in windows)
+        double FitScale(WRect r)
         {
             var w = Math.Max(64, r.Width);
             var h = Math.Max(48, r.Height);
-            var s = Math.Min(1.0, Math.Min(area.Width / w, area.Height / h));
-            sizes.Add((w * s, h * s));
+            return Math.Min(1.0, Math.Min(area.Width / w, area.Height / h));
         }
 
-        var totalW = 0.0;
-        for (var i = 0; i < sizes.Count; i++) totalW += sizes[i].W + (i > 0 ? gap : 0);
-        var shrink = totalW > area.Width ? area.Width / totalW : 1.0;
+        // 活动窗口：适配舞台、居中，独占前台
+        var a = windows[activeIndex];
+        var ascale = FitScale(a);
+        var aw = a.Width * ascale;
+        var ah = a.Height * ascale;
+        var ax = cx - aw / 2;
+        var ay = cy - ah / 2;
 
-        totalW = 0;
-        for (var i = 0; i < sizes.Count; i++) totalW += sizes[i].W * shrink + (i > 0 ? gap * shrink : 0);
-
-        var x = area.Left + Math.Max(0, (area.Width - totalW) / 2);
-        foreach (var (w0, h0) in sizes)
+        // 后面的窗口逐个错开：远离卡片列 + 往下，各露一条边；错开量封顶避免越飘越远
+        var step = 28 * Dpi;
+        var dx = Right ? -step : step;    // 列在右 → 往左错；列在左 → 往右错
+        var behind = 0;
+        for (var i = 0; i < windows.Count; i++)
         {
-            var w = w0 * shrink;
-            var h = h0 * shrink;
-            var y = area.Top + Math.Max(0, (area.Height - h) / 2);
-            result.Add(new WRect(x, y, w, h));
-            x += w + gap * shrink;
+            if (i == activeIndex) { result.Add(new WRect(ax, ay, aw, ah)); continue; }
+            var r = windows[i];
+            var s = FitScale(r);
+            var k = Math.Min(++behind, 3);
+            var w = r.Width * s;
+            var h = r.Height * s;
+            result.Add(new WRect(cx - w / 2 + dx * k, cy - h / 2 + step * k, w, h));
         }
         return result;
     }

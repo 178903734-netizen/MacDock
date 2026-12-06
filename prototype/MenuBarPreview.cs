@@ -567,14 +567,12 @@ internal sealed class MenuBarWindow : Window
         // 只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在，不显示这个按钮）。
         _taskbarGlyph = Glyph(GTaskbar, 16, 1.4, _barIconBrush);
         _taskbarItem = Item(_taskbarGlyph, ToggleTaskbar, "任务栏（Dock 栏 / 原生任务栏切换）");
-        _taskbarItem.MouseLeave += TaskbarLeave;
         _right.Children.Add(_taskbarItem);
         UpdateTaskbarToggle();
 
         // 台前调度开关：点一下把窗口收成"一组在舞台、其余在右侧堆叠"。
         _stageGlyph = Glyph(GStage, 16, 1.4, _barIconBrush);
         _stageItem = Item(_stageGlyph, ToggleStage, "台前调度（当前组在舞台，其余组缩到右侧）");
-        _stageItem.MouseLeave += StageLeave;
         _right.Children.Add(_stageItem);
         UpdateStageToggle();
 
@@ -792,21 +790,18 @@ internal sealed class MenuBarWindow : Window
         RunLog.AppendFly($"menubar: taskbar toggle shown={_taskbarShown}");
     }
 
-    /// <summary>按任务栏真实可见性刷新开关：亮起 = 任务栏现在在屏幕上（可能被右键菜单 / 别处改过，所以每秒对一次）。</summary>
+    /// <summary>按任务栏真实可见性刷新开关：亮起 = 图标变蓝（macOS 顶栏的做法：无底色药丸 ——
+    /// 12-06 前是"蓝图标 + 18% 饱和蓝药丸"，叠在毛玻璃上就是一摊发糊的蓝色）。</summary>
     void UpdateTaskbarToggle()
     {
         if (_taskbarItem == null || _taskbarGlyph == null) return;
         var on = Taskbar.IsVisible();
         _taskbarShown = on;
         _taskbarGlyph.Stroke = on ? Accent : _barIconBrush;
-        if (!_taskbarItem.IsMouseOver)
-            _taskbarItem.Background = on ? TaskbarOnBg : Brushes.Transparent;
         // 控制中心里和「通知」并排的紧凑小条：文案跟着真实可见性走（面板关闭时字段指向旧卡，更新也不会有副作用）
         if (_taskbarCard?.Child is StackPanel sp && sp.Children.Count > 1 && sp.Children[1] is TextBlock tb)
             tb.Text = "任务栏 · " + (on ? "已显示" : "已隐藏");
     }
-
-    static readonly Brush TaskbarOnBg = Frozen(0x2E, 0x0A, 0x84, 0xFF);
 
     /// <summary>顶栏「台前调度」开关：交给 Dock 窗口去切（只有 Dock 在跑时才有意义）。</summary>
     void ToggleStage()
@@ -817,20 +812,13 @@ internal sealed class MenuBarWindow : Window
         UpdateStageToggle();
     }
 
-    /// <summary>按台前调度的真实开关状态刷新图标：开着 = 强调蓝 + 底色。</summary>
+    /// <summary>按台前调度的真实开关状态刷新图标：开着 = 图标变蓝（同任务栏：无底色药丸）。</summary>
     void UpdateStageToggle()
     {
         if (_stageItem == null || _stageGlyph == null) return;
         var on = Application.Current?.MainWindow is DockWindow dock && dock.StageManagerOn;
         _stageOn = on;
         _stageGlyph.Stroke = on ? Accent : _barIconBrush;
-        if (!_stageItem.IsMouseOver)
-            _stageItem.Background = on ? TaskbarOnBg : Brushes.Transparent;
-    }
-
-    void StageLeave(object? s, MouseEventArgs e)
-    {
-        if (_stageItem != null && _stageOn) _stageItem.Background = TaskbarOnBg;
     }
 
     /// <summary>
@@ -930,13 +918,6 @@ internal sealed class MenuBarWindow : Window
         {
             return "0,0";
         }
-    }
-
-    // Item() 的悬停处理离开时会把背景写回透明，冲掉"激活态"底色，所以激活时离开要补回去
-    // （Item 自己的 MouseLeave 先注册、先执行，这里后执行，顺序可靠）
-    void TaskbarLeave(object? s, MouseEventArgs e)
-    {
-        if (_taskbarItem != null && _taskbarShown) _taskbarItem.Background = TaskbarOnBg;
     }
 
     void UpdateClock()

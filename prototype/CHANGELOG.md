@@ -1,5 +1,57 @@
 # Changelog
 
+## 2026-12-06n（台前调度：12-06m 漏了 cloaked，文件夹仍点不开）
+
+> 12-06m 装上后用户实测：「我刚刚点了 根本没有反应 那个文件夹」。
+
+### 根因：启发式漏了 cloaked 一项
+12-06m 的兜底选窗分两层，第二层用 `LooksLikeHelper` 猜"哪些是辅助窗"，只查了
+`WS_EX_TOOLWINDOW` 和"小面积"。实测（fly.log 20:23:34 / 20:23:43 / 20:24:03）：
+`adopt hwnd=197242 min=False title="" onDock=False rejected=4` —— 挑中的是 explorer.exe 里的
+**ApplicationFrameWindow**（UWP 宿主，无标题、可见、非最小化、2194x1168、**cloaked=2**）。
+激活一扇 cloaked 窗口屏幕上什么都不会变，用户看到的就是"根本没反应"。
+Dock 自己的 `Enumerate` 本来就有这条过滤（`RunningApps.cs:138`），13-06m 的第二层没有。
+
+同一探针还证明：当时 explorer 进程里**没有任何 `CabinetWClass` 文件夹窗口**（"home" 已不存在），
+这次点击本该**新开**一个窗口，却被这扇死窗口吃掉并把返回值设成"已接管"，
+Dock 的正常启动路径（`DockWindow.xaml.cs:4438-4459`）永远走不到。
+
+### 修复
+- `StageManager.LooksLikeHelper` 补 cloaked 判定（`DWMWA_CLOAKED`，规则与 `Enumerate` 完全一致）
+  + 排除 `WS_EX_NOACTIVATE`。cloaked 且无标题的 ApplicationFrameWindow 被拒 → 第二层为空 →
+  返回 false → 交回 Dock 走正常启动（`Process.Start(LaunchTarget)`）新开文件夹窗口。
+- 实测通过：用户点图标后文件夹正常打开。
+
+### 教训（写给下一轮）
+"点不动"这类问题要先跑窗口枚举探针拿类名/标题/cloaked/矩形等硬事实，
+不能靠日志推断 + 启发式补丁。12-06m 就是因为没实测，猜错了一个维度。
+
+## 2026-12-06m（台前调度：资源管理器图标点了没反应）
+
+> 用户反馈原话：「台前调度模式下那个文件夹老是点不开」。
+
+### 根因（fly.log 20:12:36.586 / 38.101 / 40.653 / 41.756 连点 4 次实录）
+点 Dock 图标走 `StageManager.TryHandleDockClick`。窗口最小化后不在台前调度的跟踪表里
+（`DiscoverAsync` 直接跳过最小化窗口），于是走兜底分支：`RunningApps.FindWindowsByExe` 找同 exe 的窗口，
+并**优先挑"没最小化的那个"**。`FindWindowsByExe` 只按类名黑名单过滤，Dock 自己的 `Enumerate`
+还会丢掉无标题小窗 / 工具窗 / cloak 的窗口 —— explorer.exe 进程里常驻几个可见、没最小化的无标题小辅助窗，
+于是每次都挑中它们（hwnd=66170）：激活辅助窗屏幕上什么都不出，函数又返回 true，
+Dock 正常的"还原最小化窗口"再也走不到。真正要打开的窗口 hwnd=9440842（标题 "home"）始终没被还原，
+4 次点击后没有任何 `restore:` 行。
+
+### 修复（`StageManager.TryHandleDockClick` 兜底选窗）
+1. **第一层**：只认 Dock 枚举（`RunningApps.Enumerate()`）也认可的窗口 —— 和 Dock 图标/预览里能看到的
+   完全是同一批，辅助窗进不来。explorer 的"home"窗口在第一层被选中 → `AdoptWindow` 还原上台。
+2. **第二层**：第一层为空时，才退到"别的桌面上开着的真窗口"，保住原来点图标能把别的桌面的应用唤过来的行为；
+   这一层用 `LooksLikeHelper` 排除无标题的工具窗和面积 <40000 且宽 <200 的小窗（规则对齐 `Enumerate`）。
+3. 两层都挑不到 → 返回 false，交回 Dock 正常还原/启动（原来这种情形会被辅助窗"吃掉"点击）。
+4. 日志补全：候选窗口的 hwnd / 类名 / 标题 / 是否最小化、被拒数量，下次排查不用再猜 66170 是什么。
+
+### 验证
+- 编译：`dotnet build -c Release` 通过（0 error）。
+- 运行时未验证：写日志的实例（20:12:01 启动）还在跑，本次没有重启复现；下次点资源管理器图标后
+  fly.log 应出现 `stage: dock click 'C:\Windows\explorer.exe' -> adopt hwnd=... min=True title="home" onDock=True`。
+
 ## 2026-12-06e（台前调度第七轮：界面卡住不动 / 缩略图挤变形 / 切换跳跃）
 
 > 用户反馈原话：「台前调度界面卡住不动」「缩略图挤变形了」「切换动画跳跃」。

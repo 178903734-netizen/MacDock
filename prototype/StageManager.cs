@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using WRect = System.Windows.Rect;
@@ -275,6 +276,7 @@ internal sealed class StageManager : IDisposable
         {
             _mode = Mode.Off;
             RestoreAllInstantly(keepTextures: false);
+            try { _layer?.UpdateScene(new StageScene()); } catch { }   // 同上：不留幽灵帧
             return;
         }
         _ = DisableAnimatedAsync();
@@ -288,6 +290,9 @@ internal sealed class StageManager : IDisposable
     {
         var epoch = _epoch;
         EnterBusy();
+        // RestoreAllInstantly 结尾会清空 _wins：窗口纹理名单要在清空前留住，
+        // finally 里才能把它们真正从 GPU 释放（以前每次带动画关闭都漏一整批）。
+        var allWins = _wins.Values.ToList();
         try
         {
             // 正在跑的交接要先走完，否则它会把我们刚摆正的窗口又挪走
@@ -316,10 +321,24 @@ internal sealed class StageManager : IDisposable
             await layer.WaitForSceneAsync(300);
             if (epoch != _epoch) return;
 
-            // 真窗口全部回原位（此刻都被代理盖着，看不到跳变）
-            RestoreAllInstantly(keepTextures: true);
+            // 12-06g 修"关闭时全部窗口闪一下"：WaitForSceneAsync 只代表"第一帧画完"，
+            // 代理才刚离开起点几个像素 —— 以前就在这时把真窗口 SetWindowPos 跳回原位，
+            // 代理还没飞到、原位先冒出一份真身，闪完才被盖住。
+            // 正确顺序：第一帧盖住当前位置 → 舞台上的真窗口先撤到屏幕外（卡片列里的本来就在屏外）
+            // → 等代理全部飞到各自原位 → 真窗口在代理下面还原 → 代理淡出。全程任何时刻只有一份可见。
+            var toParkOff = _wins.Values.Where(w => !w.InStack && !Native.IsIconic(w.Hwnd)).ToList();
+            if (toParkOff.Count > 0)
+                await Task.Run(() => Parallel.ForEach(toParkOff, new ParallelOptions { MaxDegreeOfParallelism = 4 }, w =>
+                {
+                    try { Park(w); } catch { /* 单个失败不影响其它 */ }
+                }));
+            if (epoch != _epoch) return;
 
             await WaitSettledAsync(1200);
+            if (epoch != _epoch) return;
+
+            // 真窗口全部回原位（此刻代理已经盖在原位上，看不到跳变）
+            RestoreAllInstantly(keepTextures: true);
 
             // 代理原地淡出，露出已经就位的真窗口
             var fade = new StageScene();
@@ -343,7 +362,12 @@ internal sealed class StageManager : IDisposable
             if (_layer != null)
             {
                 _layer.Show(false, false);
-                DropAllTextures();
+                foreach (var w in allWins)
+                    if (w.TexKey != 0) { try { _layer.DropTexture(w.TexKey); } catch { } }
+                DropAllTextures();      // 图标纹理（_wins 已清空，里面的循环自然为空）
+                // 清空过渡层场景：留着的话下次开启 Show 的第一帧会把这批已解散的
+                // 代理原样画出来闪一帧（12-06g 幽灵帧）。
+                _layer.UpdateScene(new StageScene());
             }
             LeaveBusy();
             _onChanged?.Invoke();
@@ -524,6 +548,9 @@ internal sealed class StageManager : IDisposable
         var g = _groups.FirstOrDefault(x => string.Equals(x.ExePath, exePath, StringComparison.OrdinalIgnoreCase));
         if (g != null && g.Wins.Count > 0)
         {
+            // 12-06l 诊断日志：认领了但要防"组里全是睡着的窗口"被静默吞掉（见 ActivateTop）
+            RunLog.AppendFly($"stage: dock click '{exePath}' -> group {g.Id} wins={g.Wins.Count} " +
+                             $"busy={_busy} mode={_mode} iconic={g.Wins.Count(x => Native.IsIconic(x.Hwnd))}");
             if (_busy || _mode != Mode.Idle) { _pendingGroupId = g.Id; return true; }
             _ = SwitchToGroupAsync(g.Id);
             return true;
@@ -531,11 +558,94 @@ internal sealed class StageManager : IDisposable
 
         // 没有跟踪到窗口：多半是它被最小化了（最小化窗口不在 _wins 里）。
         // 自己把它还原上舞台 —— 不能让 Dock 去播 genie，那段动画和舞台交接会打架。
+        //
+        // 12-06m 修"资源管理器图标点了没反应"（fly.log 20:12:36~41 连点 4 次实录）：
+        // 以前直接吃 FindWindowsByExe 的结果并优先挑"没最小化的"。FindWindowsByExe 只按类名黑名单
+        // 过滤，Dock 自己的 Enumerate 还会丢掉无标题小窗 / 工具窗 / cloak 的窗口 —— explorer.exe
+        // 进程里常驻几个可见、没最小化的无标题小辅助窗，于是每次都挑中它们（hwnd=66170）：激活
+        // 辅助窗屏幕上什么都不出，这里又返回 true，Dock 正常的"还原最小化窗口"再也走不到。
+        // 现在分两层挑：① Dock 枚举也认可的窗口（和 Dock 图标/预览里能看到的完全是同一批）；
+        // ② 一个都没有时，才退到"别的桌面上开着的真窗口"（保住原来点图标能把别的桌面的应用唤过来的行为）。
+        // 两层都挑不到就交回 Dock 正常还原/启动。
         var found = RunningApps.FindWindowsByExe(exePath);
-        var target = found.FirstOrDefault(w => !w.Minimized) ?? found.FirstOrDefault();
-        if (target == null) return false;      // 真的没窗口：交给 Dock 正常启动（弹跳 + 新窗口由我们接）
+        var dockWins = new HashSet<IntPtr>();
+        try { dockWins = RunningApps.Enumerate().Select(w => w.Hwnd).ToHashSet(); }
+        catch { /* 枚举失败：第一层当作空，走第二层 */ }
+        var onDock = found.Where(w => dockWins.Contains(w.Hwnd)).ToList();
+        var others = found.Where(w => !dockWins.Contains(w.Hwnd) && !LooksLikeHelper(w)).ToList();
+        var target = onDock.FirstOrDefault(w => !w.Minimized) ?? onDock.FirstOrDefault()
+                     ?? others.FirstOrDefault(w => !w.Minimized) ?? others.FirstOrDefault();
+        if (target == null)
+        {
+            RunLog.AppendFly($"stage: dock click '{exePath}' -> no usable window " +
+                             $"(exeMatches={found.Count} [{DescribeWindows(found)}]), fall to dock");
+            return false;      // 没有能用的窗口：交给 Dock 正常还原/启动（弹跳 + 新窗口由我们接）
+        }
+        RunLog.AppendFly($"stage: dock click '{exePath}' -> adopt hwnd={target.Hwnd} min={target.Minimized} " +
+                         $"title=\"{target.Title}\" onDock={dockWins.Contains(target.Hwnd)} " +
+                         $"rejected={found.Count - onDock.Count - others.Count}");
         AdoptWindow(target.Hwnd);
         return true;
+    }
+
+    /// <summary>
+    /// Dock 自己不显示的窗口里，哪些"不能拿来上台"（辅助窗 / 屏幕上没有内容的窗口）。
+    /// 规则对齐 RunningApps.Enumerate：最小化的窗口一律当真窗口；cloaked 的一律不要；
+    /// 无标题的只认"不是工具窗/不可激活窗、且够大"的。
+    ///
+    /// 12-06n 补 cloaked（12-06m 的漏项，20:23 实测踩到）：explorer.exe 里常驻一扇
+    /// ApplicationFrameWindow（UWP 宿主，无标题、可见、非最小化、2194x1168、cloaked=2）。
+    /// Enumerate 会因为 cloaked 把它滤掉（RunningApps.cs:138），所以它在 onDock=False 这一侧；
+    /// 但 12-06m 的辅助窗判断只看工具窗和面积，放它过关 —— 激活一扇 cloaked 窗口屏幕上
+    /// 什么都不会变，用户看到的就是"点了根本没反应"。cloaked = 屏幕上没有内容，激活它没有意义。
+    /// </summary>
+    private static bool LooksLikeHelper(AppWindow w)
+    {
+        if (w.Minimized) return false;
+        try
+        {
+            if (Native.DwmGetWindowAttribute(w.Hwnd, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
+                && cloaked != 0)
+                return true;
+            if (!string.IsNullOrEmpty(w.Title)) return false;
+            var ex = Native.GetWindowLongPtr(w.Hwnd, Native.GWL_EXSTYLE).ToInt64();
+            if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
+            if ((ex & Native.WS_EX_NOACTIVATE) != 0) return true;
+            var rect = RunningApps.WindowRectPx(w.Hwnd);
+            if (rect == null) return true;
+            return rect.Value.Width * rect.Value.Height < 40_000 && rect.Value.Width < 200;
+        }
+        catch { return true; }
+    }
+
+    /// <summary>诊断用：把候选窗口的 hwnd / 类名 / 标题 / 是否最小化列出来（最多 6 个）。</summary>
+    private static string DescribeWindows(List<AppWindow> list)
+    {
+        if (list.Count == 0) return "none";
+        return string.Join(", ", list.Take(6).Select(w =>
+            $"{w.Hwnd}(min={w.Minimized},cls={ClassOf(w.Hwnd)},title=\"{w.Title}\")"));
+    }
+
+    private static string ClassOf(IntPtr hwnd)
+    {
+        try
+        {
+            var cls = new StringBuilder(256);
+            Native.GetClassName(hwnd, cls, 256);
+            return cls.ToString();
+        }
+        catch { return "?"; }
+    }
+
+    /// <summary>
+    /// 12-06j 曾在这里做"点击瞬间把当前组抢先退进缩略图列"，12-06k 撤掉：应用加载时长不可预知
+    /// （有的好几秒才画窗口），抢先退会让舞台空等很久，用户觉得"切太快了、不连贯"。
+    /// 现在的策略：新窗口露头的那一刻才交接（EVENT_OBJECT_SHOW → OnWindowAppeared →
+    /// SyncFreshAsync），配合 TransitionAsync 里"抓图不再挡道"，旧组和新窗口同一个动作里完成，
+    /// 两边都不空等。这已是物理上最早的"弹出之前"——再早就是猜。
+    /// </summary>
+    public void PreemptStageForLaunch()
+    {
     }
 
     /// <summary>
@@ -554,6 +664,8 @@ internal sealed class StageManager : IDisposable
                 Native.ShowWindow(hwnd, Native.SW_RESTORE);
                 if (Native.IsIconic(hwnd)) Native.RestoreWindow(hwnd);
             }
+            // 12-06l 诊断日志：还原手段用尽还 iconic 就能在日志里直接看到
+            RunLog.AppendFly($"stage: adopt hwnd={hwnd} iconic_after_restore={Native.IsIconic(hwnd)}");
             // 还原动画的出发点：先按最小化前的矩形在缩略图列里算一个槽（Discover 之后会按真实比例重排，
             // 这里只求一个合理的"从列里出发"的视觉起点），记账交给后续 Transition 用
             try
@@ -889,8 +1001,28 @@ internal sealed class StageManager : IDisposable
 
     private static void ActivateTop(Group g)
     {
-        var w = g.Wins.FirstOrDefault(x => !Native.IsIconic(x.Hwnd));
+        // 12-06l：组里全是最小化窗口时以前直接静默返回（w == null 什么都不做）——
+        // 用户点 Dock 图标/预览卡片就"点了没反应"（12-06 实录：explorer 组唯一窗口被
+        // 非 intercept 路径最小化成 InStack=false + iconic，TryHandleDockClick 认领后
+        // SwitchToGroupAsync 的 toStage 为空、这里找不到醒着的窗口，点击凭空消失）。
+        // macOS 语义：点图标永远把应用唤起来 —— 没有醒着的就还原第一个（Activate 自带
+        // iconic→RestoreWindow），还原上台的后续交给 OnForeground 正常交接。
+        var w = g.Wins.FirstOrDefault(x => !Native.IsIconic(x.Hwnd)) ?? g.Wins.FirstOrDefault();
         if (w != null) RunningApps.Activate(w.Hwnd);
+    }
+
+    /// <summary>
+    /// 舞台上哪扇窗口是"活动"的（12-06h 堆叠排布里独占前台、全尺寸的那扇）：
+    /// 前台窗口在组里就它活动（开启台前调度时用户正看着的那扇）；否则与 ActivateTop
+    /// 同一条规则——第一扇没最小化的，保证"独占的那扇"和切换后置顶的是同一扇。
+    /// </summary>
+    private static int ActiveStageIndex(List<Win> toStage)
+    {
+        var fg = Native.GetForegroundWindow();
+        var i = toStage.FindIndex(w => w.Hwnd == fg);
+        if (i >= 0) return i;
+        i = toStage.FindIndex(w => !Native.IsIconic(w.Hwnd));
+        return i >= 0 ? i : 0;
     }
 
     /// <summary>
@@ -922,17 +1054,39 @@ internal sealed class StageManager : IDisposable
         long tMark = 0, tCapture = 0, tPark = 0, tSettle = 0, tPaint = 0;
         try
         {
-            // 1) 抓图与舞台矩形并行：点击后屏幕完全静止的抓图是切换"慢半拍"的主体（实测 77~333ms），
-            //    布局是纯数学，排在抓图后面就是白等（12-06f）。
-            var captureTask = skipCapture
-                ? Task.CompletedTask
-                : CaptureAsync(toStack.Where(w => !Native.IsIconic(w.Hwnd) && !w.Parked).ToList());
-            // 2) 目标组的舞台矩形（按窗口自己的尺寸算）—— 先算出来，2b 的 Fresh 摆位马上要用
-            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList());
-            await captureTask;
-            if (epoch != _epoch) return;
+            // 0) 两批窗口的实际矩形先刷新（12-06i 修"用户拉大的窗口莫名被缩小"；12-06k 扩到 toStack）：
+            //    RectPx/SizePx 只在入列抓图那一刻记录，之后用户自己 resize 从不回写 —— 组内一有
+            //    新窗口/切换，全组就按旧尺寸重排，拉大的微信被强制缩回。toStack 也要刷：卡片槽
+            //    按真实宽高比排，旧尺寸会让卡片变形。只刷"真实可见、没被我们停靠"的：
+            //    park 在屏幕外的窗口拿不到有效矩形，保留原值。
+            foreach (var w in toStage.Concat(toStack))
+            {
+                if (w.Parked || Native.IsIconic(w.Hwnd)) continue;
+                try
+                {
+                    var cur = RunningApps.VisibleRectPx(w.Hwnd);
+                    if (cur != null && RunningApps.IsUsableRect(cur.Value))
+                    {
+                        w.RectPx = cur.Value;
+                        w.SizePx = cur.Value;
+                    }
+                }
+                catch { /* 单扇刷新失败不影响排版 */ }
+            }
+
+            // 1) 卡片纹理重抓推迟到交接收尾之后（12-06k）：toStack 的卡片纹理本来就存在，
+            //    重抓只是让内容新一点。以前这里同步 await：点击后屏幕完全静止 77~333ms，
+            //    "新界面都出现了、旧的还没开始退"的慢半拍主体就是这段；中间一版改成动画期间
+            //    后台抓，又会在飞行最猛的几帧抢 GPU 锁 —— 用户要求丝滑，现在动画期间完全不抓，
+            //    收尾后再补（DWM 抓不到屏幕外的就保持旧纹理，无副作用）。
+            List<Win>? recapture = skipCapture
+                ? null
+                : toStack.Where(w => !Native.IsIconic(w.Hwnd) && w.TexKey != 0).ToList();
+            // 2) 目标组的舞台矩形（按窗口自己的尺寸算）—— 2b 的 Fresh 摆位马上要用。
+            //     12-06h 堆叠排布：活动窗口独占舞台，其余压后面露边（见 StageLayout.StageRects）。
+            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList(), ActiveStageIndex(toStage));
             tMark = _clock.ElapsedMilliseconds - _switchAt;
-            tCapture = tMark;
+            tCapture = 0;   // 抓图已转后台（只负责刷新卡片纹理），不再计入切换耗时
 
             // 2b) 刚出现的窗口立刻摆到它的舞台矩形上（赶在它被用户看清之前）。
             //     从 Dock 打开的应用不该"先在应用自己要的位置露一下，再跳到舞台"——
@@ -972,17 +1126,29 @@ internal sealed class StageManager : IDisposable
             //     只给"原本就在卡片列里"的窗口播：已经在舞台上的同组窗口保持原位不动，
             //     Fresh 的新窗口 2b 已经摆好了 —— 再飞一个代理过来就是叠影。
             var entering = new List<(Win W, WRect To)>();
+            // 12-06k 顺序感：先让旧组动起来，新组晚 140ms 起飞 —— 用户要求"旧界面先退、新界面随后到"。
+            //    两组同时起飞会读成"新的先到"：入场弹簧更快（omega 58）、还先揭示真窗口。
+            //    没有旧组要退（新窗口直入 / 关闭收场）就不额外等。
+            var enterLead = toStack.Count > 0 ? 140 : 0;
             for (var i = 0; i < toStage.Count; i++)
             {
                 var w = toStage[i];
                 if (w.TexKey == 0 || w.Fresh) continue;
-                if (!oldSlots.TryGetValue(w, out var from)) continue;      // 原来不在卡片列里：不播
+                // 原来不在卡片列里的：开启路径（fromOverride 记录每扇窗口的当前位置）从它
+                // 现在的位置播同一条入场弹簧 —— 12-06g 以前直接不播，第 7 步
+                // RestoreWindowTo 裸 SetWindowPos，"开启时前置窗口闪一下"就是这一跳。
+                // 正常切组没有 fromOverride：不在卡片列的照旧不播。
+                if (!oldSlots.TryGetValue(w, out var from))
+                {
+                    if (fromOverride == null || !fromOverride.TryGetValue(w, out from)) continue;
+                }
+                var fromOldSlot = oldSlots.ContainsKey(w);
                 var to = i < stageRects.Count ? stageRects[i] : w.RectPx;
                 entering.Add((w, to));
                 // omega 58 ≈ ~170ms 收敛；NeedEnter = 到位即报 EnterDone，第 6 步不等旧组尾巴
                 scene.Above.Add(MakeQuad(w, w.AboveQuadId, from, to,
-                    delayMs, alpha: 1, hitTest: false, above: true,
-                    tilt: 0, fromTilt: 1, omega: 58, needEnter: true));
+                    delayMs + enterLead, alpha: 1, hitTest: false, above: true,
+                    tilt: 0, fromTilt: fromOldSlot ? 1 : 0, omega: 58, needEnter: true));
             }
 
             layer.Show(true, scene.Above.Count > 0);     // 先显示再提交：渲染线程处理新场景时过渡层必须已经可见
@@ -998,6 +1164,12 @@ internal sealed class StageManager : IDisposable
             var toPark = toStack
                 .Where(w => !w.Parked && !Native.IsIconic(w.Hwnd))
                 .ToList();
+            // 12-06g 开启路径：前台组的真窗口也撤到屏幕外 —— 入场代理飞离原位后，
+            // 真窗口留在原地会裸露到第 7 步（~170ms）。撤走后代理到位、第 7 步直接
+            // 揭到舞台矩形，任何时刻只有一份可见。Fresh 已在 2b 摆上舞台，不动它；
+            // 抓不到图的（TexKey==0）没有代理遮着，撤了就是凭空消失，也留在原地。
+            if (fromOverride != null)
+                toPark.AddRange(toStage.Where(w => w.TexKey != 0 && !w.Fresh && !w.Parked && !Native.IsIconic(w.Hwnd)));
             if (toPark.Count > 0)
                 await Task.Run(() => Parallel.ForEach(toPark, new ParallelOptions { MaxDegreeOfParallelism = 4 }, w =>
                 {
@@ -1059,6 +1231,10 @@ internal sealed class StageManager : IDisposable
             foreach (var w in toStack) EnableTransitions(w.Hwnd);
             foreach (var w in toStage) EnableTransitions(w.Hwnd);
             foreach (var w in _wins.Values) w.Fresh = false;
+
+            // 交接收尾后补抓卡片纹理（12-06k）：动画已结束，上传不再和飞行帧抢 GPU 锁。
+            if (recapture is { Count: > 0 })
+                _ = Task.Run(async () => { try { await CaptureAsync(recapture); } catch { } });
 
             _mode = Mode.Idle;
             RunLog.AppendFly($"stage: transition done toStack={toStack.Count} toStage={toStage.Count} " +
