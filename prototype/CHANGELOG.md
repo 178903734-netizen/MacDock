@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-06p（视频/浏览器全屏后台前调度被整个关掉 → 改成只藏缩略图图层，窗口一概不动）
+
+> 用户原话：「我发现 macdock 为啥视频全屏后 台前调度就关了 看下啥原因解决一下」。
+
+### 根因：全屏触发的 Suspend 把台前调度**彻底关掉**了，而且关掉后再也回不来
+`DockWindow.CheckFullScreenApp` 每 250ms 判前台是否真全屏，真全屏就调 `StageManager.Suspend()`。
+旧实现是 `_suspended = true; Disable(animated: false);`，而 `Disable` 第一件事就是 `_enabled = false`
+＋ `RestoreAllInstantly()`（把所有窗口 SetWindowPos 回原始矩形）＋ 图层收起。
+更关键的是 `DockWindow` 里那两行是 `if (_stage is { Enabled: true }) { full ? Suspend() : Resume(); }` ——
+`_enabled` 已经被置 false，`Enabled` 为 false，于是 `Resume()` 连调用都不会发生：
+退出全屏后台前调度一直处于关闭状态，只能手动再开一次。用户看到的"视频全屏后台前调度就关了"就是这个。
+
+### 改动（只动「全屏 → 台前调度」这一条）
+- `StageManager.Suspend()`：改为**不碰 `_enabled`、不碰窗口**，只做三件事 —— 置 `_suspended`、
+  停掉 250ms Tick（全屏期间不发现/不重排窗口，正在全屏的那个窗口也不会被我们挪）、
+  调 `HideStageLayers()` 把 `StageLayer` 的两张分层窗口 `Show(false, false)` 并清空场景
+  （缩略图列是独立的分层窗口，不藏就会盖在全屏画面上；舞台上的真窗口本来就被全屏窗盖着，
+  卡片列里的窗口本来就在屏幕外，都不需要动）。
+  正在跑的交接会在收尾时自己 Show 图层，所以 `HideLayersForFullscreenAsync` 先等空闲、
+  藏完 120ms 再复查一次。
+- `StageManager.Resume()`：`_suspended = false` → `RefreshStagedRects()`（全屏把窗口撑满又还原，
+  刷新记账的 `RectPx/SizePx`，否则下一次交接的起飞点是旧矩形）→ 重启 Tick → `RevealStageLayers()`
+  把图层放回来并推一次 `SteadyScene()`（卡片列原位重建，不重排、不播开启动画）。
+  动画忙时记 `_revealQueued`，下一次 Tick 空闲时重放（和 `_sideQueued` 同一套做法）。
+- `_suspended` 期间的动作闸门：`OnForeground`、`OnMinimize`、`MinimizeNow`、`OnStageClick` 直接不接管；
+  点 Dock 图标先 `Resume()` 再走正常交接（否则会在图层藏着的状态下把窗口挪到屏幕外）。
+- 改动范围只有这一条：切虚拟桌面/启动台/Dock 让位滑动的逻辑未动。
+
+### 实测（本机 4K/175%，fly.log + 窗口状态 + 截图，2026-12-06 23:02~23:07）
+- 真全屏窗口（铺满 3840x2160、无标题栏、前台）出现 → `23:02:17.147 dock: fullscreen app -> hide`
+  → `23:02:17.364 stage: fullscreen -> thumbnails hidden (windows untouched)`；
+  期间 `MacDockStage_26220` 背景层 `IsWindowVisible` 由 1 → **0**；全部 490 个窗口矩形**一个没变**（含卡片列里 6 扇停在 3840+60 的窗口）。
+- 退出全屏 → `23:02:37.101 stage: fullscreen exited -> thumbnails back (cards=6)`，图层可见性 0 → **1**，
+  整屏截图与全屏前的截图逐点相同（卡片列在原位）。
+- 全程没有 `stage: enabled` / `stage: suspended` / `transition done` / `park` 这些行 ——
+  证明没有还原窗口、没有重排、没有重放开启动画。
+- 覆盖"全屏的就是台前调度自己管的窗口"这一主场景：让一扇被接管的窗口自己变成无标题栏铺满显示器
+  （`23:06:15`），它的矩形停在 0,0,3840x2160 没被拉回舞台矩形，退出后 `23:06:39` 图层回来，窗口停在原位。
+
+### 未验证
+- 观感（藏/放图层那一下有没有闪）只能人眼看；日志与像素只能证明状态与位置。
+- 全屏期间用户若点了 Dock 图标，走的是"先 Resume 再交接"，本轮没有专门测这条组合。
+
 ## 2026-12-06o（台前调度切换动画：整屏晃一下 / 缩略图换真窗口那一下看得出来）
 
 > 用户反馈原话：「我点切换其中一个窗口，其他窗口会往后退一下，这整个屏幕会有点晃动的感觉」；

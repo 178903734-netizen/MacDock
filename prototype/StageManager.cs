@@ -64,6 +64,8 @@ internal sealed class StageManager : IDisposable
     private bool _wantRight;
     /// <summary>缩略图列换边的待办（动画忙时先记下，Tick 空闲时重放）。</summary>
     private bool _sideQueued;
+    /// <summary>退出全屏后"把图层放回来"的待办（动画忙时先记下，Tick 空闲时重放）。</summary>
+    private bool _revealQueued;
 
     private bool _enabled;
     private bool _suspended;
@@ -177,20 +179,95 @@ internal sealed class StageManager : IDisposable
 
     public void Toggle() => SetEnabled(!_enabled);
 
-    /// <summary>真全屏 / 切虚拟桌面时先收起来（窗口全部还原，图层隐藏），回来再重开。</summary>
+    /// <summary>
+    /// 真全屏应用出现（视频全屏 / 浏览器 F11）：只把台前调度**自己的图层**收起来，窗口一概不动。
+    ///
+    /// 以前这里是 `Disable(animated:false)`：把所有窗口还原回原位、撤销台前调度，
+    /// 退出全屏再跑一遍 EnableAsync（重新开启动画 + 重新排版）—— 用户看到的就是
+    /// "一全屏，台前调度就被关掉了"。真正该藏的只有缩略图列（两张分层窗口会盖在全屏画面上）。
+    /// 舞台上的真窗口本来就被全屏窗口盖住，卡片列里的窗口本来就在屏幕外，都不需要动。
+    /// </summary>
     public void Suspend()
     {
         if (!_enabled || _suspended) return;
         _suspended = true;
-        Disable(animated: false);
-        RunLog.AppendFly("stage: suspended");
+        _hoverWin = null;
+        _pendingGroupId = 0;
+        _tick?.Stop();          // 全屏期间不发现/不重排窗口：正在全屏的那个也不能被我们挪
+        _ = HideLayersForFullscreenAsync();
     }
 
+    /// <summary>
+    /// 藏图层。正在跑的交接会在收尾时自己 Show 一遍图层，所以先等它空闲，藏完再复查一次。
+    /// </summary>
+    private async Task HideLayersForFullscreenAsync()
+    {
+        var sw = Stopwatch.StartNew();
+        while ((_busy || _mode != Mode.Idle) && _suspended && sw.ElapsedMilliseconds < 4000)
+            await Task.Delay(30);
+        if (!_suspended || !_enabled) return;
+        HideStageLayers();
+        await Task.Delay(120);
+        if (_suspended && _enabled) HideStageLayers();
+        RunLog.AppendFly("stage: fullscreen -> thumbnails hidden (windows untouched)");
+    }
+
+    private void HideStageLayers()
+    {
+        try
+        {
+            _layer?.Show(false, false);
+            _layer?.UpdateScene(new StageScene());   // 清空场景：下次显示的第一帧别闪出旧代理
+        }
+        catch { /* 藏失败不影响全屏本身 */ }
+    }
+
+    /// <summary>退出全屏：把图层放回来（窗口还是原来那些位置，只重建卡片场景）。</summary>
     public void Resume()
     {
         if (!_enabled || !_suspended) return;
         _suspended = false;
-        _ = EnableAsync();
+        RefreshStagedRects();       // 全屏改过窗口矩形：刷新记账，别拿旧矩形当下一次动画的起点
+        _revealQueued = false;
+        StartTick();
+        if (_busy || _mode != Mode.Idle) { _revealQueued = true; return; }
+        RevealStageLayers();
+    }
+
+    private void RevealStageLayers()
+    {
+        if (!_enabled || _layer == null) return;
+        try
+        {
+            var cards = _wins.Values.Any(w => w.InStack && w.TexKey != 0);
+            _layer.Show(true, false);
+            _layer.UpdateScene(SteadyScene());
+            if (cards) _layer.AnchorBack();
+        }
+        catch { /* 显示失败下一轮 Tick 还会再推一次 */ }
+        RunLog.AppendFly($"stage: fullscreen exited -> thumbnails back (cards={_wins.Values.Count(w => w.InStack && w.TexKey != 0)})");
+    }
+
+    /// <summary>
+    /// 舞台上的真窗口重新量一遍矩形。全屏/退出全屏会把窗口撑满又还原，
+    /// 我们记着的 RectPx 就旧了 —— 下一次交接的起飞点会从错的地方开始。
+    /// </summary>
+    private void RefreshStagedRects()
+    {
+        foreach (var w in _wins.Values)
+        {
+            if (w.InStack || w.Parked || Native.IsIconic(w.Hwnd)) continue;
+            try
+            {
+                var r = RunningApps.VisibleRectPx(w.Hwnd);
+                if (r != null && RunningApps.IsUsableRect(r.Value))
+                {
+                    w.RectPx = r.Value;
+                    w.SizePx = r.Value;
+                }
+            }
+            catch { /* 单个窗口量不到不影响其它 */ }
+        }
     }
 
     /// <summary>
@@ -563,6 +640,9 @@ internal sealed class StageManager : IDisposable
     public bool TryHandleDockClick(string? exePath)
     {
         if (!_enabled || string.IsNullOrEmpty(exePath)) return false;
+        // 全屏图层藏着时点 Dock 图标：用户就是想切应用，先把缩略图/图层放回来再交接
+        // （隐藏状态下的交接会把窗口挪到屏幕外，图层却还是藏着的）
+        if (_suspended) Resume();
 
         var g = _groups.FirstOrDefault(x => string.Equals(x.ExePath, exePath, StringComparison.OrdinalIgnoreCase));
         if (g != null && g.Wins.Count > 0)
@@ -708,7 +788,7 @@ internal sealed class StageManager : IDisposable
     /// <summary>前台窗口变了：属于卡片列里某一组就把它切上舞台（macOS 台前调度的行为）。</summary>
     public void OnForeground(IntPtr hwnd)
     {
-        if (!_enabled || hwnd == IntPtr.Zero) return;
+        if (!_enabled || _suspended || hwnd == IntPtr.Zero) return;
         if (_clock.ElapsedMilliseconds < _noAutoSwitchUntil) return;   // 刚最小化：焦点变化不算切组
         if (!_wins.TryGetValue(hwnd, out var w)) return;
         _layer?.AnchorBack();
@@ -724,6 +804,13 @@ internal sealed class StageManager : IDisposable
     public void MinimizeNow(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+        if (_suspended)
+        {
+            // 全屏图层藏着：不演交接（代理在藏着的图层上，动画用户也看不见）
+            if (_wins.TryGetValue(hwnd, out var ws)) { ws.InStack = true; _sceneStale = true; }
+            Native.MinimizeWindow(hwnd);
+            return;
+        }
         _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterMinimizeMs;
         if (!_wins.TryGetValue(hwnd, out var w))
         {
@@ -802,7 +889,7 @@ internal sealed class StageManager : IDisposable
     /// <summary>窗口开始最小化：返回 true 表示台前调度接管了（不要再播 genie）。</summary>
     public bool OnMinimize(IntPtr hwnd)
     {
-        if (!_enabled || _mode == Mode.Off) return false;
+        if (!_enabled || _suspended || _mode == Mode.Off) return false;
         _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterMinimizeMs;
         if (!_wins.TryGetValue(hwnd, out var w)) return false;   // 没跟踪的窗口交给 Dock 正常处理
         if (w.InStack) return true;              // 本来就在卡片列里：没什么可播的
@@ -853,7 +940,7 @@ internal sealed class StageManager : IDisposable
 
     private void OnStageClick(int x, int y)
     {
-        if (!_enabled) return;
+        if (!_enabled || _suspended) return;
         // 命中判定用渲染层报上来的"实际显示矩形"（悬停展开、避让中都跟得上），
         // 不再用静态槽位——悬停展开后卡片的可视边比槽位大一圈，静态判定会点空。
         var id = _layer?.HitCardId(x, y) ?? 0;
@@ -1694,6 +1781,11 @@ internal sealed class StageManager : IDisposable
                 _layer?.UpdateSide(_layout);
                 if (_layer != null && _layout != null) _layer.SetStackNearHit(_layout.PointerNearStack);
                 PushScene(null);
+            }
+            if (_revealQueued)
+            {
+                _revealQueued = false;
+                RevealStageLayers();
             }
         }
         catch (Exception ex) { RunLog.AppendFly("stage: tick failed " + ex.Message); }

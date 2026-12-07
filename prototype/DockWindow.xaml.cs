@@ -1141,7 +1141,9 @@ public partial class DockWindow : Window
         if (_launchpad is { IsVisible: true } && fg == new WindowInteropHelper(_launchpad).Handle) return;
 
         var full = IsFullScreenWindow(fg);
-        // 台前调度：真全屏时先收起来（窗口全部还原、图层隐藏），退出全屏再重开
+        // 台前调度：真全屏时只把缩略图列那层收起来（窗口一概不动，不还原、不重排），
+        // 退出全屏直接把图层放回来。以前这里是 Suspend→Disable→Resume→EnableAsync，
+        // 等于每次全屏都把台前调度整个关掉再重开。
         if (_stage is { Enabled: true })
         {
             if (full) _stage.Suspend();
