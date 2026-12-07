@@ -1,5 +1,163 @@
 # Changelog
 
+## 2026-12-07c（代理纹理分辨率：消除"从模糊变清晰"；兼顾 Win10 / Win11 分发）
+
+> 用户反馈原话：「这个台前调度切换不是有个图片和窗口切换过程么，会有个窗口从模糊变清晰的过程，
+> 在 dock 点击那个动画不是很明显，台前调度切换非常明显」；并补充「这个软件是准备分发给其他用户的，
+> 大概是 win10 和 win11，你做的时候也得考虑这个，不能只是针对我这个版本优化」。
+> 本轮只做根因（分辨率），不碰屏幕抓图 / 实时捕获（见"没做的"）。
+
+### 根因（对照 Dock 还原动画的实证）
+代理纹理**固定 960px**（`CaptureAsync` → `CaptureViaDwm(hwnd, 960)`），而舞台窗口按 `fly.log` 里
+同一批窗口的 `restore:` 行是 1924~3018px 宽 → 代理被放大 **2.0~3.1 倍**，采样器是
+`MinMagMipLinear`，放大必然发糊；代理还从 288px 的卡片槽位一路放大到 2000~3000px。
+对照 Dock：常用路径 `source=snapshot` 的替身是屏幕截图 **1:1**（`shot=3018x1622` 对窗口
+`3018x1622`），只有 fallback 才 `CaptureViaDwm(hwnd, 1280)` —— 这就是"Dock 不明显、台前调度明显"的原因。
+另有三处次要差别：代理圆角固定 10dip（17.5px）而 Win10 窗口是直角；矩形带小数像素；
+关闭台前调度时代理滑回原窗口（`DisableAnimatedAsync`）用的还是入列那张 960px 快照，且**没有重抓**。
+
+### 改动
+- **A 抓图宽度自适应**（`StageManager.CaptureAsync(wins, hiRes)`）：hiRes 时按这扇窗口**实际可见宽度**抓
+  （clamp 960~2560），代理放大到舞台尺寸时就是 1:1；卡片列里的卡只有 ~300px 宽、用 mip，
+  大纹理缩小显示反而更干净。走 hiRes 的两条：切换收尾的 `recapture`、最小化时的"趁窗口还在屏幕上抓最新画面"。
+  发现新窗口（`DiscoverAsync`）仍是 960——那条路径要给新窗口立刻出卡，不能多等 100ms 级的大图抓取。
+- **显存预算**：`StageLayer.TexEntry.Bytes` + `TextureBytes`（含 mip 估 4/3）；
+  `ProxyBudgetBytes = 200MB`，超了就退回 960，多窗口机器显存不会无限涨。`RefreshProxyAsync` 同样受预算管，
+  日志加 `hi=`。
+- **整像素取整**：`StageLayout.StackRects` / `StageRects` 全部 `Math.Round`（卡片高度累加也用取整后的值，
+  间距不会越累越偏）；到位后代理与真窗口（`SetWindowPos` 只接受整数）逐像素对齐。
+- **圆角按系统版本收敛**：`StageQuad.RadiusEndPx` + `QuadRt.RadiusEndPx`；`MakeQuad` 在到位正对屏幕
+  （`tilt == 0`）时传 `_stageRadiusPx`，`DrawLayer` 按 tilt 在卡片圆角（10dip）与它之间插值。
+  `_stageRadiusPx`：`Environment.OSVersion.Version.Build >= 22000`（Win11）→ 8px，否则（Win10）→ 0。
+- 静态卡（`BuildScene`）显式 `RadiusEndPx = -1`：始终保持卡片圆角，不收敛。
+
+### 查证（官方文档，不凭记忆）
+- `DWMWA_WINDOW_CORNER_PREFERENCE`：官方只标 **Use with DwmSetWindowAttribute**（没保证能 Get），
+  Win11 Build 22000 起支持；枚举 `DWMWCP_DEFAULT=0 / DONOTROUND=1 / ROUND=2 / ROUNDSMALL=3`；
+  官方 C# 示例给出属性值 **33**。**官方不给像素半径** → 8px 是常见测量值，Win11 上未实测。
+  因为 Get 不受官方保证，运行时**不查询窗口圆角偏好**，只按系统版本分支。
+- `Environment.OSVersion`：官方文档写明 .NET 5+ 在应用清单的兼容性模式下也返回**真实**系统版本 → 可用 Build 号判 Win11。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**
+  （中途踩到一次 CS8983：`StageQuad` 是 struct，不能带字段初始值，已改为构造处显式传值）。
+
+### 未验证 / 没做的
+- **没部署、没实测**：手感（还糊不糊、还闪不闪）只能人眼看；显存实际占用、最小化抓高清多出来的延迟都没量。
+- **Win11 的 8px 圆角没有实测**（本机是 Windows 10 22H2 / 19045）。若 Win11 上 DWM 缩略图四角给的不是"窗口圆角外的黑/透明"，
+  8px 圆角可能露黑角 —— 8 是常见测量值，官方不给。
+- **1080p / 2K 机器没测**：抓图宽度按窗口实际宽度自适应，理论上 1080p 用户是 1:1、显存更省，但没实机验证。
+- **没做屏幕抓图（B）**：`CaptureScreen` 是 BitBlt 屏幕 DC，会把盖在上面的顶栏 / Dock / 别的窗口 /
+  我们自己的过渡层代理一起抓进去；分发出去后别人的窗口布局更不可控。
+- **没做 Windows.Graphics.Capture（F）**：用户是 Win10，被捕获窗口会出现黄色边框。
+- **没做"代理起飞前原地停 60~100ms 抓新图"（C）**：窗口此时在屏幕外抓不到；当前版本已在到位后重抓。
+
+## 2026-12-07b（点卡片被误判成"拖窗口靠近列" → 整列缩略图滑出屏幕再滑回来）
+
+> 用户反馈原话：「我突然想到那个应用切换，台前调度缩略图不是会消失一下么，可能和我之前改的
+> 有应用压在上面那个应用缩略图就消失一下有关系，能否改成正常应用压过去就消失这种机制还存在，
+> 但是应用正常切换不会这样」。
+
+### 根因：避让判定只看"左键按没按"，分不清点卡片和拖窗口
+`StageLayer` 渲染循环里的避让判定是 `dragging = GetAsyncKeyState(VK_LBUTTON) && near`：
+左键按下 + 指针在列附近 → 整列让开（`ApplyDodge(true)`，`Dg` 弹簧 ω22）。
+**点卡片正好满足这两个条件**：按下那几十毫秒 `dragging=true`，指针又在卡片上 `near=true`，
+整列立刻开始滑出屏幕（临界阻尼 ω22 按 100ms 就滑出约 1500px），松开再滑回来。
+副作用还有 `RaiseTop()`：背景层被抬到 TOPMOST，要等指针离开列附近才放回去。
+`StageManager.OnPointer`（鼠标钩子转发）里同一条判定也在按下后稍有移动时调 `BeginDodge()`。
+
+`_covered` 那条（`IsStackCovered`：别的窗口矩形压进卡片列超过 12dip）本身不受影响：
+正常切换时窗口是瞬移到屏幕外或舞台矩形的，不压列——本轮加了日志，部署后可以直接核对。
+
+### 改动
+- `StageLayer` 渲染循环：`overCard = HitCard(_lastPt) != 0`；指针压在卡片上按左键 = 在点卡片，不算拖拽
+  （`dragging = 左键 && !overCard && ms >= _dodgeHoldUntil`）。
+- `StageLayer.HoldDodge(ms)` + `StageManager.OnStageClick` 调 `HoldDodge(450)`：
+  点了卡片后整列要重新落位，指针下面那张卡在动，这段时间一律不把左键当成拖拽。
+- `StageManager.OnPointer`：`BeginDodge()` 前加 `_layer.HitCardId(x, y) == 0`。
+- `SetStackCovered` / `ApplyDodge` 各加一行日志（`stage: stack covered=` / `stage: stack dodge on|off`），
+  用来核对"正常切换没有触发避让、真的被压时仍然让开"。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**。
+- 09:39 / 09:43 两次部署后实测（fly.log 09:39:40~09:43:17，共 11 次切换）：`stage: stack dodge` /
+  `stage: stack covered` **0 行** —— 正常切换不触发避让。
+
+### 未验证
+- "应用真的压到列上"这条没有样本：11 次切换里没有窗口压过列，所以"压过去仍然让开"还没验证到
+  （机制本身没动，只多了两个判定条件）。把窗口拖到列上 / 最大化压住列时应出现 `stack dodge on (covered=True)`。
+- 旧版本没打 dodge 日志，所以"修复前点卡片必然触发一次整列滑出"是代码推导出来的，没有修复前的日志对照。
+- 09:39 那批全是 Dock 图标路径；09:43 那批日志里没有 `dock click` 行，来源区分不了（见 12-07 的未验证）。
+- "拖窗口经过列"这条仍按"左键 + 指针在列附近 + 不在卡片上"判定：拖动起点如果恰好落在卡片上会被漏判，
+  实际拖窗口的起点在被拖的那扇窗口上，正常不会落在卡片上；未专门测这条边界。
+
+## 2026-12-07（台前调度切换动画：又一轮"晃一下 / 缩略图换真窗口"——这次改的是瞬时跳变本身）
+
+> 用户反馈原话（12-07，装的是含 12-06o 的 22:56 版）：「我点切换其中一个窗口，其他窗口会往后退一下，
+> 这整个屏幕会有点晃动的感觉」；「切换不有个缩略图和真实窗口切换的画面么还是很明显的」；
+> 方向：「丝滑，尽量没有闪烁感」。改前按要求做了 git 备份（`d4568f5`，含 12-06p 未提交改动）。
+
+### 根因：12-06o 之后剩下的四处"一帧硬跳"，加一处分辨率差
+1. **悬停推挤一帧归零**：`StageLayer.ComputeHoverPush` 在找不到悬停卡时把所有卡的 `PushY` 直接置 0。
+   点下卡片那一下，被点的卡变成飞行代理（背景层里没有它了），hover 立刻为 null ——
+   上下邻卡在一帧内从"被推开的位置"弹回原位。鼠标移开时同样是一帧硬跳。
+2. **舞台上让位的窗口裸跳**：`TransitionAsync` 第 7 步对 toStage 里**已经在舞台上**的同组窗口也
+   无条件 `RestoreWindowTo` 到新算的舞台矩形。点同组另一张卡时活动窗口换人
+   （居中独占 ↔ 压后面露边），原窗口是一步 `SetWindowPos` 跳过去的 —— 这就是"点一下，其他窗口往后退一下"。
+3. **整列重排是"先僵住、再一张张抽"**：12-06o 的 `StripReflowDelayMs=90` + `StaggerMs=18` 让静态卡
+   先原地等 90ms、再从上往下每 18ms 抽一张。观感是"整列僵一下然后一串短促抽动"，仍被读成"晃"。
+4. **被点的卡起飞时先缩一下**：入场代理从卡片槽位（原始尺寸）起飞，而那张卡此刻是悬停放大 1.12 倍的。
+5. **代理是 960px 的旧快照**：入列时 `CaptureViaDwm(hwnd, 960)`，纹理上限 `MaxTexWidth=1280`。
+   4K/175% 下舞台窗口约 3000px 宽 → 代理放大 3 倍多发虚，且内容是入列那一刻的
+   （切换时不重抓，toStage 的窗口又停在屏幕外抓不到）→ 淡出时"模糊旧画面 → 清晰新画面"两张图在交叠。
+
+### 改动
+- `StageLayer`：
+  - `QuadRt.PushY` 改为弹簧状态（`VPushY`）：`ComputeHoverPush(dt)` 只算目标值，实际偏移用
+    `StepSpring`（ω=OmegaMove，与悬停展开同频）追；推挤还在动时标 `Animating`，
+    否则渲染线程会判定静止睡过去、邻卡卡在半路。→ 根因 1。
+  - `StageQuad.FromExpand`：新建代理的起始展开倍率。→ 根因 4。
+  - `MaxTexWidth` 1280 → 2560；`HoverExpand` 由 private 改 internal（调度器要用）。→ 根因 5。
+- `StageManager`：
+  - `StripReflowOmega` 32 → 30，`StripReflowDelayMs` 90 → 0，`StripReflowStaggerMs` 18 → 0：
+    整列同时起步、同一条软弹簧，读成一次平滑让位。→ 根因 3。
+  - 新增 3b/5b/7b：已在舞台上的同组窗口若目标矩形变了，**真窗口自己逐帧滑过去**
+    （`SlideWindowTo`，180ms ease-out，后台线程 `SetWindowPos`，边框按该窗口自己的量），
+    第 7 步不再对它裸跳，7b 等滑完（或 500ms 超时）再精确摆位并记账。内容是实时的，没有代理交接。
+    开启路径（`fromOverride`）不走这条。→ 根因 2。
+  - `TransitionAsync(clicked)`：被点的那张卡的入场代理从悬停放大后的矩形起飞（`ScaleAbout` + `FromExpand`）。→ 根因 4。
+  - `WaitPaintedAsync` 改为 `List<(Win W, WRect To)>` + 新增 `RefreshProxyAsync`：临淡出前按舞台宽度
+    （clamp 960~2560）抓一张当前画面顶替代理纹理，抓到有内容才换。收尾后 entering 的窗口补抓回 960
+    （`recapture`），显存回到平时水平。→ 根因 5。
+    **第一版做错了**：把"判定画好"直接用舞台宽度的图抓（2560px 抓一次 + 抽样判定 >100ms），
+    150ms 预算里做不完两次判定 —— 09:39 部署后实测 5 次切换全部 `paint-wait timeout`、重抓一次没成功。
+    改回 192px 小图判定、大图只在临淡出前抓一次；第二版 09:43 部署后实测 5 次全部成功（见"验证"）。
+  - `WindowRectFor` 拆出 `MeasureFrame`（滑动时边框只量一次）。
+  - `transition done` 日志加 `shift=`；重抓另打一行 `stage: proxy refreshed to live window` 或 `proxy refresh skipped`。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**（警告全是既有文件的可空性警告，条数与改动前一致）。
+- 09:39 部署后实测（fly.log 09:39:40~09:41:30，6 次切换，全部 Dock 图标路径）：
+  `transition done ... enter=1 shift=0 cost=753~1322ms settle=320~361 paint=4~48 tail=375~953`；
+  6 次全部 `paint-wait timeout after 187~816ms, holding proxy`、**没有一行 `proxy refreshed`**
+  （第一版重抓从未生效，见上）；`stack dodge` / `stack covered` 0 行。
+- 09:43 部署第二版后实测（fly.log 09:43:10~09:43:17，5 次切换）：
+  5 次**全部** `stage: proxy refreshed to live window x1 (painted) in 90~173ms`，
+  不再有 `paint-wait timeout`、也没有 `proxy refresh skipped`；
+  `transition done ... enter=1 shift=0 cost=778~1350ms settle=174~970 paint=4~33 tail=318~395`；
+  `stack dodge` / `stack covered` 仍 0 行。
+
+### 未验证
+- **手感只能人眼看**：用户 09:39 部署后实测过，但日志只能证明流程与时序，"丝滑 / 不闪"没有客观证据。
+- `shift=` 一直是 0：两轮实测的切换都是切到别的应用（`toStack=1 toStage=1`），没有"点同组另一张卡"的样本，
+  让位滑动（根因 2）没被触发过。
+- 09:43 那 5 次切换日志里没有 `stage: dock click` 行，来源是点卡片列缩略图还是前台变化触发区分不了
+  （两条路径都不打日志）；所以"重抓生效"已证实，"点卡片不再误触发避让"仍只有间接证据。
+- 让位滑动用的是真窗口逐帧 `SetWindowPos`：窗口无响应时这条会卡系统超时（12-06o 记过 park 偶发 1~2 秒），
+  现在有 500ms 上限 + 兜底摆位，但没有专门测无响应窗口。
+- 代理圆角仍是 10dip（17.5px），与 Win11 窗口圆角不同；没改是因为不确定 DWM 缩略图四角给的是什么颜色，
+  改小了可能露出黑角。要改得先实测缩略图四角像素。
+
 ## 2026-12-06p（视频/浏览器全屏后台前调度被整个关掉 → 改成只藏缩略图图层，窗口一概不动）
 
 > 用户原话：「我发现 macdock 为啥视频全屏后 台前调度就关了 看下啥原因解决一下」。

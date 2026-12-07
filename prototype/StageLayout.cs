@@ -173,8 +173,10 @@ internal sealed class StageLayout
             for (var i = 0; i < heights[gi].Count; i++)
             {
                 if (i > 0) y += gap * scale;
-                var h = heights[gi][i] * scale;
-                rects.Add(new WRect(CardLeft, y, colW, h));
+                // 全部收到整像素：代理纹理是线性采样，小数像素会让整张图再糊一点。
+                // 累加也用取整后的高度，相邻卡片的间距才不会越累越偏。
+                var h = Math.Max(1, Math.Round(heights[gi][i] * scale));
+                rects.Add(new WRect(Math.Round(CardLeft), Math.Round(y), Math.Max(1, Math.Round(colW)), h));
                 y += h;
             }
             result.Add(rects);
@@ -219,14 +221,21 @@ internal sealed class StageLayout
         var behind = 0;
         for (var i = 0; i < windows.Count; i++)
         {
-            if (i == activeIndex) { result.Add(new WRect(ax, ay, aw, ah)); continue; }
+            if (i == activeIndex) { result.Add(Snap(new WRect(ax, ay, aw, ah))); continue; }
             var r = windows[i];
             var s = FitScale(r);
             var k = Math.Min(++behind, 3);
             var w = r.Width * s;
             var h = r.Height * s;
-            result.Add(new WRect(cx - w / 2 + dx * k, cy - h / 2 + step * k, w, h));
+            result.Add(Snap(new WRect(cx - w / 2 + dx * k, cy - h / 2 + step * k, w, h)));
         }
         return result;
     }
+
+    /// <summary>
+    /// 把矩形收到整像素。代理纹理是线性采样：矩形带小数像素时整张图会再糊一点，
+    /// 到位后和真窗口（SetWindowPos 只接受整数）也对不齐。
+    /// </summary>
+    private static WRect Snap(WRect r) =>
+        new(Math.Round(r.Left), Math.Round(r.Top), Math.Max(1, Math.Round(r.Width)), Math.Max(1, Math.Round(r.Height)));
 }

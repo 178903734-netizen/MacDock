@@ -38,11 +38,22 @@ internal struct StageQuad
     /// <summary>新建时代理的起始倾角（false = 直接落在目标角度上）。</summary>
     public bool HasFromTilt;
     public double FromTilt;
+    /// <summary>
+    /// 新建时代理的起始展开倍率（0 或 1 = 不展开）。被点中的那张卡起飞时还是悬停放大的样子，
+    /// 飞行途中才收到 1 —— 直接从原尺寸起飞就是"点一下，那张卡先缩一下"。
+    /// </summary>
+    public double FromExpand;
     /// <summary>这一张的弹簧角频率（0 = 用默认 OmegaMove）。入场代理用更快的弹簧换更短的死区。</summary>
     public double Omega;
     /// <summary>入场代理（卡片列→舞台）：到位即触发 EnterDone，UI 线程用它提前揭示真窗口（12-06f）。</summary>
     public bool NeedEnter;
     public double RadiusPx, ShadowPx, ShadowAlpha;
+    /// <summary>
+    /// 正对屏幕（透视 0）时的圆角（物理像素）；负数 = 沿用 RadiusPx 不变。
+    /// 卡片列里是 macOS 那种 10dip 圆角；飞上舞台盖住真窗口时要收敛成真窗口自己的圆角
+    /// （Win10 直角 / Win11 系统圆角），否则撤代理时四角会变一下。
+    /// </summary>
+    public double RadiusEndPx;
     /// <summary>画序：小的先画（被后画的盖住）。悬停的卡片抬到别的卡片上面。</summary>
     public int Z;
     /// <summary>是否参与命中测试（只有卡片吃点击/悬停，角标和背景一律穿透）。</summary>
@@ -176,6 +187,8 @@ float4 PSMain(VSOut i) : SV_Target
         public ID3D11Texture2D? Tex;
         public ID3D11ShaderResourceView? Srv;
         public int W, H;
+        /// <summary>这张纹理占的显存（含 mip，估算）：调度器用它控制高清纹理的总量。</summary>
+        public long Bytes;
     }
 
     /// <summary>每个代理的运行期动画状态（按 Id 索引；换目标矩形时弹簧从当前值接着走）。</summary>
@@ -199,6 +212,8 @@ float4 PSMain(VSOut i) : SV_Target
         public double StagedAt = -1;
         public double StagedX, StagedY, StagedW, StagedH, StagedTilt;
         public double RadiusPx, ShadowPx, ShadowAlpha;
+        /// <summary>正对屏幕时的圆角（负数 = 沿用 RadiusPx）。见 StageQuad.RadiusEndPx。</summary>
+        public double RadiusEndPx = -1;
         public int Z;
         public bool HitTest;
         public int IconTexKey;
@@ -211,8 +226,11 @@ float4 PSMain(VSOut i) : SV_Target
         public double Expand = 1, VExpand;
         /// <summary>拖拽避让量 0..1（0 = 原位，1 = 完全滑出屏幕）。弹簧驱动。</summary>
         public double Dg, VDg;
-        /// <summary>悬停展开把邻卡推开的方向偏移（渲染线程每帧由 ComputeHoverPush 重算，不弹簧）。</summary>
-        public double PushY;
+        /// <summary>
+        /// 悬停展开把邻卡推开的方向偏移。目标值每帧由 ComputeHoverPush 重算，实际值由弹簧追：
+        /// 以前目标一变就一帧硬跳（点下卡片那一下悬停消失，邻卡在一帧内弹回原位）。
+        /// </summary>
+        public double PushY, VPushY, PushTarget;
     }
 
     private sealed class LayerTarget
@@ -232,12 +250,16 @@ float4 PSMain(VSOut i) : SV_Target
 
     private const int MaxQuads = 96;
     private const int VertCapacity = MaxQuads * 6;
-    /// <summary>代理纹理宽度上限（像素）：再大对堆叠缩略图没有收益，显存却是平方级。</summary>
-    private const int MaxTexWidth = 1280;
+    /// <summary>
+    /// 代理纹理宽度上限（像素）。卡片列里的卡只有 ~300px 宽，但"从卡片飞上舞台"的那张代理
+    /// 要盖住整扇真窗口（4K/175% 下约 3000px）—— 1280 的上限会让它在舞台尺寸上发虚，
+    /// 淡出时读成"缩略图换真窗口"。提到 2560：揭示真窗口后会用当前内容重抓一张（见 StageManager）。
+    /// </summary>
+    private const int MaxTexWidth = 2560;
     private const double OmegaMove = 46;
     private const double AlphaDurMs = 150;
     /// <summary>悬停卡片放大倍率（对齐 macOS：悬停的缩略图显著变大、向侧面展开）。</summary>
-    private const double HoverExpand = 1.12;
+    internal const double HoverExpand = 1.12;
     /// <summary>
     /// 堆叠卡片的最大倾斜角（弧度）。macOS 的堆叠缩略图是"侧过身"的：靠屏幕那一侧的边缘更远、更矮。
     /// 左列时右缘（朝舞台那面）更远；右列时反过来，由 tilt 的符号决定。
@@ -306,6 +328,7 @@ float4 PSMain(VSOut i) : SV_Target
         if (covered == _covered) return;
         _covered = covered;
         _wake.Set();
+        RunLog.AppendFly($"stage: stack covered={covered}");
     }
 
     /// <summary>背景层左上角的 X（物理像素）。左列时角标悬在卡片左缘外侧，右列时悬在右缘外侧。</summary>
@@ -546,6 +569,8 @@ float4 PSMain(VSOut i) : SV_Target
     // ---------------- 拖拽避让（把窗口拖到缩略图列上，整列让开；鼠标移过来再滑回来） ----------------
 
     private volatile bool _stackDodged;
+    /// <summary>这个时刻（_clock 毫秒）之前不把左键按下当成拖拽：刚点了卡片，整列正在重新落位。</summary>
+    private long _dodgeHoldUntil;
     private Native.POINT _lastPt;
     private bool _havePt;
     /// <summary>判定"指针在缩略图列附近"的回调（UI 线程提供，内部按布局实现）。返回 true = 该躲。</summary>
@@ -573,7 +598,14 @@ float4 PSMain(VSOut i) : SV_Target
         _stackDodged = dodge;
         if (dodge) RaiseTop();   // 让开之前先抬到最上：等它滑回来时必须压在应用窗口上面、并且点得到
         _wake.Set();
+        RunLog.AppendFly($"stage: stack dodge {(dodge ? "on" : "off")} (covered={_covered})");
     }
+
+    /// <summary>
+    /// 这段时间内不把"左键按下"当成拖拽（毫秒）。点了卡片之后整列要重新落位，
+    /// 指针下面那张卡在动，"按下时不在卡片上"就不再成立 —— 不按住的话点一下就会误判成拖窗口。
+    /// </summary>
+    public void HoldDodge(int ms) => _dodgeHoldUntil = _clock.ElapsedMilliseconds + Math.Max(0, ms);
 
     /// <summary>把背景层抬到 TOPMOST（缩略图要盖在用户拖过来的窗口上面，并且吃点击）。</summary>
     private void RaiseTop()
@@ -635,28 +667,45 @@ float4 PSMain(VSOut i) : SV_Target
 
     /// <summary>
     /// 悬停卡片展开时把上下相邻的卡片推开：离得越近推得越多，量跟着展开程度连续变化。
-    /// 只做当帧偏移（不弹簧），卡片的弹簧本身就带着平滑。
+    /// 这里只算"该被推多少"（目标值），实际偏移由弹簧追 —— 目标值突变时（比如点下卡片、
+    /// 悬停那张变成飞行代理，hover 一帧内消失）邻卡是滑回去的，不是一帧弹回去。
     /// </summary>
-    private void ComputeHoverPush()
+    private void ComputeHoverPush(double dt)
     {
         QuadRt? hover = null;
         foreach (var rt in _rts.Values)
             if (!rt.Above && rt.HitTest && rt.Id == _hoverId && rt.Expand > 1.001) { hover = rt; break; }
-        if (hover == null)
+
+        double k = 0, need = 0, range = 1, hy = 0;
+        if (hover != null)
         {
-            foreach (var rt in _rts.Values) rt.PushY = 0;
-            return;
+            k = Math.Clamp((hover.Expand - 1) / (HoverExpand - 1), 0, 1);   // 展开程度 0..1
+            need = Math.Max(0, hover.H * (HoverExpand - 1) / 2 - 8) + 4;     // 需要让出的高度
+            range = hover.H * (HoverExpand - 1) * 2 + 160;                   // 只推这个范围内的邻卡
+            hy = hover.Y + hover.H / 2;
         }
-        var k = Math.Clamp((hover.Expand - 1) / (HoverExpand - 1), 0, 1);   // 展开程度 0..1
-        var need = Math.Max(0, hover.H * (HoverExpand - 1) / 2 - 8) + 4;     // 需要让出的高度
-        var range = hover.H * (HoverExpand - 1) * 2 + 160;                   // 只推这个范围内的邻卡
+
         foreach (var rt in _rts.Values)
         {
-            if (ReferenceEquals(rt, hover) || rt.Above || !rt.HitTest) { rt.PushY = 0; continue; }
-            var dyc = (rt.Y + rt.H / 2) - (hover.Y + hover.H / 2);
-            if (dyc == 0) { rt.PushY = 0; continue; }
-            var fall = Math.Clamp(1 - Math.Abs(dyc) / Math.Max(1, range), 0, 1);
-            rt.PushY = Math.Sign(dyc) * need * k * fall;
+            double target = 0;
+            if (hover != null && !ReferenceEquals(rt, hover) && !rt.Above && rt.HitTest)
+            {
+                var dyc = (rt.Y + rt.H / 2) - hy;
+                if (dyc != 0)
+                {
+                    var fall = Math.Clamp(1 - Math.Abs(dyc) / Math.Max(1, range), 0, 1);
+                    target = Math.Sign(dyc) * need * k * fall;
+                }
+            }
+            rt.PushTarget = target;
+            StepSpring(ref rt.PushY, ref rt.VPushY, target, OmegaMove, dt);
+            if (Math.Abs(rt.PushY - target) > 0.3 || Math.Abs(rt.VPushY) > 2)
+            {
+                // 推挤还在动：算"没收敛"，否则渲染线程判定整场静止直接睡过去，邻卡会卡在半路
+                rt.Animating = true;
+                if (rt.Above) _fly.Animating = true; else _back.Animating = true;
+            }
+            else { rt.PushY = target; rt.VPushY = 0; }
         }
     }
 
@@ -802,6 +851,20 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    /// <summary>当前所有纹理占的显存（估算字节，含 mip）：调度器用它控制高清代理纹理的总量。</summary>
+    public long TextureBytes
+    {
+        get
+        {
+            lock (_gpuLock)
+            {
+                long n = 0;
+                foreach (var t in _textures.Values) n += t.Bytes;
+                return n;
+            }
+        }
+    }
+
     /// <summary>上传/替换一张纹理。同 key 重复上传 = 换内容。可以在后台线程调用（内部有 _gpuLock）。</summary>
     public void UploadTexture(int key, BitmapSource source, bool mips = true)
     {
@@ -844,7 +907,9 @@ float4 PSMain(VSOut i) : SV_Target
                 finally { pinned.Free(); }
                 var srv = _device.CreateShaderResourceView(tex);
                 if (mips) _context.GenerateMips(srv);
-                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h };
+                // 带 mip 的纹理约占 4/3：用来给调度器算"高清纹理还能不能再抓"
+                var bytes = (long)w * h * 4 * (mips ? 4 : 3) / 3;
+                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = bytes };
             }
             _back.Dirty = true;
             _fly.Dirty = true;
@@ -1073,7 +1138,7 @@ float4 PSMain(VSOut i) : SV_Target
         }
 
         // 悬停展开时把上下相邻的卡片推开（中心距离越近推得越多，跟着展开程度连续变化）
-        ComputeHoverPush();
+        ComputeHoverPush(dt);
 
         // 避让判定（12-06 用户要求）：
         //   · 有应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）→ 整列让开；
@@ -1082,8 +1147,13 @@ float4 PSMain(VSOut i) : SV_Target
         //   · 鼠标移走、界面挪开不压列了 → 恢复原位。
         try
         {
-            var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
             var near = _havePt && _nearStack != null && _nearStack(_lastPt.X, _lastPt.Y);
+            // 指针压在卡片上按左键 = 在点卡片（切换），不是拖着窗口经过 —— 不算拖拽。
+            // 以前只看左键状态：点一下卡片，按下的那几十毫秒整列被判定成"拖窗口靠近列"，
+            // 滑出屏幕再滑回来（ω22 的弹簧按 100ms 就滑出约 1500px）—— 用户看到的"缩略图消失一下"。
+            var overCard = _havePt && HitCard(_lastPt.X, _lastPt.Y) != 0;
+            var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0 &&
+                           !overCard && ms >= _dodgeHoldUntil;
             var hover = near && !dragging;
             var wantDodge = (_covered || (dragging && near)) && !hover;
             if (wantDodge != _stackDodged) ApplyDodge(wantDodge);
@@ -1150,6 +1220,9 @@ float4 PSMain(VSOut i) : SV_Target
                 // 新建的代理：有 FromTilt 就从起始角度翻过来，没有就直接落在目标角度上
                 rt.Tilt = q.HasFromTilt ? q.FromTilt : q.Tilt;
                 rt.VTilt = 0;
+                // 被点中的卡起飞时还带着悬停放大：展开量从 FromExpand 收到 1（渲染循环里弹簧追）
+                rt.Expand = q.FromExpand > 1 ? q.FromExpand : 1;
+                rt.VExpand = 0;
                 rt.Omega = q.Omega > 0 ? q.Omega : OmegaMove;
                 _rts[q.Id] = rt;
             }
@@ -1185,6 +1258,7 @@ float4 PSMain(VSOut i) : SV_Target
                 rt.StagedAt = -1;
             }
             rt.RadiusPx = q.RadiusPx;
+            rt.RadiusEndPx = q.RadiusEndPx;
             rt.ShadowPx = q.ShadowPx;
             rt.ShadowAlpha = q.ShadowAlpha;
             rt.Z = q.Z;
@@ -1247,8 +1321,13 @@ float4 PSMain(VSOut i) : SV_Target
             var look = Math.Clamp(dTilt, 0, 1);
             var sa = rt.ShadowAlpha * (0.58 + 0.42 * look) * (rt.Expand > 1.001 ? 1.5 : 1);
             var sp = rt.ShadowPx * (0.60 + 0.40 * look) * (rt.Expand > 1.001 ? 1.3 : 1);
+            // 圆角跟着透视一起收敛：卡片列里是 10dip 圆角，正对屏幕（= 这一张正盖着舞台上的真窗口）时
+            // 收敛成真窗口自己的圆角（Win10 直角 / Win11 系统圆角），撤代理时四角不跳。
+            var radius = rt.RadiusEndPx >= 0
+                ? rt.RadiusEndPx + (rt.RadiusPx - rt.RadiusEndPx) * look
+                : rt.RadiusPx;
             var xf = MakeTilt(dr, dTilt);
-            PushQuad(t, rt.TexKey, dr.Width, dr.Height, rt.RadiusPx, sp, sa, rt.Alpha, false, xf);
+            PushQuad(t, rt.TexKey, dr.Width, dr.Height, radius, sp, sa, rt.Alpha, false, xf);
 
             // 应用角标：挂在卡片靠外下角。用卡片同一个透视变换画 ——
             // 以前角标是正对着画的（tilt=0），卡片一斜角标就悬空、和卡片边缘对不上。

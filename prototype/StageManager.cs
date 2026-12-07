@@ -107,19 +107,37 @@ internal sealed class StageManager : IDisposable
     // 用户反馈："点切换其中一个窗口，其他窗口会往后退一下，整个屏幕会有点晃"。
     // 根因不是某一段动画不好，而是点下去那一瞬间"所有东西同时动"：两组代理在飞，
     // 卡片列还在按新组合重新居中/重排 —— 整屏一起位移就读成"晃"。
-    // 现在：飞行的代理先走，静态卡晚一拍、按列里的顺序（从上到下）用更软的弹簧落位。
+    // 12-06o 的做法是"飞行的代理先走，静态卡晚一拍、按列里的顺序用更软的弹簧落位"。
+    // 12-07 用户实测仍反馈"往后退一下 / 整屏晃"：延迟 + 逐张错开实际是"整列先僵住、
+    // 再一张张短促抽动"。改成整列同时起步、同一条软弹簧：读成一次平滑的让位。
 
-    /// <summary>卡片列重排用的弹簧角频率（46 ≈ 200ms，32 ≈ 300ms）：比飞行慢一档，才是"让位"。</summary>
-    private const double StripReflowOmega = 32;
-    /// <summary>静态卡重排的起手延迟（毫秒）：先让代理飞起来，眼睛跟上去了再动列。</summary>
-    private const double StripReflowDelayMs = 90;
-    /// <summary>相邻两张卡的起手间隔（毫秒）：整列从上往下一张张落位。</summary>
-    private const double StripReflowStaggerMs = 18;
+    /// <summary>卡片列重排用的弹簧角频率（46 ≈ 200ms，30 ≈ 300ms）：比飞行慢一档，整列是"沉"过去不是"抽"过去。</summary>
+    private const double StripReflowOmega = 30;
+    /// <summary>静态卡重排的起手延迟（毫秒）。0 = 与代理同帧起步，不再先僵住 90ms。</summary>
+    private const double StripReflowDelayMs = 0;
+    /// <summary>相邻两张卡的起手间隔（毫秒）。0 = 整列一起动，不再一张张抽。</summary>
+    private const double StripReflowStaggerMs = 0;
+    /// <summary>舞台上让位的真窗口自己滑过去要多久（毫秒）。</summary>
+    private const int SlideMs = 180;
+    /// <summary>等让位窗口滑完的上限（毫秒）：超了就直接摆到位（无响应窗口的 SetWindowPos 会卡系统超时）。</summary>
+    private const int SlideWaitMs = 500;
     /// <summary>
     /// 揭示真窗口时代理退场的淡出时长（毫秒）。以前 150ms：那一整段是"缩略图"和"真窗口"
     /// 两张画面在叠着溶，用户能直接看出来；压到 90ms 就只读成"清晰了一下"。
     /// </summary>
     private const double RevealFadeMs = 90;
+    /// <summary>
+    /// 高清代理纹理的显存预算（字节）：超过就退回 960px 卡片尺寸，多窗口的机器显存不会无限涨。
+    /// 2560×1440 的窗口约 19.6MB，200MB 大约够 10 扇大窗口。
+    /// </summary>
+    private const long ProxyBudgetBytes = 200L * 1024 * 1024;
+    /// <summary>
+    /// 舞台代理到位（正对屏幕、盖住真窗口）时的圆角（物理像素）。
+    /// Win10 的窗口是直角；Win11（Build 22000 起）系统圆角取 8px —— 官方文档只给枚举不给像素值，
+    /// 8 是常见测量值，Win11 上未实测（见 CHANGELOG 12-07c）。
+    /// </summary>
+    private readonly double _stageRadiusPx =
+        Environment.OSVersion.Version.Build >= 22000 ? 8 : 0;
     /// <summary>上次重算"缩略图列有没有被界面压住"的时刻（鼠标钩子里节流用）。</summary>
     private long _coverAt;
 
@@ -574,7 +592,8 @@ internal sealed class StageManager : IDisposable
         try
         {
             var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
-            if (dragging && _layout.PointerNearStack(x, y))
+            // 指针在卡片上按左键 = 点卡片，不是拖窗口（见 StageLayer 的避让判定）
+            if (dragging && _layout.PointerNearStack(x, y) && _layer.HitCardId(x, y) == 0)
                 _layer.BeginDodge();                     // 拖着窗口靠近缩略图列：整列提前让开
             // 拖动中窗口矩形一直在变：节流重算"有没有界面压在列上"，让位判定跟得上（钩子线程，只发信号）
             var now = _clock.ElapsedMilliseconds;
@@ -845,7 +864,7 @@ internal sealed class StageManager : IDisposable
         try
         {
             // 1) 趁窗口还在屏幕上，抓一张最新画面（滑走的代理用它，比开台前时抓的那张新）
-            await CaptureAsync(new List<Win> { w });
+            await CaptureAsync(new List<Win> { w }, hiRes: true);
             if (epoch != _epoch) return;
 
             // 2) 改标记、算新槽位，代理从窗口原位出发滑进列里
@@ -945,6 +964,8 @@ internal sealed class StageManager : IDisposable
         // 不再用静态槽位——悬停展开后卡片的可视边比槽位大一圈，静态判定会点空。
         var id = _layer?.HitCardId(x, y) ?? 0;
         if (id == 0) return;
+        // 点了卡片：接下来整列要重新落位，这段时间别把还按着的左键当成"拖窗口靠近列"
+        _layer?.HoldDodge(450);
         var win = _wins.Values.FirstOrDefault(w => w.StackQuadId == id);
         if (win == null) return;
         if (_busy || _mode != Mode.Idle) { _pendingGroupId = win.GroupId; return; }
@@ -1019,10 +1040,12 @@ internal sealed class StageManager : IDisposable
     /// 以前跑在 UI 线程上，渲染线程（DrawLayer）要同一把锁 —— 两边互相等，
     /// 表现就是"界面卡住不动 + 动画先顿一下"。
     /// </summary>
-    private async Task CaptureAsync(List<Win> wins)
+    private async Task CaptureAsync(List<Win> wins, bool hiRes = false)
     {
         if (_layer == null || wins.Count == 0) return;
         var layer = _layer;
+        // 高清纹理只在显存预算内抓：超了就退回卡片尺寸（960）
+        var hi = hiRes && layer.TextureBytes < ProxyBudgetBytes;
         // 并行抓：多窗口时逐个 DWM 抓图会线性叠加（实测每个 30~80ms），合成一次 ~60ms 省掉这段延迟
         var shots = new (Win W, BitmapSource? Shot, WRect? Rect)[wins.Count];
         await Task.Run(() => Parallel.For(0, wins.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
@@ -1030,9 +1053,13 @@ internal sealed class StageManager : IDisposable
             var w = wins[i];
             try
             {
-                var s = RunningApps.CaptureViaDwm(w.Hwnd, 960);
+                var rect = RunningApps.VisibleRectPx(w.Hwnd);
+                // 高清：按这扇窗口实际显示的宽度抓（封顶 2560）—— 代理放大到舞台尺寸时就是 1:1。
+                // 卡片列里的卡只有 ~300px 宽、用的是 mip，大纹理缩小显示反而更干净。
+                var width = hi ? (int)Math.Clamp(rect?.Width ?? w.SizePx.Width, 960, 2560) : 960;
+                var s = RunningApps.CaptureViaDwm(w.Hwnd, width);
                 if (s != null && RunningApps.IsUnusableShot(s)) s = null;
-                shots[i] = (w, s, RunningApps.VisibleRectPx(w.Hwnd));
+                shots[i] = (w, s, rect);
             }
             catch { shots[i] = (w, null, null); }
         }));
@@ -1107,7 +1134,7 @@ internal sealed class StageManager : IDisposable
         }
         var toStack = _wins.Values.Where(w => !w.InStack).ToList();
         var active = prefer != default ? toStage.FindIndex(w => w.Hwnd == prefer) : -1;
-        await TransitionAsync(toStack, toStage, activeIndex: active);
+        await TransitionAsync(toStack, toStage, activeIndex: active, clicked: prefer);
         // 切过去之后把组里的主窗口带前台：macOS 点缩略图 = 这组变成"正在用"的那组
         ActivateTop(g, active >= 0 ? toStage[active] : null);
     }
@@ -1155,7 +1182,7 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     private async Task TransitionAsync(List<Win> toStack, List<Win> toStage,
         Dictionary<Win, WRect>? fromOverride = null, bool skipCapture = false,
-        double delayMs = 0, int epoch = -1, int activeIndex = -1)
+        double delayMs = 0, int epoch = -1, int activeIndex = -1, IntPtr clicked = default)
     {
         if (_layer == null || _mode == Mode.Switching) return;
         if (toStack.Count == 0 && toStage.Count == 0) return;
@@ -1221,6 +1248,27 @@ internal sealed class StageManager : IDisposable
             foreach (var w in toStage) w.InStack = false;
             var newSlots = ComputeSlots();
 
+            // 3b) 已经在舞台上的同组窗口：活动窗口换了（点的是同组另一张卡 / 新窗口并进这一组），
+            //     它的舞台矩形就要变（居中独占 ↔ 压后面露边）。以前是第 7 步裸 SetWindowPos 一步跳过去 ——
+            //     用户说的"点一下，其它窗口往后退一下"就是这一下。现在让真窗口自己逐帧滑过去：
+            //     它一直在屏幕上、内容是实时的，不需要代理遮，也没有"代理换真窗口"的交接。
+            //     开启路径（fromOverride）不走这条：那里的入场代理 + 撤到屏幕外已经处理好了。
+            var shifting = new List<(Win W, WRect From, WRect To)>();
+            if (fromOverride == null)
+            {
+                for (var i = 0; i < toStage.Count; i++)
+                {
+                    var w = toStage[i];
+                    if (w.Fresh || w.Parked || Native.IsIconic(w.Hwnd)) continue;
+                    if (oldSlots.ContainsKey(w)) continue;     // 在卡片列里的：走入场代理
+                    var to = i < stageRects.Count ? stageRects[i] : w.RectPx;
+                    if (Math.Abs(to.Left - w.RectPx.Left) < 2 && Math.Abs(to.Top - w.RectPx.Top) < 2 &&
+                        Math.Abs(to.Width - w.RectPx.Width) < 2 && Math.Abs(to.Height - w.RectPx.Height) < 2) continue;
+                    shifting.Add((w, w.RectPx, to));
+                }
+            }
+            var sliding = new HashSet<Win>(shifting.Select(s => s.W));
+
             // 4) 一次提交：Back 只画"没在动"的卡片；Above 画两组正在滑的代理。
             //    静态卡（留在列里的那些）这时候不跟着重排：它们的槽位马上会变（整列要重新居中），
             //    跟着一起动就是"点一下，整屏都在抖"。这里让它们原地等一拍（MoveDelayMs），
@@ -1262,11 +1310,16 @@ internal sealed class StageManager : IDisposable
                 }
                 var fromOldSlot = oldSlots.ContainsKey(w);
                 var to = i < stageRects.Count ? stageRects[i] : w.RectPx;
+                // 用户点的就是这一张：它此刻还是"悬停放大"的样子，代理从放大后的矩形起飞、
+                // 飞行途中收到原尺寸 —— 从原尺寸起飞的话，点下去那一下这张卡会先"缩一下"。
+                var picked = clicked != IntPtr.Zero && w.Hwnd == clicked && fromOldSlot;
+                if (picked) from = StageLayout.ScaleAbout(from, StageLayer.HoverExpand);
                 entering.Add((w, to));
                 // omega 58 ≈ ~170ms 收敛；NeedEnter = 到位即报 EnterDone，第 6 步不等旧组尾巴
                 scene.Above.Add(MakeQuad(w, w.AboveQuadId, from, to,
                     delayMs + enterLead, alpha: 1, hitTest: false, above: true,
-                    tilt: 0, fromTilt: fromOldSlot ? 1 : 0, omega: 58, needEnter: true));
+                    tilt: 0, fromTilt: fromOldSlot ? 1 : 0, omega: 58, needEnter: true,
+                    fromExpand: picked ? StageLayer.HoverExpand : 1));
             }
 
             layer.Show(true, scene.Above.Count > 0);     // 先显示再提交：渲染线程处理新场景时过渡层必须已经可见
@@ -1298,6 +1351,12 @@ internal sealed class StageManager : IDisposable
             tPark = _clock.ElapsedMilliseconds - _switchAt - tMark;
             tMark = _clock.ElapsedMilliseconds - _switchAt;
 
+            // 5b) 舞台上让位的窗口现在开始自己滑（与飞行代理同一时刻起步）。
+            //     放后台线程：窗口无响应时 SetWindowPos 会卡住系统超时，不能占着 UI 线程。
+            var slides = new List<Task>();
+            foreach (var (w, from, to) in shifting)
+                slides.Add(Task.Run(() => SlideWindowTo(w, from, to, SlideMs)));
+
             // 6) 只等入场代理到位（卡片列→舞台那一段）。旧组滑进卡片列的尾巴不等了：
             //    视线焦点已经在舞台上，列那边的尾巴收没收完根本看不出来 —— 12-06f 之前
             //    这里等全场收敛（settle 实测 335~470ms），是"过程感明显"的最大一段。
@@ -1314,6 +1373,7 @@ internal sealed class StageManager : IDisposable
             for (var i = 0; i < toStage.Count; i++)
             {
                 var w = toStage[i];
+                if (sliding.Contains(w)) continue;     // 正在自己滑过去（5b），不在这里一步跳到位
                 var to = i < stageRects.Count ? stageRects[i] : w.RectPx;
                 try { RestoreWindowTo(w, to); }
                 catch { /* 单个窗口失败不影响其它 */ }
@@ -1333,13 +1393,27 @@ internal sealed class StageManager : IDisposable
             //       实现早被删了（WaitPaintedAsync 一直是死代码）。只等"从缩略图里展开"的那些，
             //       已经在舞台上的同组窗口一直是画着的，不用等。
             var painted = WaitPaintedAsync(
-                entering.Select(e => e.W.Hwnd).Where(h => !Native.IsIconic(h)).ToList(), 150, 230);
+                entering.Where(e => !Native.IsIconic(e.W.Hwnd)).ToList(), 150, 230);
             //     换层只等过渡层（飞行代理）落定：卡片列的重新落位比飞行慢一档，
             //     但它在背景层，晚一点落完不会被换层切断 —— 等它只会让代理多盖住真窗口 100ms+。
             //     入场代理 step 6 已经等过了，这里要等的只有"滑进卡片列"的那批。
             if (toStack.Count > 0) await WaitAboveIdleAsync(layer, 320);
             await painted;
             if (epoch != _epoch) return;
+
+            // 7b) 让位窗口滑完没：没按时滑完（无响应窗口）就直接摆到位，状态记账统一在这里收口。
+            if (slides.Count > 0)
+            {
+                await Task.WhenAny(Task.WhenAll(slides), Task.Delay(SlideWaitMs));
+                await Task.Run(() =>
+                {
+                    foreach (var (w, _, to) in shifting)
+                    {
+                        try { RestoreWindowTo(w, to); }
+                        catch { /* 单个窗口失败不影响其它 */ }
+                    }
+                });
+            }
 
             // 8) 两阶段换层：
             //    8a) 背景层开始画 toStack 的静态卡片，过渡层的代理原地留着（已收敛，不会动），
@@ -1374,12 +1448,19 @@ internal sealed class StageManager : IDisposable
             foreach (var w in _wins.Values) w.Fresh = false;
 
             // 交接收尾后补抓卡片纹理（12-06k）：动画已结束，上传不再和飞行帧抢 GPU 锁。
+            // entering 的窗口也补抓一次：揭示时换上的是舞台尺寸的高清纹理（盖住真窗口那一下用），
+            // 收尾后换回卡片尺寸，显存回到平时的水平。
+            if (recapture != null)
+            {
+                foreach (var w in entering.Select(e => e.W))
+                    if (!recapture.Contains(w)) recapture.Add(w);
+            }
             if (recapture is { Count: > 0 })
-                _ = Task.Run(async () => { try { await CaptureAsync(recapture); } catch { } });
+                _ = Task.Run(async () => { try { await CaptureAsync(recapture, hiRes: true); } catch { } });
 
             _mode = Mode.Idle;
             RunLog.AppendFly($"stage: transition done toStack={toStack.Count} toStage={toStage.Count} " +
-                             $"enter={entering.Count} cost={_clock.ElapsedMilliseconds - _switchAt}ms " +
+                             $"enter={entering.Count} shift={shifting.Count} cost={_clock.ElapsedMilliseconds - _switchAt}ms " +
                              $"capture={tCapture} park={tPark} settle={tSettle} paint={tPaint} " +
                              $"tail={_clock.ElapsedMilliseconds - _switchAt - tMark}");
             _onChanged?.Invoke();
@@ -1445,36 +1526,94 @@ internal sealed class StageManager : IDisposable
         finally { layer.EnterDone -= h; }
     }
 
-    /// <summary>等这批真窗口画好内容：连续两次（间隔 40ms）DWM 抓图都"有内容"就算画好。</summary>
-    private async Task WaitPaintedAsync(List<IntPtr> hwnds, int maxMs, int hardMs)
+    /// <summary>
+    /// 等这批真窗口画好内容，并在代理淡出前把代理纹理换成"此刻的真窗口"（12-07）。
+    ///
+    /// 12-07 第一版把"判定画好"和"抓高清图"合成一步（判定直接抓舞台宽度的图），
+    /// 实测 5 次切换全部 `paint-wait timeout`：2560px 的图抓一次 + 抽样判定就要 100ms 以上，
+    /// 150ms 预算里做不完两次 —— 重抓一次都没成功。改回小图判定（192px），大图只在临淡出前抓一次。
+    /// </summary>
+    private async Task WaitPaintedAsync(List<(Win W, WRect To)> targets, int maxMs, int hardMs)
     {
-        if (hwnds.Count == 0) return;
+        if (targets.Count == 0) return;
+        var layer = _layer;
+        if (layer == null) return;
         var sw = Stopwatch.StartNew();
-        var ok = await Task.Run(() =>
+        var painted = await Task.Run(() =>
         {
-            var good = 0;
             while (sw.ElapsedMilliseconds < maxMs)
             {
                 var all = true;
-                foreach (var h in hwnds)
+                foreach (var (w, _) in targets)
                 {
-                    if (Native.IsIconic(h)) { all = false; break; }
-                    var s = RunningApps.CaptureViaDwm(h, 192);
+                    if (Native.IsIconic(w.Hwnd)) { all = false; break; }
+                    var s = RunningApps.CaptureViaDwm(w.Hwnd, 192);
                     if (s == null || RunningApps.IsUnusableShot(s)) { all = false; break; }
                 }
-                if (all) { if (++good >= 2) return true; }
-                else good = 0;
-                Thread.Sleep(40);
+                if (all) return true;
+                Thread.Sleep(30);
             }
             return false;
         });
-        if (!ok)
+        if (!painted)
         {
             // 没等到：再顶一会儿才撤代理（探针实测慢重绘的应用最多黑 284ms）
             RunLog.AppendFly($"stage: paint-wait timeout after {sw.ElapsedMilliseconds}ms, holding proxy");
             var rest = hardMs - (int)sw.ElapsedMilliseconds;
             if (rest > 0) await Task.Delay(Math.Min(rest, 260));
         }
+        // 临淡出前：按舞台宽度抓一张当前画面顶替代理纹理（抓到有内容才换）
+        await RefreshProxyAsync(targets, painted ? "painted" : "after-hold");
+    }
+
+    /// <summary>
+    /// 按舞台宽度抓这批窗口的当前画面，顶替代理原来那张入列快照。
+    /// 代理淡出时显示的已经是真窗口当前的内容和分辨率，"缩略图换真窗口"那一下
+    /// 就只剩极短的清晰度变化，不再是两张不同的画面在交叠。
+    /// 抓不到有内容的图（窗口还没重绘完 / 已最小化）就保持旧纹理。
+    /// </summary>
+    private async Task RefreshProxyAsync(List<(Win W, WRect To)> targets, string when)
+    {
+        var layer = _layer;
+        if (layer == null) return;
+        // 显存预算：超了就不按舞台宽度抓（退回 960），代理会略糊一点但显存不涨
+        var hi = layer.TextureBytes < ProxyBudgetBytes;
+        var sw = Stopwatch.StartNew();
+        List<(Win W, BitmapSource Shot)>? shots = null;
+        try
+        {
+            shots = await Task.Run(() =>
+            {
+                var list = new List<(Win W, BitmapSource Shot)>();
+                foreach (var (w, to) in targets)
+                {
+                    try
+                    {
+                        if (Native.IsIconic(w.Hwnd)) continue;
+                        // 抓图宽度 = 这扇窗口在舞台上的显示宽度：代理放大到舞台尺寸时就是 1:1
+                        var s = RunningApps.CaptureViaDwm(w.Hwnd,
+                            hi ? (int)Math.Clamp(to.Width, 960, 2560) : 960);
+                        if (s == null || RunningApps.IsUnusableShot(s)) continue;
+                        list.Add((w, s));
+                    }
+                    catch { /* 单扇抓不到不影响其它 */ }
+                }
+                return list;
+            });
+            if (shots.Count > 0)
+                await Task.Run(() =>
+                {
+                    foreach (var (w, shot) in shots)
+                    {
+                        try { if (w.TexKey != 0) layer.UploadTexture(w.TexKey, shot); }
+                        catch { /* 单张上传失败：代理还是旧纹理 */ }
+                    }
+                });
+        }
+        catch { shots = null; }
+        RunLog.AppendFly(shots is { Count: > 0 }
+            ? $"stage: proxy refreshed to live window x{shots.Count} ({when}) hi={hi} in {sw.ElapsedMilliseconds}ms"
+            : $"stage: proxy refresh skipped ({when}) hi={hi} in {sw.ElapsedMilliseconds}ms");
     }
 
     /// <summary>交接卡死的兜底：按标记把窗口状态摆正，图层恢复成静态。</summary>
@@ -1548,6 +1687,7 @@ internal sealed class StageManager : IDisposable
                 X = r.Left, Y = r.Top, W = r.Width, H = r.Height,
                 Alpha = 1, FromAlpha = 1,
                 RadiusPx = 10 * _layout.Dpi,
+                RadiusEndPx = -1,             // 静态卡始终是侧身卡片圆角，不收敛
                 ShadowPx = 20 * _layout.Dpi,
                 ShadowAlpha = 0.34,
                 Z = hovered ? 10000 : z++,
@@ -1574,7 +1714,7 @@ internal sealed class StageManager : IDisposable
     /// 12-06 用户反馈"切换动画带上图标，动画一完图标突然消失会闪一下"——代理撤掉时角标跟着消失就是那个闪。</summary>
     private StageQuad MakeQuad(Win w, int id, WRect from, WRect to, double delayMs,
         double alpha, bool hitTest, bool above, double tilt = 0, double fromTilt = 0, double omega = 0,
-        bool needEnter = false, double alphaMs = 0)
+        bool needEnter = false, double alphaMs = 0, double fromExpand = 1)
     {
         return new StageQuad
         {
@@ -1590,8 +1730,11 @@ internal sealed class StageManager : IDisposable
             Tilt = tilt,
             HasFromTilt = true,
             FromTilt = fromTilt,
+            FromExpand = fromExpand,
             Omega = omega,
             RadiusPx = 10 * _layout.Dpi,
+            // 到位正对屏幕（tilt 0）时圆角收敛成真窗口自己的圆角；进卡片列（tilt 1）保持 10dip
+            RadiusEndPx = tilt == 0 ? _stageRadiusPx : -1,
             ShadowPx = 20 * _layout.Dpi,
             ShadowAlpha = 0.34,
             Z = 0,
@@ -1656,14 +1799,14 @@ internal sealed class StageManager : IDisposable
     }
 
     /// <summary>
-    /// "想让它可见的那块矩形" → SetWindowPos 该传的窗口矩形。
+    /// 这扇窗口"肉眼可见的矩形"比它的窗口矩形往里收了多少（左/上/右/下，物理像素）。
     ///
     /// Win10/11 的窗口矩形比肉眼可见的那圈多出左/右/下各约 8px 的缩放热区（完全透明）。
     /// 以前直接按可见矩形摆：真窗口的可见部分比代理小一圈、还往里偏几个像素 ——
     /// 代理一淡出就"缩一下/挪一下"，正是"缩略图换真窗口那一下看得出来"。
-    /// 边框厚度按这扇窗口自己的（窗口矩形 - 可见矩形）量，量不出来（停车矩形/异常值）就原样使用。
+    /// 量不出来（停车矩形/异常值）就当 0。
     /// </summary>
-    private static (int X, int Y, int W, int H) WindowRectFor(IntPtr hwnd, WRect visible)
+    private static (double L, double T, double R, double B) MeasureFrame(IntPtr hwnd)
     {
         double l = 0, t = 0, r = 0, b = 0;
         try
@@ -1682,8 +1825,46 @@ internal sealed class StageManager : IDisposable
             }
         }
         catch { l = t = r = b = 0; }
+        return (l, t, r, b);
+    }
+
+    /// <summary>"想让它可见的那块矩形" → SetWindowPos 该传的窗口矩形（按这扇窗口自己的边框换算）。</summary>
+    private static (int X, int Y, int W, int H) WindowRectFor(IntPtr hwnd, WRect visible)
+    {
+        var (l, t, r, b) = MeasureFrame(hwnd);
         return ((int)Math.Round(visible.Left - l), (int)Math.Round(visible.Top - t),
                 (int)Math.Round(visible.Width + l + r), (int)Math.Round(visible.Height + t + b));
+    }
+
+    /// <summary>
+    /// 真窗口自己从 from 滑到 to（逐帧 SetWindowPos，ease-out，12-07）。
+    ///
+    /// 用在"舞台上让位的窗口"上：它一直在屏幕上、内容是实时的，
+    /// 比"盖一张代理滑过去再撤"少一次交接，也不会闪回入列时的旧快照。
+    /// 终点由调用方 RestoreWindowTo 精确摆一次并记账；这里只管过程。
+    /// </summary>
+    private static void SlideWindowTo(Win w, WRect from, WRect to, int durationMs)
+    {
+        try
+        {
+            DisableTransitions(w.Hwnd);
+            var (l, t, r, b) = MeasureFrame(w.Hwnd);
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                var u = sw.Elapsed.TotalMilliseconds / Math.Max(1, durationMs);
+                if (u >= 1) break;
+                var e = 1 - (1 - u) * (1 - u);   // ease-out：起步快、收尾慢，和代理的临界阻尼弹簧同一走势
+                Native.SetWindowPos(w.Hwnd, IntPtr.Zero,
+                    (int)Math.Round(from.Left + (to.Left - from.Left) * e - l),
+                    (int)Math.Round(from.Top + (to.Top - from.Top) * e - t),
+                    (int)Math.Round(from.Width + (to.Width - from.Width) * e + l + r),
+                    (int)Math.Round(from.Height + (to.Height - from.Height) * e + t + b),
+                    0x0004 | 0x0010);          // SWP_NOZORDER | SWP_NOACTIVATE
+                Thread.Sleep(12);
+            }
+        }
+        catch { /* 滑不动就交给调用方的兜底摆位 */ }
     }
 
     private static void DisableTransitions(IntPtr hwnd)
