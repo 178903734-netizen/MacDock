@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-07d（台前调度切换黑闪：paint-wait 硬上限耗尽后"黑着淡出"）
+
+> 用户反馈原话：「你查一下这个台前调度切换界面的时候为啥会黑闪一下，分析一下可有办法解决」。
+
+### 根因：真窗口没画完时代理已经淡掉了
+切换收尾（`TransitionAsync` 7a）把真窗口 `RestoreWindowTo` 摆到舞台后，靠 `WaitPaintedAsync`
+（150ms 轮询 + 230ms 硬上限）等它画出第一帧内容，等不到也**照常走完 90ms 淡出**——
+代理变透明时下面还是没画完的黑窗，这一下就是"黑闪"。慢重绘应用（还原中的
+Chromium 系 / 微信）第一帧要 284ms+，预算必然不够。
+实测对照（fly.log）：
+- 10:34:48 一次实锤链条：`paint-wait timeout after 188ms, holding proxy`
+  → `proxy refresh skipped (after-hold)`（DWM 也抓不到可用帧 = 真窗口确实没画完）
+  → 90ms 后淡出 = 黑闪；
+- 全天 `paint-wait timeout` 共 133 行，其中 09:41:30 一次 `after 816ms` ——
+  老硬上限的"干睡补时"也盖不住极端慢的窗口。
+
+### 改动（只动"等真窗口画完"这一段）
+- `StageManager` 新增 `PaintRepollMs = 500`：第一段 150ms 没等到时**不放弃也不干睡**，
+  代理原地盖着继续在后台线程轮询（30ms 一次，上限 +500ms），画完才换高清纹理、才放行淡出；
+  加时也用完才退回旧行为（硬顶一小段后淡出，窗口可能真挂了，不能永远盖着）。
+- 轮询区分失败原因：`RunningApps.LastDwmFailStage == 1`（缩略图根本挂不上，
+  如更高权限窗口）直接判没救不白等；`== 2`（这一帧还没画完）才加时。
+- 整个轮询收在 `Task.Run` 后台线程里：第一版把补等写在 UI 线程上（`Thread.Sleep`
+  会卡 Dock 数百毫秒），已修正。`LastDwmFailStage` 是 `[ThreadStatic]`，
+  改成紧跟 `CaptureViaDwm` 在同一线程读。
+- 日志：旧的 `paint-wait timeout` 行改为 `paint-wait give up after {实际耗时}ms`
+  （只在加时用完、确认没救时出现）；淡出前的 `proxy refreshed (painted)` 照旧。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**
+  （警告全是既有文件的可空性警告，条数与改动前一致）。
+
+### 未验证
+- 手感（黑闪是否消失）只能人眼看；日志能证明的是"淡出前真窗口已画出内容"
+  （`proxy refreshed ... (painted)` 且无 `give up`）。
+- 133 次 timeout 里没有按应用分桶，"微信/Chromium 最慢"是从 CHANGELOG 旧记录
+  （黑帧 284ms、Electron 最小化黑帧）推断的，本轮没逐个应用测。
+- 现象复现依赖"窗口足够慢"：本轮没有稳定复现步骤，若用户再看到黑闪，
+  抓 `paint-wait give up` 那一行前后的日志即可定位是哪种失败。
+
 ## 2026-12-07c（代理纹理分辨率：消除"从模糊变清晰"；兼顾 Win10 / Win11 分发）
 
 > 用户反馈原话：「这个台前调度切换不是有个图片和窗口切换过程么，会有个窗口从模糊变清晰的过程，

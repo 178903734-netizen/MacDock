@@ -127,6 +127,13 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     private const double RevealFadeMs = 90;
     /// <summary>
+    /// paint-wait 第一段预算（150ms）耗尽后的加时轮询（毫秒）。慢重绘应用（还原中的
+    /// Chromium 系 / 微信）画出第一帧要 284ms+：旧版到硬上限就直接进入 90ms 淡出，
+    /// "代理淡掉、下面还是没画完的黑窗"就是切换黑闪（12-07 实测 10:34:48 一次）。
+    /// 加时期间代理原地盖着（画面是旧的但完整），画完才换高清纹理、才让淡出开始。
+    /// </summary>
+    private const int PaintRepollMs = 500;
+    /// <summary>
     /// 高清代理纹理的显存预算（字节）：超过就退回 960px 卡片尺寸，多窗口的机器显存不会无限涨。
     /// 2560×1440 的窗口约 19.6MB，200MB 大约够 10 扇大窗口。
     /// </summary>
@@ -1539,28 +1546,45 @@ internal sealed class StageManager : IDisposable
         var layer = _layer;
         if (layer == null) return;
         var sw = Stopwatch.StartNew();
+        // 整个轮询都在后台线程：以前"没等到"之后的补等写在 UI 线程上，Thread.Sleep 会把 Dock 卡住几百毫秒
+        // （12-06 记过同类教训）。LastDwmFailStage 是 [ThreadStatic]，必须紧跟 CaptureViaDwm 在同一线程读。
         var painted = await Task.Run(() =>
         {
-            while (sw.ElapsedMilliseconds < maxMs)
+            var budget = maxMs;
+            while (true)
             {
                 var all = true;
+                var failStage = 0;
                 foreach (var (w, _) in targets)
                 {
                     if (Native.IsIconic(w.Hwnd)) { all = false; break; }
                     var s = RunningApps.CaptureViaDwm(w.Hwnd, 192);
-                    if (s == null || RunningApps.IsUnusableShot(s)) { all = false; break; }
+                    if (s == null || RunningApps.IsUnusableShot(s))
+                    {
+                        all = false;
+                        // 1 = 缩略图根本挂不上（如更高权限窗口），再试也没用；2 = 这一帧还没画完，值得继续等
+                        failStage = Math.Max(failStage, RunningApps.LastDwmFailStage);
+                        break;
+                    }
                 }
                 if (all) return true;
+                if (failStage == 1) return false;       // 挂不上的等再久也黑，别白等
+                if (sw.ElapsedMilliseconds >= budget)
+                {
+                    // 第一段预算耗尽：不是放弃 —— 代理原地盖着加时轮询，直到真窗口真的画出内容
+                    // （慢重绘应用第一帧要 284ms+；旧版到这里就直接进入 90ms 淡出，
+                    // "代理淡掉、下面还是黑窗"就是切换黑闪的主体，12-07 实测 10:34:48 一次）。
+                    if (budget == maxMs) { budget = maxMs + PaintRepollMs; }
+                    else return false;                   // 加时也用完：真没画出来，交给调用方兜底
+                }
                 Thread.Sleep(30);
             }
-            return false;
         });
         if (!painted)
         {
-            // 没等到：再顶一会儿才撤代理（探针实测慢重绘的应用最多黑 284ms）
-            RunLog.AppendFly($"stage: paint-wait timeout after {sw.ElapsedMilliseconds}ms, holding proxy");
-            var rest = hardMs - (int)sw.ElapsedMilliseconds;
-            if (rest > 0) await Task.Delay(Math.Min(rest, 260));
+            RunLog.AppendFly($"stage: paint-wait give up after {sw.ElapsedMilliseconds}ms, holding proxy");
+            // 加时用完还是黑窗：窗口多半挂了，不能永远盖着 —— 硬顶一小段后照旧淡出
+            await Task.Delay(Math.Min(260, hardMs));
         }
         // 临淡出前：按舞台宽度抓一张当前画面顶替代理纹理（抓到有内容才换）
         await RefreshProxyAsync(targets, painted ? "painted" : "after-hold");
