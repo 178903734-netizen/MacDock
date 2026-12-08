@@ -82,7 +82,7 @@ internal static class VirtualDesktop
 
     // ---------------- cloak 判定 ----------------
 
-    private static bool IsCloaked(IntPtr h) =>
+    public static bool IsCloaked(IntPtr h) =>
         Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0;
 
     /// <summary>最近一次收到"自己的窗口被 cloak"的时刻：这段时间内以 cloak 状态为准（注册表可能还没刷新）。</summary>
@@ -250,6 +250,31 @@ internal static class VirtualDesktop
     {
         if (_selfWindow == IntPtr.Zero) return true;
         return !IsCloaked(_selfWindow);
+    }
+
+    /// <summary>窗口自己的桌面 id（读不到就返回 false，不做"保守当在"的放行）。</summary>
+    public static bool TryGetWindowDesktopId(IntPtr hwnd, out Guid id)
+    {
+        id = Guid.Empty;
+        var m = Manager();
+        if (m == null || hwnd == IntPtr.Zero) return false;
+        try { return m.GetWindowDesktopId(hwnd, out id) == 0 && id != Guid.Empty; }
+        catch { return false; }
+    }
+
+    /// <summary>全部虚拟桌面的 id，按屏幕上的左右顺序（注册表 VirtualDesktopIDs）。读不到返回 false。</summary>
+    public static bool TryGetDesktopOrder(out List<Guid> ids)
+    {
+        ids = new List<Guid>();
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops", false);
+            if (key?.GetValue("VirtualDesktopIDs") is not byte[] bytes) return false;
+            for (var i = 0; i + 16 <= bytes.Length; i += 16) ids.Add(new Guid(bytes.AsSpan(i, 16)));
+            return ids.Count > 0;
+        }
+        catch { return false; }
     }
 
     /// <summary>这个窗口需不需要搬：被 cloak 了（在别的桌面），或者桌面 id 和当前不一致。</summary>
@@ -439,6 +464,7 @@ internal static class VirtualDesktop
         if (evt == Native.EVENT_OBJECT_CLOAKED)
         {
             _lastCloakAt = Environment.TickCount64;   // 进入过渡期：这段时间用 cloak 判"是否在当前桌面"
+            Locked(AnyCloaked);                        // 原始信号：台前调度用它抢在系统动画前面盖盖子
             if (mine)
             {
                 Locked(SelfCloaked);
@@ -464,6 +490,13 @@ internal static class VirtualDesktop
 
     /// <summary>Dock/顶栏所在的桌面变了（Dock 全桌面可见时，这个信号来自其它应用的 cloak 事件 + 注册表对比）。</summary>
     public static event Action? DesktopSwitched;
+
+    /// <summary>
+    /// 任何窗口被 DWM cloak 的原始信号（不做去抖、不等注册表确认）：切桌面的第一现场。
+    /// 探针实测新桌面的窗口在遮蔽事件后 10–20ms 就解除遮蔽并按原位置显示，
+    /// 等 DesktopSwitched（去抖 150ms）再动手就来不及盖住中间态了。
+    /// </summary>
+    public static event Action? AnyCloaked;
 
     private static DispatcherTimer? _deskCheckTimer;
     private static Guid _knownDesktopGuid;

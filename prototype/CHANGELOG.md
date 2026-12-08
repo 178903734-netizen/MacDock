@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-08d（切桌面盖子：用切换前的整屏快照盖住系统动画，新布局摆好再滑走淡出）
+
+> 用户反馈原话：「切换缩略图变成另外一个界面缩略图 主界面也变 总是很跳跃 你可有啥好办法」。
+> 原计划是"趁新桌面窗口还遮蔽着先摆好"（方案 A），探针实测后该前提不成立，改为盖子方案。
+
+### 探针实测（`.probe-cloak-20261208/probe.log`、`kin.log`）
+- 新桌面的窗口在旧桌面被遮蔽后 **10–19ms 就解除遮蔽**，并按它们原来的位置画出来 —— 没有"用户看不见"的窗口可以偷摆。
+- 系统切换动画约 **670ms**：旧桌面约 200ms 内滑出；新桌面窗口 0ms 起在原位可见，约 150ms 起从另一侧滑入；往回切方向相反。
+- 按桌面 id 能找到并量到遮蔽中的窗口，`SetWindowPos` 生效且位置保持；但挪动发生在动画里就是一次瞬移。
+- z 序最靠上的窗口，两轮（第一次去 / 回到去过的桌面）都等于切换后的前台窗口。
+
+### 变更
+- `prototype/StageCover.cs`（新增）：后台每 1 秒用 GDI BitBlt 抓一张整屏（双缓冲）。切换瞬间 `TryTake` 交出"切换之前就抓完的那一帧"并暂停抓屏。
+- `prototype/StageManager.cs`：
+  - `OnAnyCloaked` 订阅原始遮蔽信号（不等 Dock 侧 150ms 去抖），确认桌面变了就 `RunCoveredSwitchAsync`；
+  - 盖子先盖上，正在演的交接动画在盖子下面收完（最多等 3 秒，超时撤盖子走原排队刷新，不硬闯）；
+  - `DesktopSwitchCoveredCore`：去过的桌面零重排；没来过的桌面按桌面 id 发现（`DiscoverOnDesktopAsync`）→ 等解除遮蔽 → 抓图（失败再试一次）→ 并行把窗口摆到位；
+  - `ExitCoverAsync`：盖子 + 旧卡片顺着切换方向滑出屏宽 8% 并淡出 260ms；
+  - 舞台组判定：前台窗口不在其中时用 z 序最靠上的那扇；盖子纹理开启时预热（首张上传 189ms → 之后 10–21ms）；
+  - 收尾后复核当前桌面，变了就再来一轮（上限 3 次）。
+- `prototype/StageLayer.cs`：`UploadTextureRaw`（指针直传，不走 WPF 格式转换）、`CurrentScene`、`RaiseFly`、`SetPinnedAbove` / `HoldFly`（盖子期间任何流程换场景 / 收尾都不会把盖子挤掉或把过渡层关掉）。
+- `prototype/VirtualDesktop.cs`：`AnyCloaked` 原始事件、`IsCloaked` 公开、`TryGetWindowDesktopId`、`TryGetDesktopOrder`（读注册表 `VirtualDesktopIDs`，定滑动方向）。
+- `prototype/RunningApps.cs`：`EnumerateOnDesktop(desktopId)`，按桌面 id 枚举、遮蔽中的窗口也收。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**（与改动前一致）。
+- 真机（开发版）：fly.log 11:51 两次切换都盖上盖子 —— `cover texture warmed 3840x2160 in 51ms`、
+  `cover on 3840x2160 tex=10ms copies=4` → `covered dir=1 restored=False groups=2 wins=2`；
+  切回 `tex=21ms copies=1` → `covered dir=-1 restored=True groups=4 wins=4 hold=417ms`（含 340ms 淡出）。
+- 画面：桌面复制（DXGI）在本机只出黑帧（GDI 对照有内容、无锁屏），改用过渡层 backbuffer 临时回读验证（验证后已删除该调试代码）：
+  盖子里是完整的旧桌面（顶栏、Dock 图标都在），旧卡片补画在卡片列位置，退场帧是"滑出 + 变淡"。
+  回读查出并修掉两个问题：盖子期间推场景会把盖子挤掉；盖子区域依赖工作区（会盖住 Dock 条）。
+
+### 代价与已知限制
+- 周期抓屏：整屏 BitBlt 本机实测 78–94ms/次，每秒一次、后台线程，台前调度开着时约占单核 8–9%（`StageCover.IntervalMs` 可调）。
+- 盖子需要快照：开启台前调度后的第一秒内没有快照，切桌面会退回原来的硬切路径。
+- 台前调度正忙超过 3 秒时切桌面：撤盖子走原路径。
+- 盖子在遮蔽事件后约 10–35ms 盖上，之前可能有 1–2 帧新桌面窗口在原位露出。
+- 未验证：最终合成画面的观感（需要用户实际切几次确认）；快速连续切桌面；多显示器。
+
 ## 2026-12-08c（切桌面一次性成型：去掉"缩略图先变、窗口再从缩略图切出来"的两段跳跃）
 
 > 用户反馈原话：「切换是这样子 会有个切换的过程 就是 到那边 缩略图变成本桌面的 然后还有有个桌面窗口从缩略图切出来 会有明显的跳跃现象」。

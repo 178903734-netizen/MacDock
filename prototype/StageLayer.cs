@@ -308,6 +308,7 @@ float4 PSMain(VSOut i) : SV_Target
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
     private StageScene _scene = new();
+    private List<StageQuad>? _pinnedAbove;
     private bool _sceneDirty = true;
 
     private ID3D11Device _device = null!;
@@ -1001,6 +1002,9 @@ float4 PSMain(VSOut i) : SV_Target
     {
         lock (_sceneLock)
         {
+            // 切桌面盖子期间：把钉住的代理（盖子 + 补画的旧卡片）原样加回过渡层，
+            // 别的流程收尾推场景时不会把盖子挤掉
+            if (_pinnedAbove is { Count: > 0 }) scene.Above.AddRange(_pinnedAbove);
             _scene = scene;
             _sceneDirty = true;
             _sceneGen++;
@@ -1008,6 +1012,18 @@ float4 PSMain(VSOut i) : SV_Target
         _back.Dirty = true;
         _fly.Dirty = true;
         _wake.Set();
+    }
+
+    /// <summary>钉住一批过渡层代理：之后每次换场景都把它们原样带上（切桌面盖子用）。传 null 解除。</summary>
+    public void SetPinnedAbove(List<StageQuad>? quads)
+    {
+        lock (_sceneLock) _pinnedAbove = quads;
+    }
+
+    /// <summary>最近一次提交的场景（UI 线程读：切桌面时要把卡片原样补画到盖子上面）。</summary>
+    public StageScene CurrentScene
+    {
+        get { lock (_sceneLock) return _scene; }
     }
 
     /// <summary>
@@ -1114,6 +1130,46 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    /// <summary>
+    /// 直接从一块 32bpp BGRA 内存（行优先、每行 w*4 字节）建纹理，不走 WPF 的格式转换。
+    /// 切桌面的整屏盖子用：4K 下一张约 30MB，FormatConvertedBitmap + CopyPixels 要多拷两遍。
+    /// 内存只在调用期间有效（内部立刻 UpdateSubresource 拷进显存）。
+    /// </summary>
+    public void UploadTextureRaw(int key, IntPtr pixels, int w, int h)
+    {
+        if (_device == null || pixels == IntPtr.Zero || w < 2 || h < 2) return;
+        try
+        {
+            lock (_gpuLock)
+            {
+                DropLocked(key);
+                var tex = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = (uint)w,
+                    Height = (uint)h,
+                    MipLevels = 1u,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.None,
+                });
+                _context.UpdateSubresource(tex, 0, null, pixels, (uint)(w * 4), 0);
+                var srv = _device.CreateShaderResourceView(tex);
+                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = (long)w * h * 4 };
+            }
+            _back.Dirty = true;
+            _fly.Dirty = true;
+            _wake.Set();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"stage: upload raw tex {key} failed {ex.Message}");
+        }
+    }
+
     public void DropTexture(int key)
     {
         lock (_gpuLock) DropLocked(key);
@@ -1145,8 +1201,26 @@ float4 PSMain(VSOut i) : SV_Target
     public void Show(bool back, bool fly)
     {
         ShowLayer(_back, back);
-        ShowLayer(_fly, fly);
+        ShowLayer(_fly, fly || HoldFly);   // 盖子期间过渡层必须一直显示：别的流程收尾别把它关掉
         _wake.Set();          // 刚显示的层要立刻画一帧：渲染线程空闲时是无限等待，得叫醒它
+    }
+
+    /// <summary>切桌面盖子期间为 true：过渡层不许被隐藏（盖子就画在里面）。</summary>
+    public volatile bool HoldFly;
+
+    /// <summary>
+    /// 把过渡层抬到所有 TOPMOST 窗口的最上面（切桌面时盖子要盖住一切，包括别的置顶窗口）。
+    /// 过渡层点击穿透、不抢焦点，抬到最顶上不影响任何操作。
+    /// </summary>
+    public void RaiseFly()
+    {
+        if (_fly.Hwnd == IntPtr.Zero) return;
+        try
+        {
+            Native.SetWindowPos(_fly.Hwnd, new IntPtr(-1), 0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0010);   // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        }
+        catch { /* 抬不动也不影响盖子本身 */ }
     }
 
     private void ShowLayer(LayerTarget t, bool on)

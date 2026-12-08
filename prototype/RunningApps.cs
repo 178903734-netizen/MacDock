@@ -131,9 +131,17 @@ internal static class RunningApps
         return result;
     }
 
-    public static List<AppWindow> Enumerate(params IntPtr[] exclude)
+    public static List<AppWindow> Enumerate(params IntPtr[] exclude) => EnumerateCore(null, exclude);
+
+    /// <summary>
+    /// 指定虚拟桌面上的窗口：按桌面 id 判归属，**被 DWM 遮蔽的窗口也收**。
+    /// 切桌面时用：遮蔽事件一到就能列出目标桌面的窗口，不必等 DWM 解除遮蔽。
+    /// </summary>
+    public static List<AppWindow> EnumerateOnDesktop(Guid desktopId) => EnumerateCore(desktopId, Array.Empty<IntPtr>());
+
+    private static List<AppWindow> EnumerateCore(Guid? desktopId, IntPtr[] exclude)
     {
-        LastDesktopSkipped = 0;
+        if (desktopId == null) LastDesktopSkipped = 0;
         // 只做"绝对不该显示"的排除，其余先收进候选，最后按进程挑主窗口。
         // 以前这里对每个窗口硬过滤（TOOLWINDOW / 标题为空 / 尺寸<160x120），
         // 结果把 Mini-Code Pro 的主窗(1295x729 但带 WS_EX_TOOLWINDOW)、便签日历(56x56、标题空)
@@ -157,15 +165,23 @@ internal static class RunningApps
                 if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
                     clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
 
-                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
-                    && cloaked != 0)
-                    return true;
-
-                // 虚拟桌面：只收"现在这个桌面"上的窗口。别的桌面上开着的应用不该出现在当前 Dock 上
-                // （它们有的不是 cloaked —— 最小化窗口、部分自绘窗口 —— 光靠上面的 cloak 判断挡不住）。
-                if (!VirtualDesktop.IsWindowOnCurrentDesktop(h))
+                if (desktopId == null)
                 {
-                    LastDesktopSkipped++;
+                    if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
+                        && cloaked != 0)
+                        return true;
+
+                    // 虚拟桌面：只收"现在这个桌面"上的窗口。别的桌面上开着的应用不该出现在当前 Dock 上
+                    // （它们有的不是 cloaked —— 最小化窗口、部分自绘窗口 —— 光靠上面的 cloak 判断挡不住）。
+                    if (!VirtualDesktop.IsWindowOnCurrentDesktop(h))
+                    {
+                        LastDesktopSkipped++;
+                        return true;
+                    }
+                }
+                else if (!VirtualDesktop.TryGetWindowDesktopId(h, out var own) || own != desktopId.Value)
+                {
+                    // 指定桌面：只认桌面 id 确实等于目标的（读不到 id 的一律不收，别把别的桌面的窗口搬走）
                     return true;
                 }
 

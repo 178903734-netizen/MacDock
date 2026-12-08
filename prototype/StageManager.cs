@@ -189,6 +189,27 @@ internal sealed class StageManager : IDisposable
 
     private DispatcherTimer? _tick;
 
+    // ---------------- 切桌面盖子（12-08d）----------------
+    /// <summary>后台周期抓屏（切换前备好一帧干净的旧桌面）。</summary>
+    private StageCover? _cover;
+    private volatile bool _coverActive;
+    private volatile bool _switchRunning;
+    /// <summary>盖子 + 补画在盖子上面的旧卡片（退出时一起滑走淡出）。</summary>
+    private List<StageQuad> _coverQuads = new();
+    private const int CoverQuadId = 900_001;
+    private const int CoverTexKey = 900_001;
+    private const int CoverCopyIdOffset = 1_000_000;
+    private const double CoverExitMs = 260;
+    private const double CoverExitOmega = 24;
+    /// <summary>盖子退出时顺着切换方向滑多远（占屏宽的比例）。滑一点 + 淡出，既有方向感又不用整屏滑完。</summary>
+    private const double CoverShiftRatio = 0.08;
+    /// <summary>盖子最晚要在遮蔽信号后多少毫秒内盖上；再晚系统动画已经播开，盖旧桌面等于闪回。</summary>
+    private const long CoverMaxLateMs = 100;
+    /// <summary>盖子盖上之后，最多等正在演的流程多少毫秒；超时还不空闲就撤盖子走原路径，不硬闯。</summary>
+    private const long CoverBusyWaitMs = 3000;
+    private long _lastCloakAt;
+    private int _switchReruns;
+
     public bool Enabled => _enabled;
     public bool Busy => _busy;
     /// <summary>缩略图列当前贴哪一侧。</summary>
@@ -202,6 +223,7 @@ internal sealed class StageManager : IDisposable
         _dpi = dpi > 0.1 ? dpi : 1;
         _onChanged = onChanged;
         _wantRight = AppSettings.Current.StageStackRight;
+        VirtualDesktop.AnyCloaked += OnAnyCloaked;
     }
 
     // ---------------- 忙标记（带自愈） ----------------
@@ -377,6 +399,15 @@ internal sealed class StageManager : IDisposable
             }
             _layer.UpdateSide(_layout);
             _layer.SetStackNearHit(_layout.PointerNearStack);
+            if (_cover == null)
+            {
+                // 盖满整个虚拟屏：实测 GDI 抓屏连顶栏和 Dock 图标都抓得到，
+                // 所以盖子期间它们也一起"定住"，不会出现盖子边缘露出新桌面窗口的缺口
+                var v = _layout.Virtual;
+                _cover = new StageCover(v);
+                _cover.Start();
+                WarmCoverTexture();
+            }
 
             // macOS 的台前调度不盖桌面：桌面照常可见，只是窗口被收走。所以这里不抓任何背景。
             await DiscoverAsync();
@@ -436,6 +467,7 @@ internal sealed class StageManager : IDisposable
         _enabled = false;
         _epoch++;
         _tick?.Stop();
+        StopCover();
         _pendingGroupId = 0;
         _hoverWin = null;
         _discoverSoon = false;
@@ -613,7 +645,9 @@ internal sealed class StageManager : IDisposable
 
     public void Dispose()
     {
+        VirtualDesktop.AnyCloaked -= OnAnyCloaked;
         try { Disable(animated: false); } catch { }
+        StopCover();
         try { _layer?.Dispose(); } catch { }
         _layer = null;
     }
@@ -630,6 +664,16 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     public void OnDesktopSwitched()
     {
+        if (!_enabled || _suspended || _layer == null) return;
+        // 遮蔽事件里已经先一步盖上盖子了：Dock 侧这个去抖信号不用再做任何事
+        if (_switchRunning || _coverActive) return;
+        var cur = CurrentDesktopOrEmpty();
+        if (cur != Guid.Empty && _stageDesktop != Guid.Empty && cur != _stageDesktop)
+        {
+            // 这条路本来就是去抖 150ms 之后才来的：按遮蔽事件的时刻算，多半已经超过盖子的时限
+            _ = RunCoveredSwitchAsync(cur, _lastCloakAt > 0 ? _lastCloakAt : _clock.ElapsedMilliseconds);
+            return;
+        }
         _desktopRetryLeft = 8;
         RequestDesktopRefresh();
     }
@@ -637,6 +681,7 @@ internal sealed class StageManager : IDisposable
     private void RequestDesktopRefresh()
     {
         if (!_enabled || _suspended || _layer == null) return;
+        if (_switchRunning || _coverActive) return;   // 盖子流程正在处理这次切换
         // 缩略图列的两张图层是"全桌面可见"的：用户切走的这一刻它们还在画旧桌面的卡片。
         // 能确认“被跟踪的窗口已经被 cloak” = 真的切走了，立刻把图层收起来，别在新桌面上露一帧旧缩略图。
         if (!_hiddenForSwitch)
@@ -936,6 +981,342 @@ internal sealed class StageManager : IDisposable
             RunLog.AppendFly("stage: desktop switch legacy failed " + ex.Message);
             if (epoch == _epoch) ForceRecover(); else _mode = Mode.Off;
         }
+    }
+
+    // ---------------- 切桌面盖子（12-08d）----------------
+    //
+    // 探针实测（.probe-cloak-20261208）：
+    //   · 新桌面的窗口在旧桌面被遮蔽后 10–20ms 就解除遮蔽，并按它们原来的位置画出来；
+    //   · 系统切换动画约 670ms：旧桌面约 200ms 内滑出，新桌面窗口约 150ms 起从另一侧滑入；
+    //   · 遮蔽期间 SetWindowPos 生效，但挪动发生在动画里就是一次瞬移。
+    // 所以"趁用户看不见先摆好"不成立。改成：遮蔽事件一到就用切换前备好的整屏快照盖住舞台区，
+    // 在盖子下面把窗口摆到最终位置、卡片列建好，最后盖子顺着切换方向滑走并淡出。
+
+    /// <summary>
+    /// 任何窗口被 DWM cloak 的原始信号：确认桌面真的变了就立刻盖盖子
+    /// （比 Dock 侧去抖 150ms 的 DesktopSwitched 早一个量级）。不是切桌面的 cloak（UWP 挂起等）不理会。
+    /// </summary>
+    private void OnAnyCloaked()
+    {
+        if (!_enabled || _suspended || _layer == null || _switchRunning || _coverActive) return;
+        if (!_ui.CheckAccess()) { _ui.BeginInvoke(new Action(OnAnyCloaked)); return; }
+        _lastCloakAt = _clock.ElapsedMilliseconds;
+        var cur = CurrentDesktopOrEmpty();
+        // 注册表在遮蔽事件时已经更新（探针实测）；读不到 id 就交给 Dock 侧的旧路径
+        if (cur == Guid.Empty || _stageDesktop == Guid.Empty || cur == _stageDesktop) return;
+        _ = RunCoveredSwitchAsync(cur, _lastCloakAt);
+    }
+
+    private async Task RunCoveredSwitchAsync(Guid target, long signalAt)
+    {
+        if (_switchRunning || !_enabled || _suspended || _layer == null) return;
+        _switchRunning = true;
+        var epoch = _epoch;
+        var sw = Stopwatch.StartNew();
+        var covered = false;
+        try
+        {
+            // 盖子必须抢在系统动画前面：先盖上，正在演的交接动画在盖子下面收完（用户看不到）。
+            // 晚于遮蔽信号太久（界面线程被卡住）就不盖：那时系统动画已经播开，盖旧桌面等于闪回。
+            var late = _clock.ElapsedMilliseconds - signalAt > CoverMaxLateMs;
+            covered = !late && TryBeginCover();
+            var wait = Stopwatch.StartNew();
+            while ((_busy || _mode != Mode.Idle) && _enabled && !_suspended && epoch == _epoch &&
+                   wait.ElapsedMilliseconds < CoverBusyWaitMs)
+                await Task.Delay(15);
+            if (!_enabled || _suspended || _layer == null || epoch != _epoch) return;
+            if (_busy || _mode != Mode.Idle)
+            {
+                // 等了 3 秒还没空闲（某个流程卡住了）：不能硬闯 —— 两套流程混着跑会把窗口摆乱
+                //（12-08d 实测：刚开启台前调度就切桌面，1.5 秒没收完就硬走，结果新旧桌面的窗口混在一份名单里）。
+                // 撤掉盖子，交给 Tick 里排队的原刷新路径。
+                RunLog.AppendFly("stage: cover aborted, stage still busy after 3s -> queued refresh");
+                EndCover();
+                _desktopSwitchQueued = true;
+                return;
+            }
+            EnterBusy();
+            if (covered) await DesktopSwitchCoveredCore(target, epoch, sw);
+            else await DesktopSwitchRefreshCore();   // 抓不到快照：退回原来的硬切路径
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage: covered switch failed " + ex.Message);
+        }
+        finally
+        {
+            if (covered) EndCover();
+            _switchRunning = false;
+            LeaveBusy();
+            // 盖子期间用户又切走了：这一轮收尾后按"现在的桌面"再来一轮（连续重试有上限，防读数抖动死循环）
+            var now = CurrentDesktopOrEmpty();
+            if (_enabled && !_suspended && _layer != null && now != Guid.Empty && now != _stageDesktop)
+            {
+                if (++_switchReruns <= 3) _ = RunCoveredSwitchAsync(now, _clock.ElapsedMilliseconds);
+                else RunLog.AppendFly($"stage: desktop still differs after 3 reruns ({Short(now)} vs {Short(_stageDesktop)}), give up until next switch");
+            }
+            else _switchReruns = 0;
+        }
+    }
+
+    /// <summary>
+    /// 预热盖子纹理：第一张 3840×2044 的纹理首次上传实测要 189ms（驱动分配显存），放在切换那一刻做，
+    /// 盖子就晚到、系统动画已经播开了。开启台前调度时先传一次，之后每次只要 ~18ms。
+    /// </summary>
+    private async void WarmCoverTexture()
+    {
+        try
+        {
+            var layer = _layer;
+            var cover = _cover;
+            if (layer == null || cover == null) return;
+            for (var i = 0; i < 30 && cover.LastCostMs == 0; i++) await Task.Delay(100);   // 等第一帧抓完
+            if (_cover != cover || _layer != layer) return;
+            if (!cover.TryTake(out var bits, out var w, out var h)) return;
+            var t0 = _clock.ElapsedMilliseconds;
+            await Task.Run(() => layer.UploadTextureRaw(CoverTexKey, bits, w, h));
+            cover.Release();
+            RunLog.AppendFly($"stage: cover texture warmed {w}x{h} in {_clock.ElapsedMilliseconds - t0}ms");
+        }
+        catch { /* 预热失败不影响切换：只是第一张盖子慢一点 */ }
+    }
+
+    /// <summary>把盖子盖上：上传快照纹理 → 过渡层画"盖子 + 原样补画的旧卡片" → 抬到所有置顶窗口之上。</summary>
+    private bool TryBeginCover()
+    {
+        if (_layer == null || _cover == null) return false;
+        if (!_cover.TryTake(out var bits, out var w, out var h)) return false;
+        var t0 = _clock.ElapsedMilliseconds;
+        _layer.UploadTextureRaw(CoverTexKey, bits, w, h);
+        var region = _cover.Region;
+        var scene = new StageScene();
+        scene.Above.Add(new StageQuad
+        {
+            Id = CoverQuadId,
+            TexKey = CoverTexKey,
+            X = region.Left, Y = region.Top, W = region.Width, H = region.Height,
+            Alpha = 1, FromAlpha = 1,
+            RadiusPx = 0, RadiusEndPx = -1,
+            ShadowPx = 0, ShadowAlpha = 0,
+            Tilt = 0, Z = -1_000_000, HitTest = false,
+        });
+        // GDI 抓不到 DComp 图层：缩略图卡片用同一份 quad 原样补画在盖子上面
+        //（id 错开：两层共用一张运行期表，同一个 id 不能既在背景层又在过渡层）
+        var cur = _layer.CurrentScene;
+        foreach (var q0 in cur.Back.Concat(cur.Above))
+        {
+            var q = q0;
+            q.Id += CoverCopyIdOffset;
+            q.HasFrom = false; q.HasFromTilt = false;
+            q.FromAlpha = 1;
+            q.DelayMs = 0; q.MoveDelayMs = 0; q.NeedEnter = false; q.HitTest = false;
+            scene.Above.Add(q);
+        }
+        _coverQuads = scene.Above;
+        _layer.RaiseFly();
+        _layer.Show(false, true);
+        _layer.UpdateScene(scene);
+        // 钉住：之后任何流程换场景 / 收尾都不会把盖子挤掉或把过渡层关掉（12-08d 回读实测过漏掉的坏处）
+        _layer.SetPinnedAbove(_coverQuads);
+        _layer.HoldFly = true;
+        _coverActive = true;
+        RunLog.AppendFly($"stage: cover on {w}x{h} tex={_clock.ElapsedMilliseconds - t0}ms " +
+                         $"copies={scene.Above.Count - 1} captureCost={_cover.LastCostMs}ms");
+        return true;
+    }
+
+    private async Task DesktopSwitchCoveredCore(Guid target, int epoch, Stopwatch sw)
+    {
+        if (_layer == null) return;
+        var fromDesk = _stageDesktop;
+        var dir = SwitchDirection(fromDesk, target);
+        StashCurrentDesktop();
+        _stageDesktop = target;
+        _switchDoneAt = _clock.ElapsedMilliseconds;
+        _layer.FollowDesktop();
+
+        var restored = false;
+        if (_desktopStash.Remove(target, out var saved))
+        {
+            RestoreDesktopFromStash(saved);
+            restored = _wins.Count > 0;
+        }
+
+        if (restored)
+        {
+            // 去过的桌面：窗口原封不动，只要把场景推回去
+            var fgHwnd = _foregroundFromStash != IntPtr.Zero ? _foregroundFromStash : Native.GetForegroundWindow();
+            _foregroundFromStash = IntPtr.Zero;
+            if (_wins.TryGetValue(fgHwnd, out var fgWin) && fgWin.InStack && !Native.IsIconic(fgHwnd))
+                _pendingGroupId = fgWin.GroupId;
+            PushScene(null);
+        }
+        else
+        {
+            var fresh = await DiscoverOnDesktopAsync(target, epoch);
+            if (epoch != _epoch) return;
+            if (fresh.Count > 0) await ApplyDesktopLayoutInstantAsync(fresh);
+            else PushScene(null);
+        }
+
+        await ExitCoverAsync(dir);
+        RunLog.AppendFly($"stage: desktop {Short(fromDesk)} -> {Short(target)} covered dir={dir} restored={restored} " +
+                         $"groups={_groups.Count} wins={_wins.Count} hold={sw.ElapsedMilliseconds}ms");
+    }
+
+    /// <summary>
+    /// 按桌面 id 找目标桌面上的窗口（不等 DWM 解除遮蔽），等解除遮蔽后抓图。
+    /// 抓不到图的窗口不接管，留在原位。
+    /// </summary>
+    private async Task<List<Win>> DiscoverOnDesktopAsync(Guid desk, int epoch)
+    {
+        var fresh = new List<Win>();
+        List<AppWindow> list;
+        try { list = await Task.Run(() => RunningApps.EnumerateOnDesktop(desk)); }
+        catch { return fresh; }
+
+        foreach (var a in list)
+        {
+            if (_wins.ContainsKey(a.Hwnd)) continue;
+            if (_closedWins.ContainsKey(a.Hwnd)) continue;            // 用户点了 ✕，应用还没真销毁窗口
+            if (a.Minimized) continue;
+            if (Native.IsWindowHigherIntegrity(a.Hwnd)) continue;    // 提权窗口不接管（也搬不动）
+            var rect = RunningApps.VisibleRectPx(a.Hwnd) ?? RunningApps.WindowRectPx(a.Hwnd);
+            if (rect == null || !RunningApps.IsUsableRect(rect.Value)) continue;
+
+            var g = GetOrCreateGroup(a.ExePath);
+            var w = new Win
+            {
+                Hwnd = a.Hwnd,
+                ExePath = a.ExePath,
+                GroupId = g.Id,
+                SizePx = rect.Value,
+                RectPx = rect.Value,
+                OrigPx = rect.Value,
+                StackQuadId = _nextQuadId++,
+                AboveQuadId = _nextQuadId++,
+                InStack = true,
+                Fresh = true,
+            };
+            g.Wins.Add(w);
+            _wins[a.Hwnd] = w;
+            if (_adoptFrom.Remove(a.Hwnd, out var af)) w.AdoptFrom = af;
+            fresh.Add(w);
+        }
+
+        // 解除遮蔽之后才抓得到图（探针实测：遮蔽事件后 10–20ms 就解除）
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 400 && epoch == _epoch && fresh.Any(w => VirtualDesktop.IsCloaked(w.Hwnd)))
+            await Task.Delay(8);
+        if (epoch != _epoch) return fresh;
+
+        await CaptureAsync(fresh);
+        var failed = fresh.Where(w => w.TexKey == 0).ToList();
+        if (failed.Count > 0)
+        {
+            // 切换动画里的窗口第一下可能抓不到（系统正在合成它）：等一下再试一次
+            await Task.Delay(120);
+            if (epoch != _epoch) return fresh;
+            await CaptureAsync(failed);
+        }
+
+        foreach (var w in fresh.Where(x => x.TexKey == 0).ToList())
+        {
+            _wins.Remove(w.Hwnd);
+            _groups.FirstOrDefault(g => g.Id == w.GroupId)?.Wins.Remove(w);
+        }
+        fresh.RemoveAll(w => w.TexKey == 0);
+        if (fresh.Count > 0) await EnsureIconsAsync();
+        return fresh;
+    }
+
+    /// <summary>盖子退场：背景层换成新布局的卡片列，盖子和旧卡片顺着切换方向滑走并淡出。</summary>
+    private async Task ExitCoverAsync(int dir)
+    {
+        var layer = _layer;
+        if (layer == null || !_coverActive) return;
+        var steady = BuildScene(null);
+        var scene = new StageScene();
+        scene.Back.AddRange(steady.Back);
+        var shift = -dir * _layout.Virtual.Width * CoverShiftRatio;   // 往右切：旧桌面往左滑走
+        foreach (var q0 in _coverQuads)
+        {
+            var q = q0;
+            q.X += shift;
+            q.Alpha = 0;
+            q.AlphaMs = CoverExitMs;
+            q.Omega = CoverExitOmega;
+            scene.Above.Add(q);
+        }
+        var hasCards = steady.Back.Count > 0;
+        layer.SetPinnedAbove(null);      // 解除钉住：这一份就是退场场景（盖子 + 旧卡片滑走淡出）
+        layer.Show(hasCards, true);
+        layer.UpdateScene(scene);
+        await layer.WaitForSceneAsync(200);
+        await Task.Delay((int)CoverExitMs + 80);
+        _coverActive = false;
+        _cover?.Release();
+        layer.HoldFly = false;
+        layer.Show(hasCards, false);
+        PushScene(null);
+        layer.DropTexture(CoverTexKey);
+        _coverQuads.Clear();
+        if (hasCards) { try { layer.AnchorBack(); } catch { /* 锚不动也不影响显示 */ } }
+    }
+
+    /// <summary>兜底：流程中途出错时把盖子立刻撤掉（正常路径由 ExitCoverAsync 收尾）。</summary>
+    private void EndCover()
+    {
+        if (!_coverActive) return;
+        _coverActive = false;
+        try { _cover?.Release(); } catch { }
+        _coverQuads.Clear();
+        var layer = _layer;
+        if (layer == null) return;
+        try
+        {
+            var hasCards = _wins.Values.Any(w => w.InStack && w.TexKey != 0);
+            layer.SetPinnedAbove(null);
+            layer.HoldFly = false;
+            layer.Show(hasCards, false);
+            PushScene(null);
+            layer.DropTexture(CoverTexKey);
+        }
+        catch { }
+    }
+
+    private void StopCover()
+    {
+        EndCover();
+        try { _cover?.Dispose(); } catch { }
+        _cover = null;
+    }
+
+    /// <summary>切换方向：+1 = 往右（后面的桌面），-1 = 往左，0 = 读不到桌面顺序（盖子原地淡出）。</summary>
+    private static int SwitchDirection(Guid from, Guid to)
+    {
+        try
+        {
+            if (!VirtualDesktop.TryGetDesktopOrder(out var order)) return 0;
+            var a = order.IndexOf(from);
+            var b = order.IndexOf(to);
+            return a < 0 || b < 0 || a == b ? 0 : (b > a ? 1 : -1);
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// 这批窗口里 z 序最靠上的那一扇（EnumWindows 自上而下）。
+    /// 探针实测：切过去之后系统给的前台窗口就是它 —— 过渡期 GetForegroundWindow 还没换过来时用它定舞台组。
+    /// </summary>
+    private static Win? TopmostOf(List<Win> wins)
+    {
+        if (wins.Count == 0) return null;
+        var set = new HashSet<IntPtr>(wins.Select(w => w.Hwnd));
+        Win? top = null;
+        Native.EnumWindows((h, _) => { if (set.Contains(h)) top = wins.First(w => w.Hwnd == h); return top == null; },
+            IntPtr.Zero);
+        return top;
     }
 
     /// <summary>
@@ -2227,6 +2608,7 @@ internal sealed class StageManager : IDisposable
     private void ForceRecover()
     {
         RunLog.AppendFly("stage: force recover");
+        EndCover();
         if (!_enabled)
         {
             _mode = Mode.Off;
@@ -2366,7 +2748,7 @@ internal sealed class StageManager : IDisposable
     private void PushScene(StageScene? scene)
     {
         if (_layer == null) return;
-        _layer.UpdateScene(scene ?? BuildScene(null));
+        _layer.UpdateScene(scene ?? BuildScene(null));   // 盖子由渲染层钉住（SetPinnedAbove），这里不用管
     }
 
     // ---------------- 窗口操作 ----------------
@@ -2619,7 +3001,8 @@ internal sealed class StageManager : IDisposable
         var fg = Native.GetForegroundWindow();
         Win? fgWin = fresh.FirstOrDefault(w => w.Hwnd == fg);
         if (fgWin == null && fg != IntPtr.Zero && _wins.TryGetValue(fg, out var f)) fgWin = f;
-        var target = fgWin ?? fresh[0];
+        // 过渡期系统还没把前台换到新桌面：按 z 序最靠上的那扇定舞台组（探针实测两者一致）
+        var target = fgWin ?? TopmostOf(fresh) ?? fresh[0];
 
         var toStage = _groups.FirstOrDefault(g => g.Id == target.GroupId)?.Wins.ToList() ?? new List<Win>();
         if (!toStage.Contains(target)) toStage.Add(target);
@@ -2649,20 +3032,17 @@ internal sealed class StageManager : IDisposable
         var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList(), ActiveStageIndex(toStage));
         var park = toStack.Where(w => !w.Parked && !Native.IsIconic(w.Hwnd)).ToList();
         var parked = 0;
-        await Task.Run(() =>
+        // 并行挪：系统切换动画期间单次 SetWindowPos 可能被卡住 70–220ms（探针实测），逐个挪会拖成几百毫秒
+        var jobs = new List<Action>();
+        for (var i = 0; i < toStage.Count; i++)
         {
-            for (var i = 0; i < toStage.Count; i++)
-            {
-                var w = toStage[i];
-                try { RestoreWindowTo(w, i < stageRects.Count ? stageRects[i] : w.RectPx); }
-                catch { /* 单个窗口失败不影响其它 */ }
-            }
-            foreach (var w in park)
-            {
-                try { Park(w); parked++; }
-                catch { /* 单个窗口失败不影响其它 */ }
-            }
-        });
+            var w = toStage[i];
+            var r = i < stageRects.Count ? stageRects[i] : w.RectPx;
+            jobs.Add(() => { try { RestoreWindowTo(w, r); } catch { /* 单个窗口失败不影响其它 */ } });
+        }
+        foreach (var w in park)
+            jobs.Add(() => { try { Park(w); Interlocked.Increment(ref parked); } catch { /* 单个窗口失败不影响其它 */ } });
+        await Task.Run(() => Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = 8 }, j => j()));
 
         // 4) 场景一次推到位：卡片列直接落在最终槽位，没有"先全在列里、再重排"的中间态
         PushScene(null);
