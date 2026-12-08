@@ -2426,6 +2426,22 @@ public partial class App : Application
             if (layout.CardLeft + layout.CardWidth > layout.Stage.Left) geom.Add("card column overlaps stage");
             if (layout.CardLeft - layout.CardWidth * StageLayout.BadgeRatio * 0.22 < 0) geom.Add("badge off screen");
 
+            // ---- 两栏（并排）几何：等宽、留 24dip 缝、栏内不越界 ----
+            // 用"比栏还宽"的窗口：FitScale 会把它们缩到正好一栏宽，量出来的缝才是栏缝
+            // （用比栏窄的窗口时它在栏内居中，空白会被算进缝里）。
+            var twoSizes = new List<Rect> { new(0, 0, 4000, 1404), new(0, 0, 4000, 800) };
+            var multi = layout.StageRectsMulti(twoSizes, new[] { 0, 1 }, new[] { 0, 1 });
+            if (multi.Count == 2)
+            {
+                var colGap = multi[1].Left - multi[0].Right;
+                if (Math.Abs(colGap - 24 * dpi) > 1.5) geom.Add($"column gap {colGap:0.0}(want {24 * dpi:0.0})");
+                if (multi[0].Right > multi[1].Left + 0.5) geom.Add("columns overlap");
+                if (multi[0].Left < layout.Stage.Left - 0.5) geom.Add("column 0 outside stage");
+                if (multi[1].Right > layout.Stage.Right + 0.5) geom.Add("column 1 outside stage");
+                if (Math.Abs(multi[0].Width - multi[1].Width) > 1.5) geom.Add($"column widths {multi[0].Width:0}/{multi[1].Width:0}");
+            }
+            else geom.Add($"multi columns count {multi.Count}(want 2)");
+
             // ---- 命中测试：卡片本身 HTCLIENT(1)，卡片外一律 HTTRANSPARENT(-1) ----
             IntPtr Lp(int x, int y) => new((y & 0xFFFF) << 16 | (x & 0xFFFF));
             var c = rects[0];

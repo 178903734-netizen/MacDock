@@ -128,6 +128,8 @@ internal sealed class StageManager : IDisposable
     /// <summary>诊断用：纹理 key → 第一次用它的 hwnd。两个窗口共用一个 key 时就能在 diag-capture 行看到 dup-with。</summary>
     private static readonly Dictionary<int, IntPtr> _texOwner = new();
     private static bool? _diagDump;
+    /// <summary>上一轮看到的"舞台上有几组"（并排 = 2）。变了就重排：并排时一组关掉/最小化，剩下的要铺满。</summary>
+    private int _stageGroupsSeen = 1;
     /// <summary>有窗口的状态变了但场景还没重推（动画中最小化的兜底），下一轮 Tick 补上。</summary>
     private bool _sceneStale;
     private long _anchorAt;
@@ -1646,6 +1648,13 @@ internal sealed class StageManager : IDisposable
             return;
         }
         _layer?.AnchorBack();
+        // 并排时前台切到第三个组（Alt+Tab / 点它的窗口）：收回其它组，恢复单组。
+        // 前台属于已在舞台的组（两窗互点）不动，否则并排会被自己点散。
+        if (StageGroupCount() > 1 && !IsGroupOnStage(w.GroupId))
+        {
+            _ = SwitchToGroupAsync(w.GroupId);
+            return;
+        }
         if (!w.InStack || Native.IsIconic(hwnd)) return;
         if (_busy || _mode != Mode.Idle) { _pendingGroupId = w.GroupId; return; }
         _ = SwitchToGroupAsync(w.GroupId);
@@ -1804,8 +1813,15 @@ internal sealed class StageManager : IDisposable
         var win = _wins.Values.FirstOrDefault(w => w.StackQuadId == id);
         if (win == null) return;
         if (_busy || _mode != Mode.Idle) { _pendingGroupId = win.GroupId; return; }
+        // Shift+点缩略图 = 并排（把这一组和当前前台组一起放上舞台）；已在舞台的组再 Shift+点 = 收回。
+        var shift = (Native.GetAsyncKeyState(0x10) & 0x8000) != 0;
+        if (shift && IsGroupOnStage(win.GroupId))
+        {
+            _ = CollapseGroupAsync(win.GroupId);
+            return;
+        }
         // 点哪张卡就把那扇窗口带上舞台（macOS：缩略图=窗口，不是"切到那个应用"）
-        _ = SwitchToGroupAsync(win.GroupId, win.Hwnd);
+        _ = SwitchToGroupAsync(win.GroupId, win.Hwnd, join: shift);
     }
 
     // ---------------- 发现 / 同步 ----------------
@@ -2248,24 +2264,108 @@ internal sealed class StageManager : IDisposable
     /// 切到某一组。prefer = 用户点中的那一扇卡片对应的窗口：它要成为舞台上"独占前台"的那扇
     /// （macOS 点哪张缩略图就把那扇窗口带到前面，不是随便挑组里第一扇）。
     /// </summary>
-    private async Task SwitchToGroupAsync(int groupId, IntPtr prefer = default)
+    private async Task SwitchToGroupAsync(int groupId, IntPtr prefer = default, bool join = false)
     {
         var g = _groups.FirstOrDefault(x => x.Id == groupId);
         if (g == null) return;
-        var toStage = g.Wins.Where(w => w.InStack).ToList();
+
+        // 并排（Shift+点缩略图）：保留"当前前台那一组"，目标组和它各占一栏。
+        var keep = join ? KeepGroupForJoin(g) : null;
+        var toStage = new List<Win>();
+        if (keep != null)
+            toStage.AddRange(keep.Wins.Where(w => !w.InStack && !w.Parked && !Native.IsIconic(w.Hwnd)));
+        var keepCount = toStage.Count;
+        var targetWins = g.Wins.Where(w => w.InStack).ToList();
+        if (join) targetWins = targetWins.Where(w => !Native.IsIconic(w.Hwnd)).ToList();
+        toStage.AddRange(targetWins);
         if (toStage.Count == 0)
         {
             ActivateTop(g, prefer == default ? null : g.Wins.FirstOrDefault(w => w.Hwnd == prefer));
             return;
         }
-        var toStack = _wins.Values.Where(w => !w.InStack).ToList();
-        // 别的组里"卡片在列里、真窗口还在屏幕上"的也要收进来，否则切组后会留下一张卡片 + 一个真窗口
+        // 并排时目标组一个能上台的窗口都没有（全最小化）：没意义，忽略这次点击
+        if (join && toStage.Count == keepCount)
+        {
+            RunLog.AppendFly($"stage: join ignored (no showable window) group={g.Id}");
+            return;
+        }
         var toStageSet = new HashSet<Win>(toStage);
+        var toStack = _wins.Values.Where(w => !toStageSet.Contains(w) && !w.InStack).ToList();
+        // 别的组里"卡片在列里、真窗口还在屏幕上"的也要收进来，否则切组后会留下一张卡片 + 一个真窗口
         toStack.AddRange(_wins.Values.Where(w => !toStageSet.Contains(w) && w.InStack && StackWinStillOnScreen(w)));
         var active = prefer != default ? toStage.FindIndex(w => w.Hwnd == prefer) : -1;
-        await TransitionAsync(toStack, toStage, activeIndex: active, clicked: prefer);
+        IReadOnlyList<int>? cols = null, actives = null;
+        if (keep != null && keepCount > 0 && toStage.Count > keepCount)
+        {
+            cols = new[] { 0, keepCount };
+            actives = new[] { 0, active >= keepCount ? active : keepCount };
+        }
+        await TransitionAsync(toStack, toStage, activeIndex: active, clicked: prefer,
+            columnStarts: cols, activeInColumn: actives);
         // 切过去之后把组里的主窗口带前台：macOS 点缩略图 = 这组变成"正在用"的那组
         ActivateTop(g, active >= 0 ? toStage[active] : null);
+    }
+
+    /// <summary>
+    /// 并排时"保留"哪一组：前台窗口所在的那组；前台不是被跟踪窗口时取 z 序最靠上的
+    /// （和 ActiveStageIndex 同一条规则，避免过渡期 GetForegroundWindow 还没换过来时挑错组）。
+    /// </summary>
+    private Group? KeepGroupForJoin(Group target)
+    {
+        var onStage = _groups.Where(g => g.Id != target.Id && g.Wins.Any(w => !w.InStack)).ToList();
+        if (onStage.Count == 0) return null;
+        var fg = Native.GetForegroundWindow();
+        var byFg = onStage.FirstOrDefault(g => g.Wins.Any(w => w.Hwnd == fg));
+        if (byFg != null) return byFg;
+        var top = TopmostOf(onStage.SelectMany(g => g.Wins).Where(w => !w.InStack).ToList());
+        return top == null ? onStage[0] : _groups.FirstOrDefault(g => g.Id == top.GroupId);
+    }
+
+    /// <summary>这组现在有没有窗口在舞台上（不在卡片列里就算）。</summary>
+    private bool IsGroupOnStage(int groupId) =>
+        _groups.FirstOrDefault(g => g.Id == groupId)?.Wins.Any(w => !w.InStack) == true;
+
+    /// <summary>舞台上现在有几组（并排 = 2）。</summary>
+    private int StageGroupCount() => _groups.Count(g => g.Wins.Any(w => !w.InStack));
+
+    /// <summary>
+    /// 把一组从舞台收回卡片列（Shift+点已在舞台的组 = 取消并排）。
+    /// 舞台上只剩这一组时不收：收完就空桌面了，和"取消并排"的意图不符。
+    /// </summary>
+    private async Task CollapseGroupAsync(int groupId)
+    {
+        var g = _groups.FirstOrDefault(x => x.Id == groupId);
+        if (g == null) return;
+        var leave = g.Wins.Where(w => !w.InStack).ToList();
+        if (leave.Count == 0) return;
+        var stay = _wins.Values.Where(w => !leave.Contains(w) && !w.InStack).ToList();
+        if (stay.Count == 0) return;
+        await TransitionAsync(leave, stay);
+    }
+
+    /// <summary>
+    /// 按当前舞台上的窗口重新排版（纯重排：不进不出卡片列）。
+    /// 用在"并排时其中一组关掉/最小化，剩下那组要铺满"。
+    /// </summary>
+    private async Task RestageAsync()
+    {
+        if (_mode != Mode.Idle) return;
+        var onStage = _wins.Values.Where(w => !w.InStack && !Native.IsIconic(w.Hwnd)).ToList();
+        if (onStage.Count == 0) return;
+        IReadOnlyList<int>? cols = null, actives = null;
+        if (onStage.Select(w => w.GroupId).Distinct().Count() > 1)
+        {
+            // 按屏幕上的左右顺序排，栏序才不会在重排时来回换
+            var ordered = onStage.OrderBy(w => w.RectPx.Left).ToList();
+            var split = ordered.FindIndex(w => w.GroupId != ordered[0].GroupId);
+            if (split > 0)
+            {
+                cols = new[] { 0, split };
+                actives = new[] { 0, split };
+                onStage = ordered;
+            }
+        }
+        await TransitionAsync(new List<Win>(), onStage, columnStarts: cols, activeInColumn: actives);
     }
 
     private static void ActivateTop(Group g, Win? prefer = null)
@@ -2311,7 +2411,8 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     private async Task TransitionAsync(List<Win> toStack, List<Win> toStage,
         Dictionary<Win, WRect>? fromOverride = null, bool skipCapture = false,
-        double delayMs = 0, int epoch = -1, int activeIndex = -1, IntPtr clicked = default)
+        double delayMs = 0, int epoch = -1, int activeIndex = -1, IntPtr clicked = default,
+        IReadOnlyList<int>? columnStarts = null, IReadOnlyList<int>? activeInColumn = null)
     {
         if (_layer == null || _mode == Mode.Switching) return;
         if (toStack.Count == 0 && toStage.Count == 0) return;
@@ -2353,8 +2454,12 @@ internal sealed class StageManager : IDisposable
                 : toStack.Where(w => !Native.IsIconic(w.Hwnd) && w.TexKey != 0).ToList();
             // 2) 目标组的舞台矩形（按窗口自己的尺寸算）—— 2b 的 Fresh 摆位马上要用。
             //     12-06h 堆叠排布：活动窗口独占舞台，其余压后面露边（见 StageLayout.StageRects）。
-            var stageRects = _layout.StageRects(toStage.Select(w => w.SizePx).ToList(),
-                activeIndex >= 0 && activeIndex < toStage.Count ? activeIndex : ActiveStageIndex(toStage));
+            //     并排（columnStarts 两栏）：每栏各自算，栏内规则不变。
+            var activeIdx = activeIndex >= 0 && activeIndex < toStage.Count ? activeIndex : ActiveStageIndex(toStage);
+            var stageRects = columnStarts is { Count: > 1 }
+                ? _layout.StageRectsMulti(toStage.Select(w => w.SizePx).ToList(), columnStarts,
+                    activeInColumn ?? new[] { activeIdx })
+                : _layout.StageRects(toStage.Select(w => w.SizePx).ToList(), activeIdx);
             tMark = _clock.ElapsedMilliseconds - _switchAt;
             tCapture = 0;   // 抓图已转后台（只负责刷新卡片纹理），不再计入切换耗时
 
@@ -3105,6 +3210,14 @@ internal sealed class StageManager : IDisposable
             }
 
             var fresh = await DiscoverAsync();
+            // 并排时舞台上少了一组（那组窗口关掉/最小化）：剩下那组铺满。
+            // 切换中不更新计数，等这一轮结束、下轮 Tick 再看，免得把正在进行的交接打断。
+            var stageGroups = StageGroupCount();
+            if (stageGroups != _stageGroupsSeen && _mode == Mode.Idle)
+            {
+                _stageGroupsSeen = stageGroups;
+                if (_enabled) _ = RestageAsync();
+            }
             if (fresh.Count > 0)
             {
                 if (_pendingGroupId != 0)
