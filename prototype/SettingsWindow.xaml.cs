@@ -523,19 +523,27 @@ public partial class SettingsWindow : Window
     {
         if (_loading) return;
         var want = AutoStartSwitch.IsChecked == true;
-        var ok = AutoStart.Set(want);
-        if (!ok)
+        StatusText.Text = want ? "正在开启开机自启…" : "正在关闭开机自启…";
+
+        // 建 / 删计划任务要拉起 schtasks（约 100~300ms，卡住时最长 20 秒），别卡 UI 线程
+        _ = Task.Run(() => AutoStart.Set(want)).ContinueWith(t =>
         {
-            // 写注册表失败（被安全软件拦）：把开关拨回去，不能显示成"开了"
-            _loading = true;
-            AutoStartSwitch.IsChecked = !want;
-            _loading = false;
-            StatusText.Text = "写注册表失败，开机自启没改成功（检查安全软件拦截）";
-            return;
-        }
-        AppSettings.Current.AutoStart = want;
-        Touch(true);
-        StatusText.Text = want ? "已开启开机自启" : "已关闭开机自启";
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (t.Status != TaskStatus.RanToCompletion || !t.Result)
+                {
+                    // 连兜底的 Run 键都没写成（多半被安全软件拦）：把开关拨回去，不能显示成"开了"
+                    _loading = true;
+                    AutoStartSwitch.IsChecked = !want;
+                    _loading = false;
+                    StatusText.Text = "开机自启没改成功（检查安全软件拦截）";
+                    return;
+                }
+                AppSettings.Current.AutoStart = want;
+                Touch(true);
+                StatusText.Text = want ? "已开启开机自启" : "已关闭开机自启";
+            }));
+        });
     }
 
     private void OnTaskbarClick(object sender, RoutedEventArgs e)

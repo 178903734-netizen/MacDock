@@ -20,6 +20,10 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // 启动探针（先量再改）+ 优先级校正：任务计划程序拉起的进程默认"低于正常"，子进程会继承
+        StartupTrace.Begin();
+        StartupTrace.EnsureNormalPriority();
+
         // 先定 DPI 感知，否则 175% 缩放下启动台会只铺满屏幕的一小块
         Native.EnsureDpiAware();
 
@@ -332,6 +336,20 @@ public partial class App : Application
             catch { /* 日志失败忽略 */ }
         };
 
+        // 安装器钩子：注册 / 移除开机自启（计划任务失败会自动退回 Run 键）。必须放在单实例锁之前：
+        // 装 / 卸的时候主程序可能正在运行，带着锁就进不来了
+        if (e.Args.Length >= 1 && e.Args[0] == "--install-autostart")
+        {
+            Shutdown(AutoStart.Set(true) ? 0 : 1);
+            return;
+        }
+        if (e.Args.Length >= 1 && e.Args[0] == "--remove-autostart")
+        {
+            AutoStart.Set(false);
+            Shutdown(0);
+            return;
+        }
+
         _single = new Mutex(true, @"Local\MacDockPrototype.SingleInstance", out var createdNew);
         if (!createdNew)
         {
@@ -342,31 +360,75 @@ public partial class App : Application
         try
         {
             var win = new DockWindow();
+            StartupTrace.Mark("dock window constructed");
             MainWindow = win;
             win.Show();
+            StartupTrace.Mark("dock window shown");
 
-            // 右上角菜单栏（控制中心 / 通知中心 / 输入法 / 蓝牙 / 声音 / 后台应用）：同进程、同生命周期
-            try
+            // 菜单栏 / 托盘 / 自启对齐：平时立刻起；登录自启时排在"任务栏就绪 → Dock 就位"之后
+            var companionsStarted = false;
+            void StartCompanions()
             {
-                _menuBar = new MenuBarWindow();
-                _menuBar.Show();
-            }
-            catch (Exception mex)
-            {
-                RunLog.AppendFly("menubar: start failed " + mex.Message);
+                if (companionsStarted) return;
+                companionsStarted = true;
+                StartupTrace.Mark("companions start");
+
+                // UI 线程心跳：这段如果被同步调用占住，心跳行会缺席（60 秒后自动停）
+                int beat = 0;
+                var heartbeat = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                heartbeat.Tick += (_, _) =>
+                {
+                    beat++;
+                    StartupTrace.Mark("ui heartbeat " + beat);
+                    if (beat >= 60) heartbeat.Stop();
+                };
+                heartbeat.Start();
+
+                // 右上角菜单栏（控制中心 / 通知中心 / 输入法 / 蓝牙 / 声音 / 后台应用）：同进程、同生命周期
+                try
+                {
+                    _menuBar = new MenuBarWindow();
+                    StartupTrace.Mark("menubar constructed");
+                    _menuBar.Show();
+                    StartupTrace.Mark("menubar shown");
+                }
+                catch (Exception mex)
+                {
+                    RunLog.AppendFly("menubar: start failed " + mex.Message);
+                }
+
+                // 开机自启：注册表里的路径可能因为换安装目录而过期，启动时对齐一次
+                AutoStart.Sync();
+                StartupTrace.Mark("autostart synced");
+
+                // 系统托盘常驻入口（设置中心 + 任务栏开关 + 退出），NotifyIcon 拿不到不影响 Dock
+                try
+                {
+                    _tray = new TrayIconHost();
+                    StartupTrace.Mark("tray host ready");
+                }
+                catch (Exception tex)
+                {
+                    RunLog.AppendFly("tray: start failed " + tex.Message);
+                }
             }
 
-            // 开机自启：注册表里的路径可能因为换安装目录而过期，启动时对齐一次
-            AutoStart.Sync();
-
-            // 系统托盘常驻入口（设置中心 + 任务栏开关 + 退出），NotifyIcon 拿不到不影响 Dock
-            try
+            if (ShellReady.IsLogonLaunch())
             {
-                _tray = new TrayIconHost();
+                // 登录自启：Explorer 起得快时，这三样同步建会顶在接管前面（菜单栏那套 UI 初始化不便宜）。
+                // 交给 Dock 在接管完成时回调；再加一个兜底，免得接管没走到就永远不起。
+                DockWindow.CompanionsStarter = StartCompanions;
+                var companionsFallback = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+                companionsFallback.Tick += (_, _) =>
+                {
+                    companionsFallback.Stop();
+                    StartCompanions();
+                };
+                companionsFallback.Start();
             }
-            catch (Exception tex)
+            else
             {
-                RunLog.AppendFly("tray: start failed " + tex.Message);
+                StartCompanions();
             }
 
             // --exit-after <ms>：自检专用。走和托盘「退出」完全同一条 RequestExit 序列，
@@ -2313,6 +2375,11 @@ public partial class App : Application
                 new(0, 0, 1440, 900), new(0, 0, 900, 1150), new(0, 0, 1200, 760),
             };
             var rects = layout.StackRects(new List<IReadOnlyList<Rect>> { sizes })[0];
+            // 右上角 ✕ 的两张贴图（和正式运行同一份生成代码）
+            var closeTex = 3000;
+            var closeHotTex = 3001;
+            layer.UploadTexture(closeTex, StageManager.CloseGlyph(96, hot: false), mips: true);
+            layer.UploadTexture(closeHotTex, StageManager.CloseGlyph(96, hot: true), mips: true);
             var scene = new StageScene();
             for (var i = 0; i < rects.Count && i < 3; i++)
             {
@@ -2335,6 +2402,10 @@ public partial class App : Application
                     IconTexKey = iconKey,
                     IconRatio = StageLayout.BadgeRatio,
                     IconRadiusRatio = StageLayout.BadgeRadiusRatio,
+                    // 和正式运行一致：✕ 直径按 DIP 定，换比例存进卡片宽里
+                    CloseTexKey = closeTex,
+                    CloseHotTexKey = closeHotTex,
+                    CloseRatio = Math.Max(0.04, 19 * dpi / Math.Max(1, r.Width)),
                 });
             }
 
@@ -2367,18 +2438,55 @@ public partial class App : Application
             var htOutside = Native.SendMessageW(layer.BackHwnd, 0x0084, IntPtr.Zero, Lp(emptyX, emptyY)).ToInt64();
             var hx = 0;
             var hy = 0;
-            layer.Click += (sx, sy) => { hx = sx; hy = sy; };
-            var origin = (short)0;
-            var clientX = insideX - (int)Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
-            var clientY = insideY - (int)Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+            var cardClicks = 0;
+            layer.Click += (sx, sy) => { hx = sx; hy = sy; cardClicks++; };
+            // 屏幕 → 客户区：真的要量一次窗口位置。以前这里直接拿虚拟屏原点当客户区原点，
+            // 背景层 X 并不是虚拟屏原点（它还含阴影留白/角标悬出的偏移），偏了几十像素就会点空。
+            Native.GetWindowRect(layer.BackHwnd, out var backRect);
+            var clientX = insideX - backRect.Left;
+            var clientY = insideY - backRect.Top;
             Native.SendMessageW(layer.BackHwnd, 0x0201, new IntPtr(1), Lp(clientX, clientY));
             var clickOk = hx == insideX && hy == insideY;
 
+            // ---- 右上角 ✕：平时不显示 → 指针挪到角上才淡入 → 点它发 CloseRequested（不是切换卡片）----
+            var closeFired = 0;
+            layer.CloseRequested += id => closeFired = id;
+            var cc = layer.CloseBadgeCenterOf(10 + 0) ?? (0, 0);
+            // 几何：✕ 必须挂在卡片右上角（离右边缘/上边缘都很近，而不是跑到卡片中间）
+            var cornerDx = c.Right - cc.X;
+            var cornerDy = cc.Y - c.Top;
+            var inCorner = cornerDx > 0 && cornerDx < c.Width * 0.30 && cornerDy > 0 && cornerDy < c.Height * 0.30;
+
+            // (a) 平时不显示：指针在卡片中间时，✕ 不该出现、也点不到
+            layer.NotifyPointer(insideX, insideY);
+            Thread.Sleep(220);
+            var closeIdle = layer.HitCloseId(cc.X, cc.Y);
+
+            // (b) 指针挪到 ✕ 上：淡入之后必须命中这张卡
+            layer.NotifyPointer(cc.X, cc.Y);
+            Thread.Sleep(400);
+            var closeShown = layer.HitCloseId(cc.X, cc.Y);
+            Native.DwmFlush();
+            Thread.Sleep(120);
+
+            // (c) 截图留证据（此刻 ✕ 是显出来的）
             var left = Math.Max(0, layout.CardLeft - 40 * dpi);
             var top = Math.Max(0, layout.ColumnTop - 12 * dpi);
             var shotW = layout.CardWidth + 72 * dpi;
             var shotH = Math.Min(layout.ColumnBottom - layout.ColumnTop + 24 * dpi, 1500 * dpi);
             var shot = RunningApps.CaptureScreen(new Rect(left, top, shotW, shotH));
+
+            // (d) 点 ✕：必须走 CloseRequested(这张卡的 id)，而且不能再当成"点卡片切换"
+            cardClicks = 0;
+            Native.SendMessageW(layer.BackHwnd, 0x0201, new IntPtr(1),
+                Lp(cc.X - backRect.Left, cc.Y - backRect.Top));
+            var closeClickOk = closeFired == 10 && cardClicks == 0;
+
+            // (e) 指针移开：✕ 要淡出、不再可点
+            layer.NotifyPointer(emptyX, emptyY);
+            Thread.Sleep(500);
+            var closeGone = layer.HitCloseId(cc.X, cc.Y) == 0;
+
             layer.Show(false, false);
             if (shot == null)
             {
@@ -2397,10 +2505,15 @@ public partial class App : Application
             RunLog.AppendFly($"stage selftest: hit card={htInside}(want 1) stage={htOutside}(want -1) " +
                              $"click=({hx},{hy})want=({insideX},{insideY}) ok={hitOk && clickOk} " +
                              $"geom={(geom.Count == 0 ? "ok" : string.Join(",", geom))}");
+            var closeOk = inCorner && closeIdle == 0 && closeShown == 10 && closeClickOk && closeGone;
+            RunLog.AppendFly($"stage selftest: close badge at=({cc.X},{cc.Y}) corner dx={cornerDx:0} dy={cornerDy:0} " +
+                             $"inCorner={inCorner} idleHit={closeIdle}(want 0) shownHit={closeShown}(want 10) " +
+                             $"click={closeFired}(want 10) cardClicksOnBadge={cardClicks}(want 0) " +
+                             $"gone={closeGone} VERDICT closeBadge={(closeOk ? "OK" : "FAIL")}");
             RunLog.AppendFly($"stage selftest: ok drawn={drawn} cards={rects.Count} " +
                              $"card={layout.CardWidth:0}x C_{layout.CardLeft:0} -> {path} " +
                              $"({shot.PixelWidth}x{shot.PixelHeight})");
-            return hitOk && clickOk && geom.Count == 0 ? 0 : 4;
+            return hitOk && clickOk && closeOk && geom.Count == 0 ? 0 : 4;
         }
         catch (Exception ex)
         {

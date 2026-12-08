@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text;
+using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using WRect = System.Windows.Rect;
@@ -66,6 +68,8 @@ internal sealed class StageManager : IDisposable
     private bool _sideQueued;
     /// <summary>退出全屏后"把图层放回来"的待办（动画忙时先记下，Tick 空闲时重放）。</summary>
     private bool _revealQueued;
+    /// <summary>切虚拟桌面后的刷新待办：台前调度正忙（交接动画中）时先记下，Tick 空闲时重放。</summary>
+    private bool _desktopSwitchQueued;
 
     private bool _enabled;
     private bool _suspended;
@@ -81,8 +85,34 @@ internal sealed class StageManager : IDisposable
     private readonly List<Group> _groups = new();
     private readonly Dictionary<IntPtr, Win> _wins = new();
     private readonly Dictionary<string, int> _iconTex = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>缩略图右上角 ✕ 的两张贴图（常态 / 指针压上去的 macOS 红）。0 = 还没建。</summary>
+    private int _closeTex, _closeHotTex;
+    /// <summary>✕ 的直径（DIP）。卡片宽按屏宽在 108~252 DIP 之间变，✕ 保持这个物理大小。</summary>
+    private const double CloseBadgeDip = 19;
+    /// <summary>
+    /// 被 ✕ 掉、但应用没真把窗口销毁的（Electron 常见：hide 或干脆不理 WM_CLOSE）。
+    /// 值 = (进程 id, 记录时刻)：发现逻辑会跳过它们，避免"点了叉，缩略图又冒出来"。
+    /// </summary>
+    private readonly Dictionary<IntPtr, (uint Pid, long At)> _closedWins = new();
+    /// <summary>
+    /// 被 ✕ 掉的窗口多久之内不重新接管（毫秒）。要盖住"关窗前我们把窗口摆回原位"到
+    /// "应用真销毁窗口"这段时间；也要够短，用户点了「未保存」的取消之后能很快回到台前调度。
+    /// </summary>
+    private const long ClosedWinGraceMs = 1500;
     /// <summary>AdoptWindow 记下的"还原动画出发点"（按 hwnd 记账，DiscoverAsync 建 Win 时取走）。</summary>
     private readonly Dictionary<IntPtr, WRect> _adoptFrom = new();
+    /// <summary>
+    /// 切桌面时被撤下、但卡片要留着回来的窗口。只存"被最小化"的：它们没法重新抓图，
+    /// 撤掉就再也回不到缩略图列（发现逻辑永远跳过最小化窗口）—— 12-08 修"切回来之前桌面的
+    /// 台前调度消失了"。窗口回到当前桌面时原样接回 _wins/_groups，纹理不释放。
+    /// </summary>
+    private readonly Dictionary<IntPtr, (Win W, uint Pid)> _offDesktop = new();
+    /// <summary>_offDesktop 的上限：存的是整张卡片纹理，超了就把最早存的那张放掉。</summary>
+    private const int OffDesktopCap = 16;
+    /// <summary>图层是不是被我们自己藏起来的（空桌面 / 全屏）。藏着但现在有卡片 → Tick 里放回来。</summary>
+    private bool _layersHidden;
+    /// <summary>桌面刷新因为"刷新中途又切了桌面"作废的连续次数：防注册表读数来回跳时死循环。</summary>
+    private int _desktopAborts;
     private int _nextGroupId = 1;
     private int _nextTex = 1000;
     private int _nextQuadId = 1;
@@ -239,6 +269,7 @@ internal sealed class StageManager : IDisposable
 
     private void HideStageLayers()
     {
+        _layersHidden = true;
         try
         {
             _layer?.Show(false, false);
@@ -257,11 +288,14 @@ internal sealed class StageManager : IDisposable
         StartTick();
         if (_busy || _mode != Mode.Idle) { _revealQueued = true; return; }
         RevealStageLayers();
+        // 全屏期间可能切过虚拟桌面：退出全屏后按"当前桌面"重刷一遍（无窗口桌面自动隐藏）
+        OnDesktopSwitched();
     }
 
     private void RevealStageLayers()
     {
         if (!_enabled || _layer == null) return;
+        _layersHidden = false;
         try
         {
             var cards = _wins.Values.Any(w => w.InStack && w.TexKey != 0);
@@ -270,7 +304,7 @@ internal sealed class StageManager : IDisposable
             if (cards) _layer.AnchorBack();
         }
         catch { /* 显示失败下一轮 Tick 还会再推一次 */ }
-        RunLog.AppendFly($"stage: fullscreen exited -> thumbnails back (cards={_wins.Values.Count(w => w.InStack && w.TexKey != 0)})");
+        RunLog.AppendFly($"stage: layers revealed (cards={_wins.Values.Count(w => w.InStack && w.TexKey != 0)})");
     }
 
     /// <summary>
@@ -328,6 +362,7 @@ internal sealed class StageManager : IDisposable
                 l.Click += OnStageClick;
                 l.HoverChanged += OnCardHover;
                 l.DodgeEnded += OnDodgeEnded;
+                l.CloseRequested += OnCardCloseRequested;
                 _layer = l;
             }
             _layer.UpdateSide(_layout);
@@ -336,6 +371,7 @@ internal sealed class StageManager : IDisposable
             // macOS 的台前调度不盖桌面：桌面照常可见，只是窗口被收走。所以这里不抓任何背景。
             await DiscoverAsync();
             await EnsureIconsAsync();
+            EnsureCloseGlyphs();
             if (epoch != _epoch) return;
 
             _mode = Mode.Idle;
@@ -542,8 +578,15 @@ internal sealed class StageManager : IDisposable
         catch { }
 
         if (!keepTextures && _layer != null) DropAllTextures();
+        // 撤下等着回来的最小化窗口：台前调度关掉了，这些卡片作废（纹理在这里放掉，
+        // 调用方的 finally 只认得 _wins 里的那批）
+        foreach (var rec in _offDesktop.Values)
+            if (rec.W.TexKey != 0) { try { _layer?.DropTexture(rec.W.TexKey); } catch { } }
+        _offDesktop.Clear();
+        _layersHidden = false;
         _groups.Clear();
         _wins.Clear();
+        _closedWins.Clear();        // 台前调度关掉了：「被 ✕ 掉」的记录也一起作废，下次开启重新接管
         _hoverWin = null;
         _onChanged?.Invoke();
     }
@@ -555,6 +598,9 @@ internal sealed class StageManager : IDisposable
             if (w.TexKey != 0) _layer.DropTexture(w.TexKey);
         foreach (var key in _iconTex.Values) _layer.DropTexture(key);
         _iconTex.Clear();
+        // ✕ 贴图也一起放掉：下次开启时 EnsureCloseGlyphs 会重新上传
+        if (_closeTex != 0) { _layer.DropTexture(_closeTex); _closeTex = 0; }
+        if (_closeHotTex != 0) { _layer.DropTexture(_closeHotTex); _closeHotTex = 0; }
     }
 
     public void Dispose()
@@ -565,6 +611,236 @@ internal sealed class StageManager : IDisposable
     }
 
     // ---------------- 外部事件 ----------------
+
+    /// <summary>
+    /// 用户切了虚拟桌面（Dock 的桌面切换事务里调用）：台前调度只接管"当前桌面"的窗口。
+    /// 1) 把不在当前桌面的窗口撤出跟踪（被我们动过的还原回原位——它们在旧桌面，用户切回去
+    ///    看到的是正常窗口，台前调度重新接管时会重新布局）；
+    /// 2) 重新发现当前桌面的窗口（切桌面瞬间 DWM 遮蔽未解除，枚举可能算 0 个，空结果重试）；
+    /// 3) 当前桌面没有任何打开的软件界面 → 台前调度整体隐藏（用户要求：空桌面不显示）。
+    /// </summary>
+    public void OnDesktopSwitched()
+    {
+        if (!_enabled || _suspended || _layer == null) return;
+        if (_busy || _mode != Mode.Idle) { _desktopSwitchQueued = true; return; }
+        _ = RunDesktopSwitchAsync();
+    }
+
+    private async Task RunDesktopSwitchAsync()
+    {
+        if (!_enabled || _suspended || _layer == null || _busy || _mode != Mode.Idle) return;
+        EnterBusy();
+        try { await DesktopSwitchRefreshCore(); }
+        catch (Exception ex) { RunLog.AppendFly("stage: desktop switch failed " + ex.Message); }
+        finally { LeaveBusy(); }
+    }
+
+    /// <summary>桌面切换的核心刷新：撤旧桌面窗口 → 重新发现 → 空桌面隐藏（调用方需已持 _busy）。</summary>
+    private async Task DesktopSwitchRefreshCore()
+    {
+        if (!_enabled || _suspended || _layer == null) return;
+        var epoch = _epoch;
+        try
+        {
+            // 本轮刷新认定的"当前桌面"。全程按桌面 id 判窗口归属（不看 cloak）：切桌面瞬间 DWM 的
+            // 遮蔽状态还在变 —— 旧桌面的窗口可能还没被 cloak、新桌面的还没解除。按 cloak 判的结果
+            // 就是"该撤的没撤、该收的收不到"（12-08 用户反馈：切过去还是旧桌面那一页）。
+            var haveCur = VirtualDesktop.TryGetCurrentDesktopId(out var cur, forceRefresh: true) && cur != Guid.Empty;
+            bool OnDesktop(IntPtr h) => haveCur
+                ? VirtualDesktop.IsWindowOnDesktopId(h, cur)
+                : VirtualDesktop.IsWindowOnCurrentDesktop(h);
+
+            // 1) 撤掉不在当前桌面的窗口：还原被我们动过的（舞台/屏幕外的），并释放纹理。
+            //    最小化的存进 _offDesktop（纹理留着），回到这个桌面时原样接回卡片列。
+            var gone = _wins.Values.Where(w => !OnDesktop(w.Hwnd)).ToList();
+            var stashed = 0;
+            foreach (var w in gone)
+                if (WithdrawToOtherDesktop(w)) stashed++;
+            // 之前撤下的最小化窗口回到当前桌面了：接回卡片列（纹理还在，不用重抓）
+            var back = ReAdoptOffDesktop(OnDesktop);
+            if (gone.Count > 0 || back > 0)
+            {
+                _groups.RemoveAll(g => g.Wins.Count == 0);
+                // 立刻重推场景：被撤窗口的纹理已经放掉，再让旧场景留在屏上就是几张空卡
+                PushScene(null);
+                RunLog.AppendFly($"stage: desktop switched -> dropped {gone.Count} window(s) from other desktop (stashed {stashed}, back {back})");
+            }
+
+            // 2) 重新发现当前桌面的窗口。切桌面瞬间 DWM 遮蔽未解除，枚举可能算出 0 个
+            //    （Dock 侧实测要 570ms+），所以"空桌面"的结论必须等过渡期结束再下；
+            //    刷新中途又切了桌面就整轮作废、下一轮按新桌面重做（否则会把两个桌面的窗口混着推上屏）。
+            List<Win>? fresh = null;
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                fresh = await DiscoverAsync();
+                if (epoch != _epoch) return;
+                if (DesktopChangedSince(haveCur, cur) && ++_desktopAborts <= 6)
+                {
+                    _desktopSwitchQueued = true;
+                    RunLog.AppendFly("stage: desktop changed during refresh -> requeued");
+                    return;
+                }
+                if (fresh.Count > 0) break;
+                // 过渡期内不能判"空桌面"（遮蔽还没解除）；过了过渡期还空才算真的空。硬上限 2.5 秒。
+                var settled = !VirtualDesktop.InTransition && sw.ElapsedMilliseconds >= 450;
+                if (settled || sw.ElapsedMilliseconds >= 2500) break;
+                await Task.Delay(50);
+            }
+            if (epoch != _epoch) return;
+            _desktopAborts = 0;
+
+            // 3) 当前桌面没有任何打开的软件界面 → 台前调度整体不显示
+            if (_wins.Count == 0)
+            {
+                HideStageLayers();
+                RunLog.AppendFly($"stage: desktop switched -> no windows on this desktop, stage hidden (waited {sw.ElapsedMilliseconds}ms)");
+                return;
+            }
+
+            // 4) 有窗口：正常走"新窗口上台"逻辑（前台组上舞台，其余进卡片列）
+            _layersHidden = false;
+            _layer.Show(true, true);
+            if (fresh is { Count: > 0 }) await SyncFreshAsync(fresh);
+            else PushScene(null);
+            RunLog.AppendFly($"stage: desktop switched -> refreshed groups={_groups.Count} wins={_wins.Count} (waited {sw.ElapsedMilliseconds}ms)");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage: desktop switch core failed " + ex.Message);
+            if (epoch == _epoch) ForceRecover(); else _mode = Mode.Off;
+        }
+    }
+
+    /// <summary>刷新中途桌面又变了（按注册表里的当前桌面 id 复核）。</summary>
+    private static bool DesktopChangedSince(bool haveCur, Guid cur) =>
+        haveCur && VirtualDesktop.TryGetCurrentDesktopId(out var now, forceRefresh: true) && now != cur;
+
+    /// <summary>
+    /// 把一扇"已经不在当前桌面"的窗口撤出跟踪。返回 true = 存进了 _offDesktop（最小化，卡片留着回来）。
+    /// 非最小化的：还原回原位（它在别的桌面，用户切回去看到的是正常窗口）并释放纹理。
+    /// </summary>
+    private bool WithdrawToOtherDesktop(Win w)
+    {
+        var iconic = false;
+        try { iconic = Native.IsIconic(w.Hwnd); } catch { }
+        var keep = iconic && w.TexKey != 0;      // 没有纹理的窗口没有卡片，存下来也接不回去
+        try
+        {
+            if (keep) StashOffDesktop(w);
+            else if (!iconic && (w.Parked || w.MovedByUs) && RunningApps.IsUsableRect(w.OrigPx))
+            {
+                // OrigPx 记的是 DWM 可见矩形（比窗口矩形左右下各小约 8px），直接当窗口矩形用会小一圈、偏右
+                var to = WindowRectFor(w.Hwnd, w.OrigPx);
+                Native.SetWindowPos(w.Hwnd, IntPtr.Zero, to.X, to.Y, to.W, to.H, 0x0004 | 0x0010);
+            }
+        }
+        catch { /* 单个窗口还原失败不影响其它 */ }
+        finally { try { EnableTransitions(w.Hwnd); } catch { } }
+        Untrack(w, dropTexture: !keep);
+        return keep;
+    }
+
+    private void StashOffDesktop(Win w)
+    {
+        Native.GetWindowThreadProcessId(w.Hwnd, out var pid);
+        _offDesktop[w.Hwnd] = (w, pid);
+        while (_offDesktop.Count > OffDesktopCap)
+        {
+            var oldest = _offDesktop.Keys.First();
+            var drop = _offDesktop[oldest].W;
+            _offDesktop.Remove(oldest);
+            if (drop.TexKey != 0) { try { _layer?.DropTexture(drop.TexKey); } catch { } }
+        }
+    }
+
+    /// <summary>
+    /// 存着的窗口还值不值得留：true = 还活着、还是同一个进程、还是最小化（等它回当前桌面）。
+    /// 和 _closedWins 一样按 pid 复核：HWND 被系统复用给别的窗口时不能把旧纹理接上去。
+    /// </summary>
+    private static bool StashAlive(IntPtr h, (Win W, uint Pid) rec)
+    {
+        if (!Native.IsWindow(h)) return false;
+        Native.GetWindowThreadProcessId(h, out var pid);
+        return pid == rec.Pid && Native.IsIconic(h);
+    }
+
+    /// <summary>把一扇窗口从跟踪里撤掉（_wins / 组 / 悬停 / 纹理）。</summary>
+    private void Untrack(Win w, bool dropTexture)
+    {
+        _wins.Remove(w.Hwnd);
+        _groups.FirstOrDefault(g => g.Id == w.GroupId)?.Wins.Remove(w);
+        if (ReferenceEquals(_hoverWin, w)) _hoverWin = null;
+        if (dropTexture && w.TexKey != 0) { try { _layer?.DropTexture(w.TexKey); } catch { } }
+    }
+
+    /// <summary>
+    /// _offDesktop 里回到当前桌面的最小化窗口：原样接回卡片列（纹理还在，不用重抓）。返回接回的数量。
+    /// 已经销毁 / 用户在别的桌面把它还原了 / 被 ✕ 掉的：放掉纹理，不再接。
+    /// </summary>
+    private int ReAdoptOffDesktop(Func<IntPtr, bool> onDesktop)
+    {
+        if (_offDesktop.Count == 0) return 0;
+        var back = 0;
+        foreach (var h in _offDesktop.Keys.ToList())
+        {
+            var rec = _offDesktop[h];
+            var alive = StashAlive(h, rec);          // 还活着 + 同一进程 + 还最小化
+            if (alive && !onDesktop(h)) continue;    // 还在别的桌面：继续存着
+            _offDesktop.Remove(h);
+            var w = rec.W;
+            if (!alive || _closedWins.ContainsKey(h))
+            {
+                if (w.TexKey != 0) { try { _layer?.DropTexture(w.TexKey); } catch { } }
+                continue;
+            }
+            var g = GetOrCreateGroup(w.ExePath);
+            w.GroupId = g.Id;
+            w.InStack = true;
+            w.Parked = false;
+            w.MovedByUs = false;
+            w.Fresh = false;
+            w.AdoptFrom = null;
+            g.Wins.Add(w);
+            _wins[h] = w;
+            back++;
+        }
+        return back;
+    }
+
+    /// <summary>_offDesktop 的日常清理：销毁了的、用户在别的桌面还原了的，放掉纹理。</summary>
+    private void PruneOffDesktop()
+    {
+        if (_offDesktop.Count == 0) return;
+        foreach (var h in _offDesktop.Keys.ToList())
+        {
+            var rec = _offDesktop[h];
+            if (StashAlive(h, rec)) continue;
+            _offDesktop.Remove(h);
+            if (rec.W.TexKey != 0) { try { _layer?.DropTexture(rec.W.TexKey); } catch { } }
+        }
+    }
+
+    /// <summary>
+    /// 兜底：把还跟踪着的、却已经不在当前桌面的窗口撤掉（按桌面 id 判，不看 cloak），
+    /// 并把之前撤下、现在回到当前桌面的最小化窗口接回卡片列。
+    /// 切桌面过渡期内不做 —— 那时注册表里的"当前桌面"可能还没更新，会把新桌面的窗口误撤。
+    /// </summary>
+    private void SyncDesktopMembership()
+    {
+        PruneOffDesktop();
+        if (_wins.Count == 0 && _offDesktop.Count == 0) return;
+        if (VirtualDesktop.InTransition) return;
+        // 走 120ms 缓存：这是每 250ms 一次的兜底核对，不需要强制读注册表
+        if (!VirtualDesktop.TryGetCurrentDesktopId(out var cur) || cur == Guid.Empty) return;
+        var gone = _wins.Values.Where(w => !VirtualDesktop.IsWindowOnDesktopId(w.Hwnd, cur)).ToList();
+        foreach (var w in gone) WithdrawToOtherDesktop(w);
+        var back = ReAdoptOffDesktop(h => VirtualDesktop.IsWindowOnDesktopId(h, cur));
+        if (gone.Count == 0 && back == 0) return;
+        _groups.RemoveAll(g => g.Wins.Count == 0);
+        PushScene(null);
+        RunLog.AppendFly($"stage: tick synced desktop membership (dropped {gone.Count}, back {back})");
+    }
 
     /// <summary>
     /// 缩略图列换到另一侧（设置页切换左右时调用）。开着时整列卡片弹簧滑到新的一边，
@@ -990,9 +1266,16 @@ internal sealed class StageManager : IDisposable
         try { list = await Task.Run(() => RunningApps.Enumerate()); }
         catch { return fresh; }
 
+        // 只接管"当前桌面"的窗口。别的桌面上没被 DWM 遮蔽的窗口（最小化窗口、部分自绘窗口）
+        // 光靠 Enumerate 里的 cloak 判断挡不住（见 RunningApps.Enumerate 的注释），这里按桌面 id 再筛一次。
+        // 读不到当前桌面 id（开机后还没切过桌面 / 注册表没这个值）就不过滤，保持原行为。
+        var haveCur = VirtualDesktop.TryGetCurrentDesktopId(out var cur) && cur != Guid.Empty;
+
         foreach (var a in list)
         {
             if (_wins.ContainsKey(a.Hwnd)) continue;
+            if (haveCur && !VirtualDesktop.IsWindowOnDesktopId(a.Hwnd, cur)) continue;   // 别的桌面上的
+            if (_closedWins.ContainsKey(a.Hwnd)) continue;            // 用户点了 ✕，应用还没真销毁窗口
             if (a.Minimized) continue;
             if (Native.IsWindowHigherIntegrity(a.Hwnd)) continue;    // 提权窗口不接管（也搬不动）
             var rect = RunningApps.VisibleRectPx(a.Hwnd) ?? RunningApps.WindowRectPx(a.Hwnd);
@@ -1123,7 +1406,184 @@ internal sealed class StageManager : IDisposable
     private int IconTexFor(string exe) =>
         !string.IsNullOrEmpty(exe) && _iconTex.TryGetValue(exe, out var key) ? key : 0;
 
-    // ---------------- 切换 ----------------
+    /// <summary>
+    /// 缩略图右上角 ✕ 的两张贴图（常态 / 指针压上去的 macOS 红）。整列卡片共用，上传一次即可。
+    /// 贴图生成失败只是没有 ✕（CloseTexKey = 0），不影响其它功能。
+    /// </summary>
+    private void EnsureCloseGlyphs()
+    {
+        var layer = _layer;
+        if (layer == null || _closeTex != 0 || _closeHotTex != 0) return;
+        try
+        {
+            var normal = _nextTex++;
+            var hot = _nextTex++;
+            layer.UploadTexture(normal, CloseGlyph(96, hot: false), mips: true);
+            layer.UploadTexture(hot, CloseGlyph(96, hot: true), mips: true);
+            _closeTex = normal;
+            _closeHotTex = hot;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage: close glyph upload failed " + ex.Message);
+            _closeTex = 0;
+            _closeHotTex = 0;
+        }
+    }
+
+    /// <summary>
+    /// 画一个 ✕ 圆钮：圆底 + 两条 45° 白线。
+    /// 直接算像素而不是走 WPF 绘图：这张图会被渲染层当纹理采样，尺寸固定、抗锯齿只要 1px，
+    /// 自己算最省事，也不受 UI 线程/布局影响。
+    /// </summary>
+    internal static BitmapSource CloseGlyph(int size, bool hot)
+    {
+        size = Math.Max(16, size);
+        var stride = size * 4;
+        var px = new byte[stride * size];
+        var half = size / 2.0;
+        var radius = half - Math.Max(1.0, size * 0.02);      // 留 1~2px 边，纹理采样不会切到圆的边缘
+        var arm = half * 0.34;                                // 叉的臂长（从圆心量）
+        var stroke = Math.Max(1.6, size * 0.085);             // 线宽
+        // 常态：半透明黑（压在缩略图上够醒目，又不抢画面）；热态：macOS 的关闭红
+        double cr = hot ? 0xFF : 0x12, cg = hot ? 0x5F : 0x12, cb = hot ? 0x57 : 0x14;
+        var baseAlpha = hot ? 1.0 : 0.62;
+        for (var y = 0; y < size; y++)
+        {
+            for (var x = 0; x < size; x++)
+            {
+                var dx = x + 0.5 - half;
+                var dy = y + 0.5 - half;
+                var inside = Math.Clamp(radius - Math.Sqrt(dx * dx + dy * dy) + 0.5, 0, 1);
+                if (inside <= 0) continue;                     // 圆外全透明
+
+                // 叉：两条 45° 直线（y=x 与 y=-x），取"到线的距离"做 1px 抗锯齿
+                var onArm = Math.Abs(dx) <= arm && Math.Abs(dy) <= arm;
+                var d1 = Math.Abs(dx - dy) / Math.Sqrt(2);
+                var d2 = Math.Abs(dx + dy) / Math.Sqrt(2);
+                var k = onArm ? Math.Clamp(stroke / 2 - Math.Min(d1, d2) + 0.5, 0, 1) : 0;
+
+                // 白叉盖在圆底上：颜色按 k 混合；叉自己不透明白（k→1 时 alpha 也是 1）
+                var r = (byte)Math.Round(cr * (1 - k) + 255 * k);
+                var g = (byte)Math.Round(cg * (1 - k) + 255 * k);
+                var b = (byte)Math.Round(cb * (1 - k) + 255 * k);
+                var a = Math.Max(baseAlpha * inside, k);
+
+                var o = y * stride + x * 4;
+                px[o] = b;                 // BGRA：和 UploadTexture 转 Pbgra32 前的顺序一致
+                px[o + 1] = g;
+                px[o + 2] = r;
+                px[o + 3] = (byte)Math.Round(Math.Clamp(a, 0, 1) * 255);
+            }
+        }
+        var bmp = BitmapSource.Create(size, size, 96, 96, PixelFormats.Bgra32, null, px, stride);
+        bmp.Freeze();
+        return bmp;
+    }
+
+    /// <summary>
+    /// 点了缩略图右上角的 ✕：把这扇窗口关掉、卡片从列里移除。
+    ///
+    /// 走 WM_CLOSE（和点窗口自己的关闭按钮完全一样：有未保存内容的应用照样会弹确认），
+    /// 不做 TerminateProcess。这里有两个必须照顾的真实现：
+    ///
+    /// 1) 卡片列里的窗口多半被我们停到了屏幕外（`Parked`）。应用收到 WM_CLOSE 后如果弹
+    ///    "未保存"确认框，那个框是相对 owner 定位的 —— owner 在屏幕外，框也在屏幕外：
+    ///    用户既看不到也点不到，窗口永远关不掉。所以**先把它摆回原位再关**。
+    ///    代价是关掉前窗口会在原位闪一下（多数应用 100~300ms 内就没了）。
+    /// 2) Electron 系常把 WM_CLOSE 当成"隐藏窗口"甚至干脆不理。所以卡片先撤、窗口记进
+    ///    <see cref="_closedWins"/>（发现逻辑不再把它抓回来变成卡片）；800ms 后复查，
+    ///    还活着且可见就搬回屏幕内 —— 不然它会永远停在屏幕外，那才是真的"窗口丢了"。
+    /// </summary>
+    private void OnCardCloseRequested(int quadId)
+    {
+        if (!_enabled || _suspended) return;
+        var win = _wins.Values.FirstOrDefault(w => w.StackQuadId == quadId);
+        if (win == null) return;
+        if (_busy || _mode != Mode.Idle)
+        {
+            RunLog.AppendFly($"stage: close ignored (busy mode={_mode}) hwnd={win.Hwnd}");
+            return;
+        }
+        var hwnd = win.Hwnd;
+        var orig = win.OrigPx;
+        var wasParked = win.Parked || win.MovedByUs;
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        RunLog.AppendFly($"stage: close card hwnd={hwnd} exe={System.IO.Path.GetFileName(win.ExePath)} " +
+                         $"iconic={Native.IsIconic(hwnd)} parked={win.Parked}");
+
+        // 先把卡片从列里撤掉：用户点完就该立刻看到它消失（其它卡弹簧滑到位）
+        _wins.Remove(hwnd);
+        _groups.FirstOrDefault(g => g.Id == win.GroupId)?.Wins.Remove(win);
+        _groups.RemoveAll(g => g.Wins.Count == 0);
+        if (ReferenceEquals(_hoverWin, win)) _hoverWin = null;
+        if (win.TexKey != 0) { try { _layer?.DropTexture(win.TexKey); } catch { } }
+        _closedWins[hwnd] = (pid, _clock.ElapsedMilliseconds);
+        PushScene(SteadyScene());
+
+        // 被我们停到屏幕外的：先摆回原位，确认框才有地方弹出来（见上面注释 1）
+        if (wasParked && !Native.IsIconic(hwnd) && RunningApps.IsUsableRect(orig))
+        {
+            try
+            {
+                Native.SetWindowPos(hwnd, IntPtr.Zero, (int)orig.Left, (int)orig.Top,
+                    (int)orig.Width, (int)orig.Height, 0x0004 | 0x0010);   // NOSIZE|NOZORDER|NOACTIVATE
+            }
+            catch { /* 摆不回去也照常发关闭：宁可闪一下也别不关 */ }
+        }
+
+        try { Native.PostMessageW(hwnd, (uint)Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }
+        catch (Exception ex) { RunLog.AppendFly("stage: close failed " + ex.Message); }
+
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            try
+            {
+                var alive = Native.IsWindow(hwnd);
+                var visible = alive && Native.IsWindowVisible(hwnd);
+                var iconic = alive && Native.IsIconic(hwnd);
+                // 只记结果，不再动窗口：应用把窗口藏起来（Electron 常见）本来就是它的"关闭语义"，
+                // 硬 show 回来会变成"点了 ✕ 它又冒出来"。窗口还留在屏幕上的情况同理 ——
+                // 它现在停在原位、用户能自己操作，比被反复搬来搬去好。
+                RunLog.AppendFly($"stage: close result hwnd={hwnd} alive={alive} visible={visible} iconic={iconic}" +
+                                 (alive && visible && !iconic ? " (kept out of stack until destroyed)" : ""));
+            }
+            catch { /* 复查失败不影响关窗本身 */ }
+            _onChanged?.Invoke();
+        };
+        timer.Start();
+        _onChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 清理"被 ✕ 掉"的记录。三种情况放开：
+    ///  · 窗口真销毁了（正常关闭，最常见）；
+    ///  · HWND 被系统复用给了别的进程（pid 变了，说明不是原来那个窗口）；
+    ///  · 记了一段时间（<see cref="ClosedWinGraceMs"/>）后窗口仍可见且不在最小化 —— 说明
+    ///    应用弹了「未保存」确认框、用户点了取消，窗口本来就该留着：放回去重新接管。
+    /// 刻意**不**按"一可见就放开"：关窗前后我们自己会把被停到屏幕外的窗口摆回原处，
+    /// 立刻按可见性放开的话，发现逻辑马上又把它收成卡片、再停回屏幕外 ——
+    /// 用户看到的就是"点了叉，缩略图又冒出来"。宽限期就是为了避开这段抖动。
+    /// </summary>
+    private void PruneClosedWins()
+    {
+        if (_closedWins.Count == 0) return;
+        var now = _clock.ElapsedMilliseconds;
+        foreach (var (hwnd, rec) in _closedWins.ToList())
+        {
+            if (!Native.IsWindow(hwnd)) { _closedWins.Remove(hwnd); continue; }
+            Native.GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid != rec.Pid) { _closedWins.Remove(hwnd); continue; }
+            if (now - rec.At < ClosedWinGraceMs) continue;
+            if (Native.IsIconic(hwnd) || !Native.IsWindowVisible(hwnd)) continue;
+            var r = RunningApps.VisibleRectPx(hwnd);
+            if (r == null || !RunningApps.IsUsableRect(r.Value)) continue;
+            _closedWins.Remove(hwnd);
+            RunLog.AppendFly($"stage: closed win still open after {now - rec.At}ms, re-adopt hwnd={hwnd}");
+        }
+    }
 
     /// <summary>
     /// 切到某一组。prefer = 用户点中的那一扇卡片对应的窗口：它要成为舞台上"独占前台"的那扇
@@ -1140,6 +1600,10 @@ internal sealed class StageManager : IDisposable
             return;
         }
         var toStack = _wins.Values.Where(w => !w.InStack).ToList();
+        // "在卡片列里但真窗口还在屏幕上"的（切桌面后发现的新窗口）也要一起收走，
+        // 否则它留在屏幕上，卡片又显示着 —— 台前调度界面上多出一个真界面
+        var toStageSet = new HashSet<Win>(toStage);
+        toStack.AddRange(_wins.Values.Where(w => !toStageSet.Contains(w) && w.InStack && StackWinStillOnScreen(w)));
         var active = prefer != default ? toStage.FindIndex(w => w.Hwnd == prefer) : -1;
         await TransitionAsync(toStack, toStage, activeIndex: active, clicked: prefer);
         // 切过去之后把组里的主窗口带前台：macOS 点缩略图 = 这组变成"正在用"的那组
@@ -1724,6 +2188,12 @@ internal sealed class StageManager : IDisposable
                 IconTexKey = IconTexFor(w.ExePath),
                 IconRatio = StageLayout.BadgeRatio,
                 IconRadiusRatio = StageLayout.BadgeRadiusRatio,
+                // 右上角 ✕：只有卡片列里的静态卡有（飞行代理和舞台上的真窗口都没有）
+                CloseTexKey = _closeTex,
+                CloseHotTexKey = _closeHotTex,
+                // 用卡片宽度的比例表示，这样卡片随列宽缩小时 ✕ 跟着按比例小，
+                // 但整体大小按 DIP 定（19 DIP 直径 ≈ macOS 那个关闭钮的手感）。
+                CloseRatio = _layout.CardWidth > 1 ? CloseBadgeDip * _layout.Dpi / _layout.CardWidth : 0.17,
             };
             scene.Back.Add(q);
         }
@@ -1943,8 +2413,26 @@ internal sealed class StageManager : IDisposable
         EnterBusy();
         try
         {
-            // 清掉已经关掉的窗口
+            // 切桌面待办：台前调度正忙时挂起的桌面刷新，空闲这一轮补做（与正常发现同一节奏）
+            if (_desktopSwitchQueued)
+            {
+                _desktopSwitchQueued = false;
+                await DesktopSwitchRefreshCore();
+                return;   // 本轮已完成完整的"撤旧 + 发现 + 空桌面隐藏"，不再重复普通刷新
+            }
+
+            // 清掉已经关掉的窗口；窗口还在但被藏起来的（桌面图标提示气泡被 explorer 收回、
+            // 应用自己退到托盘）一并撤卡 —— 屏幕上已经没有它的内容，卡片留着就是一张
+            // 点不开的白卡（12-07 实锤：tooltips_class32 被当成应用接管、停到屏幕外后
+            // explorer 把它隐藏，卡片却一直留在列里，点进去只有角标啥都没有）。
+            // 最小化不算"藏起来"：最小化窗口有还原语义，卡片要保留。
+            PruneClosedWins();
             var dead = _wins.Values.Where(w => !Native.IsWindow(w.Hwnd)).ToList();
+            var hidden = _wins.Values.Where(w => Native.IsWindow(w.Hwnd) &&
+                !Native.IsWindowVisible(w.Hwnd) && !Native.IsIconic(w.Hwnd)).ToList();
+            foreach (var w in hidden)
+                RunLog.AppendFly($"stage: drop hidden window hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}");
+            dead.AddRange(hidden);
             if (dead.Count > 0)
             {
                 foreach (var w in dead)
@@ -1956,6 +2444,10 @@ internal sealed class StageManager : IDisposable
                 _groups.RemoveAll(g => g.Wins.Count == 0);
                 PushScene(null);
             }
+
+            // 只留当前桌面的窗口（按桌面 id 判，不看 cloak）；切回来时把之前撤下的最小化窗口接回卡片列。
+            // 切桌面过渡期内它自己跳过 —— 那时注册表里的"当前桌面"可能还没更新。
+            SyncDesktopMembership();
 
             var fresh = await DiscoverAsync();
             if (fresh.Count > 0)
@@ -1992,10 +2484,23 @@ internal sealed class StageManager : IDisposable
                 _revealQueued = false;
                 RevealStageLayers();
             }
+
+            // 图层被我们自己藏起来了（空桌面 / 全屏），但现在列里有卡片 → 放回来。
+            // 以前没有这条：隐藏之后只有"下一次切桌面 / 退出全屏 / 交接动画"会再显示，
+            // 切回来时若没有新窗口被发现，台前调度就一直不出现（12-08 用户反馈）。
+            if (_layersHidden && !_suspended && _wins.Values.Any(w => w.InStack && w.TexKey != 0))
+                RevealStageLayers();
         }
         catch (Exception ex) { RunLog.AppendFly("stage: tick failed " + ex.Message); }
         finally { LeaveBusy(); }
     }
+
+    /// <summary>
+    /// 这扇窗口"该在卡片列里"，但真窗口还留在屏幕上（没停到屏幕外、也没最小化）。
+    /// 切桌面后一次发现多扇窗口时，别的组的新窗口正好落在这个状态：卡片显示了、真窗口也还在屏幕上
+    /// （12-08 用户反馈"缩略图还显示但桌面上显示两个界面"）。必须补进 toStack 让它被挪走。
+    /// </summary>
+    private static bool StackWinStillOnScreen(Win w) => !w.Parked && !Native.IsIconic(w.Hwnd);
 
     /// <summary>
     /// 新出现的窗口：它那一组直接上舞台（macOS：从 Dock 打开的应用占住舞台），其余组让位进卡片列。
@@ -2010,8 +2515,12 @@ internal sealed class StageManager : IDisposable
 
         var toStage = _groups.FirstOrDefault(g => g.Id == target.GroupId)?.Wins.ToList() ?? new List<Win>();
         if (!toStage.Contains(target)) toStage.Add(target);
-        // 同组里已经在舞台上的窗口保持原位（只是重新排版）
-        var toStack = _wins.Values.Where(w => w.GroupId != target.GroupId && !w.InStack).ToList();
+        // 同组里已经在舞台上的窗口保持原位（只是重新排版）。
+        // 别的组的窗口：已经在卡片列的要保持（它们已被挪到屏幕外），"在列里但真窗口还在屏幕上"的
+        // （刚发现的新窗口就是这种）也要收进来 —— 不然它会留下一张卡片 + 一个真窗口。
+        var toStack = _wins.Values
+            .Where(w => w.GroupId != target.GroupId && (!w.InStack || StackWinStillOnScreen(w)))
+            .ToList();
 
         await TransitionAsync(toStack, toStage);
     }

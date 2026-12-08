@@ -142,11 +142,16 @@ float4 PSMain(VSOut i) : SV_Target
 
             CreateHiddenWindow(_width, _height);
             if (_hwnd == IntPtr.Zero) return false;
+            StartupTrace.Mark("dcomp hidden window ready");
 
             CreateDevice();
+            StartupTrace.Mark("dcomp device ready");
             CreateSwapChain();
+            StartupTrace.Mark("dcomp swapchain ready");
             CreatePipeline();
+            StartupTrace.Mark("dcomp pipeline ready");
             BindComposition();
+            StartupTrace.Mark("dcomp composition bound");
             return true;
         }
         catch (Exception ex)
@@ -203,6 +208,7 @@ float4 PSMain(VSOut i) : SV_Target
 
     private void CreateDevice()
     {
+        StartupTrace.Mark("d3d11 create device begin");
         D3D11.D3D11CreateDevice(
             null,
             DriverType.Hardware,
@@ -217,6 +223,7 @@ float4 PSMain(VSOut i) : SV_Target
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
         using var factory = adapter.GetParent<IDXGIFactory2>();
+        StartupTrace.Mark("swapchain factory ready");
 
         var desc = new SwapChainDescription1
         {
@@ -234,6 +241,7 @@ float4 PSMain(VSOut i) : SV_Target
         };
 
         _swapChain = factory.CreateSwapChainForComposition(_device, desc);
+        StartupTrace.Mark("swapchain created");
 
         try
         {
@@ -267,7 +275,9 @@ float4 PSMain(VSOut i) : SV_Target
     private void CreatePipeline()
     {
         var vsBlob = Compiler.Compile(Hlsl, "VSMain", "flyVS", "vs_4_0");
+        StartupTrace.Mark("shader vs compiled");
         var psBlob = Compiler.Compile(Hlsl, "PSMain", "flyPS", "ps_4_0");
+        StartupTrace.Mark("shader ps compiled");
 
         _vs = _device.CreateVertexShader(vsBlob.Span);
         _ps = _device.CreatePixelShader(psBlob.Span);

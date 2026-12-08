@@ -64,6 +64,15 @@ internal struct StageQuad
     public double IconRatio;
     /// <summary>角标圆角 = 角标边长 × 这个比例。</summary>
     public double IconRadiusRatio;
+    /// <summary>
+    /// 卡片右上角的 ✕（关闭）贴图：0 = 这张卡没有 ✕（飞行代理、舞台上正盖着真窗口的卡都没有）。
+    /// 平时不显示，指针移到卡片右上角那一小块才淡入 —— 显隐由渲染线程按指针位置自己驱动。
+    /// </summary>
+    public int CloseTexKey;
+    /// <summary>指针压在 ✕ 上时的贴图（macOS 红）。0 = 不变色。</summary>
+    public int CloseHotTexKey;
+    /// <summary>✕ 边长 = 卡片宽度 × 这个比例（卡片悬停放大时一起放大）。</summary>
+    public double CloseRatio;
 }
 
 /// <summary>一次完整的舞台场景（不可变；UI 线程构建，渲染线程整份读取）。</summary>
@@ -130,6 +139,13 @@ float4 PSMain(VSOut i) : SV_Target
     float ds = sdRoundRect(i.g.xy - float2(0.0f, blur * 0.6f), size * 0.5f, r);
     float sh = i.a.y * saturate(1.0f - ds / blur);
     sh = sh * sh * (3.0f - 2.0f * sh);                // soften the falloff
+    // Shadow must only appear OUTSIDE the content shape. The SDF is negative inside,
+    // so saturate(1 - ds/blur) saturates to 1 there: while the quad is semi-transparent
+    // (the 90ms proxy fade-out) that pure-black layer is mixed in as sh*(1-ca), making
+    // the blend a*tex + (1-a)*(1-sh)*bg -- the background loses sh of its weight and the
+    // whole window rect darkens by ~10% for the duration of the fade. Static cards have
+    // ca=1, which is why this is invisible everywhere except during the cross-fade.
+    sh *= (1.0f - cover);
 
     // Proxy textures are opaque window screenshots: do NOT multiply by the texture's
     // own alpha - GDI bitmaps often leave it at 0, which would make the whole card vanish.
@@ -218,6 +234,15 @@ float4 PSMain(VSOut i) : SV_Target
         public bool HitTest;
         public int IconTexKey;
         public double IconRatio, IconRadiusRatio;
+        public int CloseTexKey;
+        public int CloseHotTexKey;
+        public double CloseRatio;
+        /// <summary>右上角 ✕ 的显示度 0..1：指针挪到卡片右上角才淡入，移开就淡出。</summary>
+        public double CloseAlpha;
+        /// <summary>指针正压在 ✕ 上（用红贴图）。</summary>
+        public bool CloseHot;
+        /// <summary>✕ 在屏幕上的中心与边长（渲染线程每帧算，UI 线程点选用）。</summary>
+        public double CloseCx, CloseCy, ClosePx;
         public bool Seen;
         public bool Animating;
         /// <summary>入场代理：到位后配合 _enterPending 触发 EnterDone（渲染线程读）。</summary>
@@ -338,8 +363,18 @@ float4 PSMain(VSOut i) : SV_Target
     /// <summary>最新场景里"能吃点击的卡片矩形"（屏幕物理像素）+ 对应 id。渲染线程写、UI 线程读。</summary>
     private readonly object _hitLock = new();
     private (int Id, WRect Rect)[] _hitCards = Array.Empty<(int, WRect)>();
+    /// <summary>
+    /// 当前"已经显出来的右上角 ✕"热区（屏幕物理像素）。和 _hitCards 一样每帧刷新：
+    /// 只有淡入超过一半的 ✕ 才进这张表，避免用户刚把鼠标扫过角落就误关窗口。
+    /// </summary>
+    private (int Id, WRect Rect)[] _hitCloses = Array.Empty<(int, WRect)>();
     private int _hoverId;
     private bool _trackingLeave;
+    /// <summary>指针上一次是不是在背景层（缩略图列）范围内：用来在"离开"那一下叫醒渲染线程收 ✕。</summary>
+    private bool _ptWasIn;
+    private long _ptWakeAt;
+    /// <summary>还有 ✕ 亮着（渲染线程读，钩子线程用它决定"指针离开列也要叫醒一次"）。</summary>
+    private volatile bool _closeVisible;
     /// <summary>绘制排序用的复用列表（每帧不清空重建会产生 GC，动画期间 60fps）。</summary>
     private readonly List<QuadRt> _drawOrder = new();
 
@@ -351,6 +386,11 @@ float4 PSMain(VSOut i) : SV_Target
     public event Action<int, int>? Click;
     /// <summary>悬停的卡片 id 变了（0 = 没有悬停）。UI 线程回调。</summary>
     public event Action<int>? HoverChanged;
+    /// <summary>
+    /// 点了卡片右上角的 ✕：参数是卡片 id。UI 线程回调（WndProc 就在 UI 线程）。
+    /// 真正的关窗由调度器做（它才知道 id 对应的 hwnd）—— 这里只负责"点中了"。
+    /// </summary>
+    public event Action<int>? CloseRequested;
     /// <summary>一段动画收敛（所有弹簧到位、所有淡入淡出走完）时回调一次。</summary>
     public event Action? Settled;
 
@@ -536,7 +576,16 @@ float4 PSMain(VSOut i) : SV_Target
         {
             var x = (short)(lParam.ToInt64() & 0xFFFF);
             var y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
-            try { Click?.Invoke(_back.X + x, _back.Y + y); } catch { }
+            var sx = _back.X + x;
+            var sy = _back.Y + y;
+            // 右上角 ✕ 优先：它压在卡片里，不先判的话点 ✕ 会变成"切换到这个窗口"
+            var closeId = HitClose(sx, sy);
+            if (closeId != 0)
+            {
+                try { CloseRequested?.Invoke(closeId); } catch { }
+                return IntPtr.Zero;
+            }
+            try { Click?.Invoke(sx, sy); } catch { }
             return IntPtr.Zero;
         }
         return Native.DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -557,6 +606,22 @@ float4 PSMain(VSOut i) : SV_Target
 
     /// <summary>UI 线程用：屏幕坐标命中的卡片 id（含悬停展开后的实际矩形）。</summary>
     public int HitCardId(int sx, int sy) => HitCard(sx, sy);
+
+    /// <summary>屏幕坐标命中的、已经显示出来的右上角 ✕（0 = 没命中）。</summary>
+    private int HitClose(int sx, int sy)
+    {
+        (int Id, WRect Rect)[] list;
+        lock (_hitLock) list = _hitCloses;
+        for (var i = list.Length - 1; i >= 0; i--)
+        {
+            var r = list[i].Rect;
+            if (sx >= r.Left && sx <= r.Right && sy >= r.Top && sy <= r.Bottom) return list[i].Id;
+        }
+        return 0;
+    }
+
+    /// <summary>自检用：屏幕坐标命中的右上角 ✕（含"必须已经显出来"的门槛）。</summary>
+    public int HitCloseId(int sx, int sy) => HitClose(sx, sy);
 
     private void UpdateHover(int id)
     {
@@ -590,6 +655,21 @@ float4 PSMain(VSOut i) : SV_Target
     {
         _lastPt = new Native.POINT { X = x, Y = y };
         _havePt = true;
+        // 卡片右上角 ✕ 的显隐跟着指针：指针在缩略图列里移动、或者刚从里面出来，
+        // 都要叫醒渲染线程跑一帧 —— 静止时它是在 _wake.WaitOne(-1) 上无限等待的。
+        // 只认背景层窗口矩形（它就是缩略图列），指针在别处乱动不唤醒。
+        var inBack = _back.Hwnd != IntPtr.Zero &&
+                     x >= _back.X && x <= _back.X + _back.W &&
+                     y >= _back.Y && y <= _back.Y + _back.H;
+        var changed = inBack != _ptWasIn;
+        _ptWasIn = inBack;
+        if (!inBack && !changed && !_closeVisible) return;
+        var now = _clock.ElapsedMilliseconds;
+        if (changed || now - _ptWakeAt >= 12)
+        {
+            _ptWakeAt = now;
+            _wake.Set();
+        }
     }
 
     private void ApplyDodge(bool dodge)
@@ -709,16 +789,129 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    /// <summary>
+    /// ✕ 的边长与距角内缩（物理像素）。绘制、悬停、命中、自检都调这一份，避免各处算法漂移。
+    /// cardWidthPx 传"未悬停放大"的卡片宽，ratio 见 <see cref="StageQuad.CloseRatio"/>。
+    /// </summary>
+    internal static (double Size, double Inset) CloseBadgeMetrics(double cardWidthPx, double ratio)
+    {
+        var b = Math.Max(10.0, cardWidthPx * ratio);
+        return (b, b * 0.42);
+    }
+
+    /// <summary>
+    /// 某张卡右上角 ✕ 在屏幕上的几何：中心 (cx, cy) 和边长 size（物理像素）。
+    /// 返回 false = 这张卡没有 ✕（飞行代理 / 舞台上的卡）。
+    ///
+    /// 位置跟着**当帧显示矩形**（悬停放大的实际大小）的右上角走 —— 用户看到的是放大后的角，
+    /// ✕ 就得贴在那个角上；若钉在"未放大"的角上，悬停时会浮在缩略图内部、看着不像贴角。
+    /// 绘制、悬停判定、点击命中、自检全部走这一处，避免"看得见"和"点得到"对不上。
+    /// </summary>
+    private bool CloseBadgeGeometry(QuadRt rt, out double cx, out double cy, out double size,
+        out double offX, out double offY)
+    {
+        cx = cy = size = offX = offY = 0;
+        if (rt.CloseTexKey == 0) return false;
+        var dr = DisplayRect(rt);
+        var dTilt = rt.Tilt;
+        if (rt.Dg > 0.001) dTilt *= Math.Max(0, 1 - rt.Dg * 1.4);
+
+        var (b, inset) = CloseBadgeMetrics(dr.Width, rt.CloseRatio);
+        offX = dr.Width - inset - b;            // 卡片局部坐标：✕ 的左上角
+        offY = inset;
+        var xf = MakeTilt(dr, dTilt);
+        xf.Project(offX + b / 2, offY + b / 2, out cx, out cy);
+        size = b;
+        return true;
+    }
+
+    /// <summary>
+    /// 自检用：某张卡 ✕ 的屏幕中心（物理像素）。没有这张卡 / 这张卡没有 ✕ 时返回 null。
+    /// 只读 _rts 快照，不参与任何状态变更。
+    /// </summary>
+    public (int X, int Y)? CloseBadgeCenterOf(int quadId)
+    {
+        foreach (var rt in _rts.Values)
+        {
+            if (rt.Id != quadId || rt.Above || !rt.HitTest) continue;
+            if (!CloseBadgeGeometry(rt, out var cx, out var cy, out _, out _, out _)) return null;
+            return ((int)Math.Round(cx), (int)Math.Round(cy));
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 卡片右上角 ✕ 的显隐：指针挪到卡片右上角那一小块才淡入，移开就淡出。
+    /// 位置用卡片当帧的显示矩形（悬停放大、邻卡推挤、避让位移都算进去）加同一个透视变换投影，
+    /// 所以 ✕ 是"贴在那张斜卡片右上角"的，不是浮在屏幕上。
+    /// </summary>
+    private void UpdateCloseBadges(double dt)
+    {
+        var hp = _havePt;
+        var px = _lastPt.X;
+        var py = _lastPt.Y;
+        var anyOn = false;
+        foreach (var rt in _rts.Values)
+        {
+            if (rt.Above || !rt.HitTest || rt.CloseTexKey == 0 || rt.Alpha <= 0.05)
+            {
+                rt.CloseAlpha = 0;
+                rt.CloseHot = false;
+                continue;
+            }
+            if (!CloseBadgeGeometry(rt, out var cx, out var cy, out var b, out _, out _))
+            {
+                rt.CloseAlpha = 0;
+                rt.CloseHot = false;
+                continue;
+            }
+            rt.CloseCx = cx; rt.CloseCy = cy; rt.ClosePx = b;
+
+            // 热点比 ✕ 本身大一圈：用户得能"移到右上角"就把 ✕ 引出来，不能要求精准压在钮上。
+            // 已显示时用大得多的半径（迟滞）：悬停会把卡片放大 12%、✕ 跟着往外挪十几像素，
+            // 用同一个半径的话指针会在"够得着/够不着"之间反复跳，表现成 ✕ 一闪一闪。
+            var reach = b * (rt.CloseAlpha > 0.10 ? 1.9 : 0.95);
+            var near = hp && Math.Abs(px - cx) <= reach && Math.Abs(py - cy) <= reach;
+            var hot = near && Math.Abs(px - cx) <= b * 0.62 && Math.Abs(py - cy) <= b * 0.62;
+            var hotChanged = hot != rt.CloseHot;
+            rt.CloseHot = hot;
+
+            var target = near ? 1.0 : 0.0;
+            var before = rt.CloseAlpha;
+            rt.CloseAlpha += (target - rt.CloseAlpha) * Math.Min(1.0, dt * (near ? 24 : 17));
+            if (Math.Abs(rt.CloseAlpha - target) < 0.004) rt.CloseAlpha = target;
+
+            // 只有"还在动"才要求重绘：✕ 完全显出来以后静止不动，别让渲染线程空转
+            if (Math.Abs(rt.CloseAlpha - before) > 0.0008 || hotChanged)
+            {
+                rt.Animating = true;
+                _back.Animating = true;
+            }
+            if (rt.CloseAlpha > 0.004) anyOn = true;
+        }
+        _closeVisible = anyOn;
+    }
+
     /// <summary>把"现在能吃点击的卡片矩形"同步给 UI 线程（每帧刷新，卡片在动画中也能点准）。</summary>
     private void RefreshHitCards()
     {
         List<(int, WRect)>? list = null;
+        List<(int, WRect)>? closes = null;
         foreach (var rt in _rts.Values)
         {
             if (!rt.HitTest || rt.Above || rt.Alpha <= 0.01) continue;
             (list ??= new List<(int, WRect)>()).Add((rt.Id, DisplayRect(rt)));
+            // ✕ 淡入过半才可点：鼠标扫过角落那一下不该把窗口关掉
+            if (rt.CloseTexKey == 0 || rt.CloseAlpha < 0.55 || rt.ClosePx < 6) continue;
+            var b = rt.ClosePx;
+            (closes ??= new List<(int, WRect)>()).Add((rt.Id,
+                new WRect(rt.CloseCx - b * 0.62, rt.CloseCy - b * 0.62, b * 1.24, b * 1.24)));
         }
-        lock (_hitLock) _hitCards = list != null ? list.ToArray() : Array.Empty<(int, WRect)>();
+        lock (_hitLock)
+        {
+            _hitCards = list != null ? list.ToArray() : Array.Empty<(int, WRect)>();
+            _hitCloses = closes != null ? closes.ToArray() : Array.Empty<(int, WRect)>();
+        }
     }
 
     private void CreateDevice()
@@ -1140,6 +1333,9 @@ float4 PSMain(VSOut i) : SV_Target
         // 悬停展开时把上下相邻的卡片推开（中心距离越近推得越多，跟着展开程度连续变化）
         ComputeHoverPush(dt);
 
+        // 卡片右上角 ✕ 的显隐（指针挪到角上才淡入）
+        UpdateCloseBadges(dt);
+
         // 避让判定（12-06 用户要求）：
         //   · 有应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）→ 整列让开；
         //   · 拖着窗口靠近列 → 提前让开；
@@ -1266,6 +1462,9 @@ float4 PSMain(VSOut i) : SV_Target
             rt.IconTexKey = q.IconTexKey;
             rt.IconRatio = q.IconRatio > 0 ? q.IconRatio : StageLayout.BadgeRatio;
             rt.IconRadiusRatio = q.IconRadiusRatio > 0 ? q.IconRadiusRatio : StageLayout.BadgeRadiusRatio;
+            rt.CloseTexKey = q.CloseTexKey;
+            rt.CloseHotTexKey = q.CloseHotTexKey;
+            rt.CloseRatio = q.CloseRatio > 0 ? q.CloseRatio : 0.17;
             rt.Seen = true;
 
             var alphaChanged = Math.Abs(rt.ToAlpha - q.Alpha) > 1e-4 || rt.AlphaStart >= 0;
@@ -1328,6 +1527,16 @@ float4 PSMain(VSOut i) : SV_Target
                 : rt.RadiusPx;
             var xf = MakeTilt(dr, dTilt);
             PushQuad(t, rt.TexKey, dr.Width, dr.Height, radius, sp, sa, rt.Alpha, false, xf);
+
+            // 右上角 ✕（平时不显示，指针挪到卡片右上角才淡入）。用卡片同一个透视变换画，
+            // 所以它贴在斜卡片的角上；贴图是"圆底 + 白叉"，useTexAlpha 让圆外全透明。
+            if (rt.CloseTexKey != 0 && rt.CloseAlpha > 0.004 &&
+                CloseBadgeGeometry(rt, out _, out _, out var cb, out var coffX, out var coffY))
+            {
+                var key = rt.CloseHot && rt.CloseHotTexKey != 0 ? rt.CloseHotTexKey : rt.CloseTexKey;
+                PushQuad(t, key, cb, cb, cb * 0.5, cb * 0.18, 0.34, rt.Alpha * rt.CloseAlpha, true, xf,
+                    coffX, coffY);
+            }
 
             // 应用角标：挂在卡片靠外下角。用卡片同一个透视变换画 ——
             // 以前角标是正对着画的（tilt=0），卡片一斜角标就悬空、和卡片边缘对不上。

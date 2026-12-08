@@ -123,23 +123,36 @@ internal static class Installer
         }
 
         progress?.Invoke("正在写开机自启…", 88);
-        using (var run = Registry.CurrentUser.CreateSubKey(InstallInfo.RunKey, true))
-        {
-            if (opt.AutoStart)
-            {
-                run?.SetValue(InstallInfo.RegName, "\"" + exePath + "\"", RegistryValueKind.String);
-                log?.Invoke("开机自启：HKCU\\...\\Run\\" + InstallInfo.RegName + " = \"" + exePath + "\"");
-            }
-            else
-            {
-                run?.DeleteValue(InstallInfo.RegName, false);
-                log?.Invoke("未开启开机自启");
-            }
-        }
+        // 开机自启交给主程序自己注册（"用户登录时"计划任务，失败会自动退回 Run 键）。
+        // 安装器不再直接写 Run 键：两条路各写一遍会留下"任务 + Run 键"并存，开机两个进程抢单例锁。
+        var autoStartArg = opt.AutoStart ? "--install-autostart" : "--remove-autostart";
+        var autoStartCode = RunMainProgram(exePath, autoStartArg);
+        log?.Invoke("开机自启：" + autoStartArg + " 退出码 " + autoStartCode +
+                    (autoStartCode == 0 ? "" : "（主程序会自己退回 Run 键，详见 fly.log）"));
 
         progress?.Invoke("正在登记卸载信息…", 94);
         WriteUninstallEntry(dir, exePath);
         progress?.Invoke("完成", 100);
+    }
+
+    /// <summary>跑一下主程序的一个参数分支（--install-autostart / --remove-autostart），等它退出。</summary>
+    private static int RunMainProgram(string exePath, string args)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(exePath, args) { UseShellExecute = false });
+            if (p == null) return -1;
+            if (!p.WaitForExit(30000))
+            {
+                try { p.Kill(true); } catch { }
+                return -2;
+            }
+            return p.ExitCode;
+        }
+        catch
+        {
+            return -3;
+        }
     }
 
     private static void WriteUninstallEntry(string dir, string exePath)

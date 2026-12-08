@@ -21,8 +21,30 @@ internal static class RunningApps
         "XamlExplorerHostIslandWindow", "Windows.Internal.Shell.TabProxyWindow",
         // 第三方输入法的候选窗/状态窗类名（CiceroUIWndFrame 是 TSF 输入法窗口）
         "CiceroUIWndFrame", "SogouInputUI", "SogouPY", "SoPY_Status", "SoPY_Comp",
-        "QQPinyinUI", "QQPinyinStatus", "BaiduIME", "WeChatInputUI"
+        "QQPinyinUI", "QQPinyinStatus", "BaiduIME", "WeChatInputUI",
+        // shell 辅助窗：桌面图标的提示气泡、右键菜单、拖拽影像、任务栏缩略图 —— 都不是"应用"。
+        // 12-07 实锤：tooltips_class32 的气窗 269x89，过得了下面"面积<40000 且宽<200"的小窗过滤
+        // （宽 269），没开文件夹窗口时它就是 explorer 组的最高分 → 台前调度把它当应用接管、
+        // 停到屏幕外，缩略图列里多一张点不出内容的白卡（停靠探针 + fly.log 定位）。
+        "tooltips_class32", "SysDragImage", "#32768", "TaskListThumbnailWnd"
     };
+
+    /// <summary>
+    /// explorer.exe 里允许当"应用"的窗口类：文件窗口（CabinetWClass/ExploreWClass）、UWP 宿主
+    /// （ApplicationFrameWindow）。这个进程里还有一堆 shell 辅助窗（提示气泡、菜单、托盘飞出页……），
+    /// 其中带标题/够大的能骗过面积过滤；没开文件夹窗口时它就是最高分 → 台前调度把它当应用接管，
+    /// 缩略图列多一张点不出内容的白卡（12-07 停靠探针实锤 tooltips_class32 269x89）。类名黑名单
+    /// 抓不全（ATL:xxx、ForegroundStaging 等都在这个进程里），explorer 反向用白名单。
+    /// </summary>
+    private static readonly HashSet<string> ExplorerAppClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CabinetWClass", "ExploreWClass", "ApplicationFrameWindow"
+    };
+
+    /// <summary>explorer.exe 的窗口只有白名单里的类才算"应用"；别的进程不受限。</summary>
+    private static bool IsShellAppWindow(string path, string clsName) =>
+        !path.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase) ||
+        ExplorerAppClasses.Contains(clsName);
 
     /// <summary>
     /// 不进 Dock 的进程：输入法（候选/状态窗）+ 常驻后台工具。
@@ -153,6 +175,8 @@ internal static class RunningApps
                 if (string.IsNullOrEmpty(path)) return true;
                 if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
                 if (IsInputMethodProcess(path)) return true;
+                // explorer 的窗口按类名白名单收（提示气泡/菜单等 shell 辅助窗不算应用，见 IsShellAppWindow）
+                if (!IsShellAppWindow(path, clsName)) return true;
 
                 var title = new StringBuilder(512);
                 Native.GetWindowText(h, title, 512);
@@ -274,6 +298,8 @@ internal static class RunningApps
                     if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
                         clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
                     if (IsInputMethodProcess(path)) return true;
+                    // explorer 只认真文件窗口（白名单见 IsShellAppWindow），提示气泡/菜单窗不算
+                    if (!IsShellAppWindow(path, clsName)) return true;
 
                     var title = new StringBuilder(512);
                     Native.GetWindowText(h, title, 512);

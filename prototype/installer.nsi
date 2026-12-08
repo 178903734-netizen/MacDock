@@ -53,8 +53,8 @@ Section "MacDock"
   CreateShortcut "$SMPROGRAMS\MacDock\Uninstall MacDock.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
   CreateShortcut "$DESKTOP\MacDock.lnk" "$INSTDIR\MacDockPrototype.exe" "" "$INSTDIR\MacDockPrototype.exe" 0
 
-  ; autostart: same value name as the app's own AutoStart (HKCU Run, quoted path)
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MacDockDesktop" "$\"$INSTDIR\MacDockPrototype.exe$\""
+  ; autostart: let the app register its own "logon" scheduled task (it falls back to the Run key by itself)
+  ExecWait '"$INSTDIR\MacDockPrototype.exe" --install-autostart'
 SectionEnd
 
 Section "Uninstall"

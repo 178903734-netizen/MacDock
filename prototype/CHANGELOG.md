@@ -1,5 +1,201 @@
 # Changelog
 
+## 2026-12-08b（切桌面：按桌面 id 判归属 / 最小化卡片跟着桌面回来 / 隐藏会自愈）
+
+> 用户反馈原话：「切换桌面显示页不对 切回来 之前桌面台前调度反而消失了 看下原因」→「帮我改好」。
+
+### 根因（12-08 那一版留下的四个洞）
+1. **刷新会跨过下一次切换**：`OnDesktopSwitched` 动画忙时只记一个布尔 `_desktopSwitchQueued`，核心流程也没有"开始时在哪个桌面"的复核。
+   fly.log 23:51:37.054 切到 788388d8 → 37.767 才撤旧（晚 713ms）→ 38.725 用户已切回 → 39.706 那一轮才推场景（`groups=5`）→ 40.119 才纠成 4。
+   中间 1.6 秒屏上是两个桌面混着的卡。
+2. **按 cloak 判归属**：`IsWindowOnCurrentDesktop` 没被遮蔽就直接算"在当前桌面"，而项目自己在 `RunningApps.Enumerate` 注释里写明
+   "别的桌面的窗口有的不是 cloaked —— 最小化窗口、部分自绘窗口"。这些窗口第 1 步不撤、Tick 也不按桌面清，卡片一直留在新桌面。
+3. **最小化窗口撤掉就回不来**：撤窗口时不还原最小化的（`!IsIconic` 守卫）并直接删跟踪，而发现逻辑永远跳过最小化窗口 ——
+   台前调度本来就会把窗口最小化进卡片列，切走一次这些卡片就永久消失；那个桌面全是最小化窗口时 `_wins` 为空 → 整个图层隐藏。
+4. **空桌面判得太早、隐藏后不自愈**：只重试 4×40ms≈160ms，DWM 解除遮蔽实测 570ms+（同日志里 Dock 侧 +31/+78/+125/+171ms 全 0 个窗口）；
+   隐藏之后只有"再切桌面 / 退出全屏 / 交接动画"会显示，Tick 里 `PushScene` 只换场景、不 `Show(true)`。
+5. **切过去后"卡片在、真窗口也在"**：`DiscoverAsync` 建新窗口时一律先标 `InStack = true`，而 `SyncFreshAsync` 收 `toStack`
+   只认 `!InStack` —— 切桌面后一次发现多扇窗口，除前台组以外的窗口既不在 `toStage` 也不在 `toStack`，
+   **没人把它们挪到屏幕外**。fly.log 10:07:00.715 实录：`refreshed groups=3 wins=3` 之后紧接 `transition done toStack=0 toStage=1`
+   （3 个窗口只搬了 1 个上舞台）。用户看到的就是"缩略图还显示，桌面上却有两个界面"。
+
+### 变更（全部在 prototype/StageManager.cs）
+- `DesktopSwitchRefreshCore`：
+  - 归属判定改成**桌面 id 比较**（`TryGetCurrentDesktopId(forceRefresh:true)` + `IsWindowOnDesktopId`），读不到 id 才退回原来的 cloak 判断；
+  - 撤完立刻 `PushScene(null)`（旧场景里那些卡的纹理已释放，留着就是几张空卡）；
+  - 发现阶段：过渡期（`!VirtualDesktop.InTransition`）结束且 ≥450ms 才算"真的空"，硬上限 2.5 秒；
+  - 每次发现后复核桌面 id，变了就整轮作废 + `_desktopSwitchQueued` 重排（连续作废上限 6 次，防注册表读数抖动死循环）；
+  - 日志补 `waited=` / `stashed=` / `back=`。
+- 新增 `_offDesktop`（≤16 条，存 pid 防 HWND 复用）：切走时被最小化的窗口存起来、**纹理不释放**，回到这个桌面时
+  `ReAdoptOffDesktop` 原样接回卡片列；销毁 / 在别的桌面还原 / 被 ✕ 掉的放掉纹理。
+- 新增 `SyncDesktopMembership()`（Tick 每轮，过渡期内跳过）：按桌面 id 兜底撤掉不属于当前桌面的窗口 + 接回存着的；
+  `PruneOffDesktop()` 清存着的死窗口。
+- `DiscoverAsync` 加桌面 id 过滤（读不到当前桌面 id 时不过滤，保持原行为）。
+- 隐藏自愈：`HideStageLayers` 记 `_layersHidden`，Tick 空闲时"藏着但列里有卡片"就 `RevealStageLayers()`。
+- 撤窗口还原改用 `WindowRectFor`（`OrigPx` 是 DWM 可见矩形，直接当窗口矩形用会小一圈、偏右）。
+- `RestoreAllInstantly` 一并清 `_offDesktop` 的纹理和 `_layersHidden`。
+- **补第 5 条**：新增 `StackWinStillOnScreen(w)`（在卡片列里、但真窗口没停到屏幕外也没最小化）；
+  `SyncFreshAsync` 与 `SwitchToGroupAsync` 的 `toStack` 现在都把它收进来 —— 切桌面后别的组的新窗口
+  会演"从原位飞进卡片列"并真的被挪到屏幕外，不再留一个真窗口在桌面上。`SwitchToGroupAsync` 里额外排除
+  `toStage` 成员，避免同一扇窗口既被挪走又被摆上舞台。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 18 警告**（改动前也是 18 警告，未新增）；
+  补第 5 条后增量编译 0 错误 0 警告。
+- 真机（开发版 `dotnet run`，dll 10:10:28 晚于源码 10:10:00）：切桌面后日志出现 `toStack=2 toStage=1`
+  （10:13:15.399，修复前同一场景是 `toStack=0 toStage=1`，另外 2 扇窗口留在屏幕上）——
+  即"卡片在、真窗口也在"已不再出现。
+- 未验证（要真机跑）：切桌面后的实际观感；最小化卡片跟着桌面来回；空桌面隐藏的时机
+  （从 160ms 放宽到"过渡期结束 ≈600ms"，空桌面会多停约 0.5 秒才消失，这是有意的取舍）。
+  真机看 fly.log 应出现 `desktop switched -> dropped N ... (stashed S, back B)`、`tick synced desktop membership`、
+  `desktop changed during refresh -> requeued`、`layers revealed` 这几类新行。
+
+## 2026-12-08（台前调度跟着虚拟桌面走：切桌面显示当前桌面的卡片列，空桌面整个隐藏）
+
+> 用户反馈原话：「打开台前调度的时候 切换桌面 应该显示当前桌面台前调度界面 如果当前没有打开的软件界面 就不显示 你看下」。
+
+### 根因
+- `DockWindow.ApplyDesktopSwitchAsync`（切虚拟桌面的事务）只刷新 Dock 列表，**从不通知 `StageManager`**。
+  台前调度的 `_wins`/`_groups` 还记着旧桌面的窗口，缩略图列原样留在界面上；
+  新桌面没有窗口时，台前调度界面也不隐藏（用户看到的"切过去还是旧桌面那一列"）。
+
+### 变更
+- `StageManager.OnDesktopSwitched()`（新入口，`DockWindow` 切桌面事务里调用）：
+  - 撤掉"不在当前桌面"的窗口：被我们停到屏幕外/舞台上的还原回 `OrigPx`、释放纹理、退出跟踪；
+  - 重新发现当前桌面的窗口（DWM 解除遮蔽有延迟，空结果 40ms 重试最多 4 次，对齐 Dock 的重试节奏）；
+  - **当前桌面没有任何打开的软件界面 → 整个台前调度图层隐藏**（`HideStageLayers`）；
+  - 有窗口 → 正常走"新窗口上台"交接。
+- 忙时挂起：交接动画进行中收到切桌面信号先记 `_desktopSwitchQueued`，`TickAsync` 空闲那一轮补做。
+- `Resume()`（退出全屏）后也触发一次 `OnDesktopSwitched()`：覆盖"全屏期间切过桌面"的情况。
+- `DockWindow.ApplyDesktopSwitchAsync` 开头调用 `_stage?.OnDesktopSwitched()`。
+
+### 验证
+- 编译：`dotnet build` → **0 错误 19 警告**（与改动前一致，未新增警告）。
+- 未验证（要真机跑）：切桌面后的实际观感、空桌面隐藏/切回恢复的流畅度。
+
+## 2026-12-07g（跳转列表索引落盘缓存 + 拆掉 UI 线程同步重建）
+
+> 用户反馈原话：「现在又好点了 你看看 还有其他可以优化的么」。
+
+### 问题（实测数据）
+- `jumplist: indexed` 在 fly.log 里 109 次采样：**中位 855ms、超过 20 秒的 18 次、最坏 59,846ms**。
+  每次开机冷启动那一次基本必然中招，扫描期间把整机 I/O 拖满，界面跟着卡
+  （21:14 那次日志里 65.8 秒没有 UI 心跳）。
+- 扫描量 2319 个文件 / 9.4MB，其中 **2195 个文件内容指向 msedge.exe**（自动化 profile 留下的），
+  真正有价值的只有 127 个。所以"只扫最近 30 天"这种过滤无效：848 个里 794 个仍是 edge 垃圾，
+  还会漏掉 73 个真实文件。
+- `JumpLists.ForExe` 原来是 `_index ?? BuildIndex()`，而右键菜单在 **UI 线程** 上调用它：
+  索引还没建好时右键，会在 UI 线程同步重跑一遍全量扫描，把 Dock 冻住几十秒。
+
+### 做法
+- **落盘缓存**（`%LOCALAPPDATA%\MacDockPrototype\jumplist-index.bin`）：
+  存每个文件的 (名字, 大小, 修改时间) 和解析出的条目（含 Clean 标记）。
+  下次启动只读目录元数据（`DirectoryInfo.GetFiles` 走目录项、不打开文件）做 diff，
+  只有新增或变过的文件才重新解析；合并规则（anyClean / Score / MaxItemsPerExe）原样保留。
+- **缓存安全**：magic + 版本号校验，损坏 / 版本不符 / 读取异常一律退回全量扫；
+  写入走临时文件再 `File.Move(overwrite)`，中途被杀不会留下半个坏缓存。
+- **拆掉 UI 线程同步重建**：索引未就绪时 `ForExe` 直接返回空并触发后台构建，
+  不再同步 `BuildIndex()`。右键菜单本来就有"没有跳转列表就静默跳过、只显示自带项"的分支，行为不变。
+- **首次冷扫降优先级**：`StartIndex` 由 `Task.Run` 改为 `ThreadPriority.BelowNormal` 的后台线程，
+  别和登录期的其它启动项抢 CPU。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 18 警告**（与改动前一致）。
+- 未验证（要真机跑）：缓存首次写入与第二次命中的实际耗时、右键菜单在索引未就绪时的表现。
+  重启后看 fly.log：第一次应是 `jumplist: indexed 2319 files (2319 parsed, 0 cached)`，
+  之后再启动应变成 `(0 parsed, 2319 cached)`，目标耗时 < 1 秒。
+
+## 2026-12-07f（开机自启改成"登录时"计划任务：绕开 Run 键约 10 秒排队，登录时不做过渡动画）
+
+> 用户要求原话：「我感觉我这个软件每次开机 半天才能出来 怎么让他开机最快速度出来 替换原生的任务栏呢」。
+
+### 做法
+- **自启方式**（`AutoStart.cs` 整份替换）：优先注册"用户登录时"计划任务（延迟 0、`Priority=4`、不勾最高权限、
+  不受电池 / 72 小时限制），失败自动退回原来的 `HKCU\...\Run`。任务名带用户 SID。启动路径上只读注册表，
+  建任务丢到后台。
+  - `Sync()`：任务已注册时顺手删掉残留 Run 键（否则每次开机两个进程抢单例锁，赢的可能是走慢路径的那个）；
+    手动启动时后台核实任务还在不在（"已注册"标记会漂移）；失败重试有上限（3 次），登录启动不重试。
+  - `Set(false)`：无条件删任务（标记丢了但任务还在时，关开关 / 卸载后它照样自启）。
+- **登录自启的快速接管**（`DockWindow.QuickTakeoverAtLogon`）：计划任务可能比 Explorer 的任务栏还早，
+  所以 Dock 先在屏幕外建好，等任务栏就绪（`ShellReady.WaitForTaskbarAsync`，40ms 轮询）立刻接管；
+  不播"任务栏滑走 + Dock 浮入"的过渡（开机时用户没在看桌面）。守护进程推迟 2 秒再起。
+- **Explorer 重启后重新接管**（`ShellReady.WatchTaskbarCreated`）：监听 `TaskbarCreated`，
+  立刻 / 400ms / 1200ms 各接管一次（只隐藏一次会被 Explorer 随后的"显示"盖回去），
+  隐藏前重截任务栏（退出动画要用），AppBar 标志清一次再重注册。
+- **登录路径上的顺序**（`App.OnStartup`）：菜单栏 / 托盘 / 自启对齐改到接管完成之后再起
+  （`DockWindow.CompanionsStarter` + 45 秒兜底），免得顶在"任务栏就绪 → Dock 就位"前面。
+- **探针**（`StartupTrace.cs`）：fly.log 里搜 `startup:`，有 `processStart→Main`、
+  `explorerStart→processStart`（后台线程算）、各里程碑毫秒数。顺带把优先级拉回"正常"
+  （任务计划程序默认低于正常，子进程会继承）。
+- **安装器**：两个安装器都不再直接写 Run 键，改成跑主程序的 `--install-autostart` / `--remove-autostart`
+  （`installer.nsi`、`MacDockSetup/Installer.cs`、`MacDockUninstall/Program.cs`）。
+- **设置页**：开关自启改成后台跑 schtasks，不卡 UI 线程。
+
+### 验证
+- 编译（都编到临时输出目录，避开正在运行的 exe 文件锁）：
+  - `dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 18 警告**
+    （警告条数与改动前一致，全部来自既有文件）。
+  - `MacDockSetup` / `MacDockUninstall` → 0 错误 0 警告。
+- 计划任务 XML：在本机**非提权**（`IsAdmin=False`）用 `schtasks /Create /XML` 建 `MacDockReviewTest` → 成功；
+  读回 `Priority=4`、`DisallowStartIfOnBatteries=False`、`StopIfGoingOnBatteries=False`、
+  `ExecutionTimeLimit=PT0S`、`RunLevel=Limited`；随后删除并复查已不存在。
+  （仓库里的 XML 模板与送测版本逐字一致。）
+- 未验证（要重启才能看）：登录任务是否真比 Run 键快、接管时序、Explorer 重启后的重新接管。
+  重启后看 fly.log：`startup: explorer gap explorerStart→processStart=` 用 Run 键时通常 ≥ 10000ms，
+  换任务后应接近 0；`taskbar ready` → `taskbar hidden, dock in place` 应是几十毫秒。
+
+## 2026-12-07e（台前调度缩略图右上角 ✕：移到角上才出现，点击关窗并撤卡）
+
+> 用户要求原话：「台前调度缩略图右上角加个x 但是平时不显示 要鼠标移动到右上角那个位置才会显示
+> 点击就缩略图从那里移除并且关掉对应的窗口」。
+
+### 做法
+卡片是 GPU 画的（不是 WPF 控件），所以 ✕ 是一张贴图 quad，贴在卡片同一套透视变换上：
+
+- **贴图**（`StageManager.CloseGlyph`）：96px 的"圆底 + 白叉"，直接算像素（1px 抗锯齿）。
+  常态是半透明黑底（压在缩略图上够醒目、又不抢画面），`Hot` 版是 macOS 的 `#FF5F57`。
+  整列共用两张，开启台前调度时上传一次（`EnsureCloseGlyphs`），关闭时随其它纹理一起释放。
+- **显隐**（`StageLayer.UpdateCloseBadges`）：指针离 ✕ 中心 0.95×边长以内才淡入
+  （指数趋近，约 100ms），移开淡出。**已显示时判定半径放大到 1.9×**：悬停会把卡片放大 12%、
+  ✕ 跟着角一起外移，用同一个半径会来回跳，表现成 ✕ 一闪一闪。
+- **几何**（`CloseBadgeGeometry`，绘制/悬停/命中/自检共用一处）：✕ 直径按 DIP 定（19 DIP，
+  卡片宽只有 108~252 DIP，比例会让小卡上的 ✕ 细到点不中），位置贴当帧显示矩形的右上角、
+  内缩 0.42×边长。之所以按"放大后的角"，是因为用户看到的就是放大后的角。
+- **点击**：`WM_LBUTTONDOWN` 里**先判 ✕ 再判卡片**（✕ 压在卡片内部，不先判就会变成"切换到这个窗口"）。
+  只有淡入过半的 ✕ 进命中表，鼠标扫过角落那一下不会误关窗口。
+- **关窗**（`StageManager.OnCardCloseRequested`）：卡片先从列里撤掉（其余卡弹簧滑到位），
+  再 `WM_CLOSE`（和点窗口自己的关闭按钮一致，有未保存内容照样弹确认，不做 TerminateProcess）。
+  两个必须照顾的现实：
+  1. 卡片里的窗口多半被我们停到了屏幕外。若直接关，应用弹的「未保存」确认框会跟着 owner
+     出现在屏幕外 —— 用户既看不到也点不到。所以**先把窗口摆回原位再关**（代价是闪一下）。
+  2. Electron 系常把 WM_CLOSE 当"隐藏窗口"甚至不理。所以记进 `_closedWins`，发现逻辑不再
+     把它抓回来变成卡片（否则就是"点了叉，缩略图又冒出来"）；1500ms 宽限期后若它仍可见、
+     未最小化、在屏幕内（= 用户点了「未保存」的取消），放开记录重新接管。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 18 警告**
+  （警告全是既有文件的可空性/未使用字段告警，条数与改动前一致）。
+- 自检：`--stage selftest` 扩展了 ✕ 的验收，**退出码 0**，日志（fly.log）：
+  ```
+  stage selftest: close badge at=(306,662) corner dx=31 dy=31 inCorner=True
+    idleHit=0(want 0) shownHit=10(want 10) click=10(want 10)
+    cardClicksOnBadge=0(want 0) gone=True VERDICT closeBadge=OK
+  ```
+  即：指针在卡片中间时 ✕ 不出现且点不到（idleHit=0）→ 移到角上淡入后命中该卡（shownHit=10）
+  → 点它只发 `CloseRequested`、没被当成"点卡片切换"（cardClicksOnBadge=0）→ 指针移开后
+  又不可点（gone=True）；✕ 中心距卡片右边/上边各 31px，确实在右上角。
+- 像素：截图 `%LOCALAPPDATA%\MacDockPrototype\stage-selftest.png` 里量到红底圆 32px 直径、
+  65 个白像素构成叉，两者中心重合（305.9, 605.1 / 305.9, 605.6）—— 叉没偏出圆心。
+
+### 未验证
+- **真实运行时的整条链路没跑过**：自检只覆盖渲染层（画出来 / 悬停出现 / 命中 / 发事件），
+  `OnCardCloseRequested` 里"撤卡 + WM_CLOSE + 关不掉时的回收"没有 E2E。要确认得手动：
+  开台前调度 → 留一个应用的窗口在卡片列里 → 把鼠标移到该卡右上角 → 点 ✕。
+- 手感（淡入时机、✕ 大小是否合适）只能人眼看；19 DIP 是按"卡片宽 108~252 DIP"估的，
+  用户可能想更大/更小。
+- 多显示器、右列（`StageStackRight`）下 ✕ 的位置没有实机验证 —— 代码走的是同一处几何
+  （镜像由 `MakeTilt` 处理），但没截图核对。
+
 ## 2026-12-07d（台前调度切换黑闪：paint-wait 硬上限耗尽后"黑着淡出"）
 
 > 用户反馈原话：「你查一下这个台前调度切换界面的时候为啥会黑闪一下，分析一下可有办法解决」。

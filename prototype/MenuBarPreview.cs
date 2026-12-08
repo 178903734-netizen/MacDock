@@ -271,15 +271,23 @@ internal sealed class MenuBarWindow : Window
         FontFamily = UiFont;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
 
+        StartupTrace.Mark("menubar ctor begin");
         LoadIme();
+        StartupTrace.Mark("menubar ime loaded");
         LoadApps();
+        StartupTrace.Mark("menubar apps loaded");
         BannerSuppressor.Sync();                                       // 上次开着的话，启动即接管（默认关闭时什么都不做）
+        StartupTrace.Mark("menubar banner synced");
         _notifAllowed = NotificationService.IsAccessAllowed();   // 构造时就同步读一次，面板第一眼不会误报"未授权"
+        StartupTrace.Mark("menubar notif access");
         // 真实状态：音量读主输出端点，亮度读显示器 DDC/CI（不支持则滑块置灰）
         if (SystemState.TryGetVolume(out var vol0)) _volume = vol0;
+        StartupTrace.Mark("menubar volume read");
         _brightnessSupported = SystemState.TryGetBrightness(out var br0);
+        StartupTrace.Mark("menubar brightness read");
         if (_brightnessSupported) _brightness = br0;
         BuildUi();
+        StartupTrace.Mark("menubar ui built");
         // 设置中心改「顶栏显示哪些图标」时立刻生效（设置窗口和顶栏同进程，回调就在 UI 线程上）
         AppSettings.Changed += OnSettingsChanged;
         Closed += (_, _) => AppSettings.Changed -= OnSettingsChanged;

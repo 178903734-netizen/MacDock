@@ -41,6 +41,16 @@ internal static class JumpLists
     /// <summary>单个 exe 最多保留多少条，避免某个应用装了上千个 Chromium 测试 profile 时菜单炸掉。</summary>
     private const int MaxItemsPerExe = 40;
 
+    // ---------------- 落盘缓存 ----------------
+    // 目录里有 2300+ 个文件、9.4MB。冷启动时逐个解析要 20~60 秒（fly.log 109 次采样：
+    // 中位 855ms、超过 20 秒的 18 次、最坏 59846ms），期间把整机 I/O 和 UI 线程一起拖住。
+    // 但文件名/大小/修改时间只存在目录项里，列出来是毫秒级的 —— 所以缓存"每个文件解析出的条目"，
+    // 下次启动只重解析"新增或变过"的那几个，其余直接复用。
+    private const int CacheMagic = 0x4C4A444D;   // "MDJL"
+    private const int CacheVersion = 1;          // 解析逻辑或格式变了就加一，旧缓存自动作废
+
+    private static string CachePath => Path.Combine(RunLog.Dir, "jumplist-index.bin");
+
     private static volatile Dictionary<string, List<JumpItem>>? _index;
     private static int _building;
 
@@ -53,20 +63,35 @@ internal static class JumpLists
     {
         if (_index != null) return;
         if (Interlocked.Exchange(ref _building, 1) == 1) return;
-        _ = Task.Run(() =>
+        // 用低优先级后台线程：首次没有缓存时仍要冷读两千多个文件，别和登录期的其它启动项抢 CPU。
+        var t = new Thread(() =>
         {
             try { BuildIndex(); }
             catch (Exception ex) { RunLog.AppendFly("jumplist: index failed " + ex.Message); }
             finally { Interlocked.Exchange(ref _building, 0); }
-        });
+        })
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+            Name = "MacDock.JumpListIndex"
+        };
+        t.Start();
     }
 
     /// <summary>这个 exe 在系统跳转列表里的菜单项；没有就返回空（调用方静默只显示自带那几项）。</summary>
     public static IReadOnlyList<JumpItem> ForExe(string? exePath)
     {
         if (string.IsNullOrWhiteSpace(exePath)) return Array.Empty<JumpItem>();
-        var idx = _index ?? BuildIndex();
-        if (idx == null) return Array.Empty<JumpItem>();
+        var idx = _index;
+        if (idx == null)
+        {
+            // 索引还没建好：立刻返回空，把构建挪到后台。
+            // 绝不能在这里同步 BuildIndex()：这条路径是右键菜单，跑在 UI 线程上，
+            // 冷启动那次全量解析会把整个 Dock 冻住几十秒（21:14 实测 59.8 秒，期间界面不响应）。
+            // 调用方本来就有"没有跳转列表就静默跳过、只显示自带项"的分支，行为不变。
+            StartIndex();
+            return Array.Empty<JumpItem>();
+        }
         return idx.TryGetValue(Normalize(exePath), out var list) ? list : Array.Empty<JumpItem>();
     }
 
@@ -158,29 +183,57 @@ internal static class JumpLists
         var map = new Dictionary<string, List<JumpItem>>(StringComparer.OrdinalIgnoreCase);
         if (!Directory.Exists(dir)) { _index = map; return map; }
 
-        string[] files;
-        try { files = Directory.GetFiles(dir, "*.customDestinations-ms"); }
+        FileInfo[] files;
+        try { files = new DirectoryInfo(dir).GetFiles("*.customDestinations-ms"); }
         catch { _index = map; return map; }
 
         var sw = Stopwatch.StartNew();
-        // 先原样收下来（记下每条是否"干净"），扫完再统一筛 —— 筛的时候要知道这个 exe 有没有干净来源。
-        var raw = new Dictionary<string, List<(JumpItem Item, bool Clean)>>(StringComparer.OrdinalIgnoreCase);
+
+        // 1) 和落盘缓存对账：目录项（名字/大小/修改时间）列出来是毫秒级的，只有新增或变过的文件才真去读。
+        var cache = LoadCache();
+        var fresh = new Dictionary<string, (long Size, long Mtime, List<(JumpItem Item, bool Clean)> Items)>(StringComparer.OrdinalIgnoreCase);
+        int parsed = 0, reused = 0;
+
         foreach (var f in files)
         {
+            long mtime = f.LastWriteTimeUtc.Ticks;
+            if (cache != null && cache.TryGetValue(f.Name, out var c) && c.Size == f.Length && c.Mtime == mtime)
+            {
+                fresh[f.Name] = (f.Length, mtime, c.Items);
+                reused++;
+                continue;
+            }
+
             byte[] d;
-            try { d = File.ReadAllBytes(f); }
-            catch { continue; }               // 正在被系统写，跳过这一轮
+            try { d = File.ReadAllBytes(f.FullName); }
+            catch { continue; }               // 正在被系统写，跳过这一轮（下次启动会补上）
+
+            var items = new List<(JumpItem Item, bool Clean)>();
             try
             {
                 foreach (var it in ParseFile(d))
                 {
                     if (string.IsNullOrEmpty(it.Target)) continue;
-                    var key = Normalize(it.Target);
-                    if (!raw.TryGetValue(key, out var l)) { l = new List<(JumpItem, bool)>(); raw[key] = l; }
-                    l.Add((it, !ReferencesTemp(it.Arguments)));
+                    items.Add((it, !ReferencesTemp(it.Arguments)));
                 }
             }
             catch { /* 单个文件坏掉不影响其它 */ }
+
+            fresh[f.Name] = (f.Length, mtime, items);
+            parsed++;
+        }
+
+        // 2) 先原样收下来（记下每条是否"干净"），收齐再统一筛 —— 筛的时候要知道这个 exe 有没有干净来源。
+        //    合并规则和以前完全一致，只是数据来源从"每次现扫"变成"缓存 + 变过的那些"。
+        var raw = new Dictionary<string, List<(JumpItem Item, bool Clean)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in fresh)
+        {
+            foreach (var (it, clean) in kv.Value.Items)
+            {
+                var key = Normalize(it.Target);
+                if (!raw.TryGetValue(key, out var l)) { l = new List<(JumpItem, bool)>(); raw[key] = l; }
+                l.Add((it, clean));
+            }
         }
 
         int itemCount = 0;
@@ -216,9 +269,92 @@ internal static class JumpLists
             if (list.Count > 0) map[key] = list;
         }
 
-        RunLog.AppendFly($"jumplist: indexed {files.Length} files, {itemCount} items, {map.Count} exes in {sw.ElapsedMilliseconds}ms");
+        SaveCache(fresh);
+        RunLog.AppendFly($"jumplist: indexed {files.Length} files ({parsed} parsed, {reused} cached), {itemCount} items, {map.Count} exes in {sw.ElapsedMilliseconds}ms");
         _index = map;
         return map;
+    }
+
+    // ---------------- 缓存读写 ----------------
+
+    /// <summary>读出上次的解析结果。文件缺失/损坏/版本不符一律返回 null（调用方退回全量扫）。</summary>
+    private static Dictionary<string, (long Size, long Mtime, List<(JumpItem Item, bool Clean)> Items)>? LoadCache()
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return null;
+            using var fs = File.OpenRead(CachePath);
+            using var br = new BinaryReader(fs, Encoding.UTF8);
+            if (br.ReadInt32() != CacheMagic) return null;
+            if (br.ReadInt32() != CacheVersion) return null;
+            int n = br.ReadInt32();
+            if (n < 0 || n > 200000) return null;
+
+            var d = new Dictionary<string, (long, long, List<(JumpItem, bool)>)>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < n; i++)
+            {
+                var name = br.ReadString();
+                long size = br.ReadInt64();
+                long mtime = br.ReadInt64();
+                int ic = br.ReadInt32();
+                if (ic < 0 || ic > 10000) return null;
+                var list = new List<(JumpItem, bool)>(ic);
+                for (int k = 0; k < ic; k++)
+                {
+                    var cat = br.ReadString();
+                    var title = br.ReadString();
+                    var target = br.ReadString();
+                    var args = br.ReadString();
+                    var wd = br.ReadString();
+                    bool clean = br.ReadBoolean();
+                    list.Add((new JumpItem(cat, title, target, args, wd), clean));
+                }
+                d[name] = (size, mtime, list);
+            }
+            return d;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>写回解析结果。先写临时文件再替换：中途被杀不会留下半个坏缓存。</summary>
+    private static void SaveCache(Dictionary<string, (long Size, long Mtime, List<(JumpItem Item, bool Clean)> Items)> data)
+    {
+        try
+        {
+            Directory.CreateDirectory(RunLog.Dir);
+            var tmp = CachePath + ".tmp";
+            using (var fs = File.Create(tmp))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8))
+            {
+                bw.Write(CacheMagic);
+                bw.Write(CacheVersion);
+                bw.Write(data.Count);
+                foreach (var kv in data)
+                {
+                    bw.Write(kv.Key);
+                    bw.Write(kv.Value.Size);
+                    bw.Write(kv.Value.Mtime);
+                    bw.Write(kv.Value.Items.Count);
+                    foreach (var (it, clean) in kv.Value.Items)
+                    {
+                        bw.Write(it.Category);
+                        bw.Write(it.Title);
+                        bw.Write(it.Target);
+                        bw.Write(it.Arguments);
+                        bw.Write(it.WorkingDir);
+                        bw.Write(clean);
+                    }
+                }
+            }
+            File.Move(tmp, CachePath, overwrite: true);
+        }
+        catch
+        {
+            // 缓存写不进去不影响功能，下次再全量扫一遍而已
+        }
     }
 
     /// <summary>参数里指向临时目录 = 多半是自动化/测试实例留下的跳转列表，不是用户真正在用的那个。</summary>

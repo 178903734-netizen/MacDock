@@ -73,6 +73,23 @@ internal static class Program
                 catch (Exception ex) { log.Add("开始菜单删除失败：" + ex.Message); }
             }
 
+            // 自启：先让主程序自己删掉"登录时"计划任务（任务名和标记只有它知道），再删 Run 键兜底
+            var mainExe = Path.Combine(dir, ExeName);
+            if (File.Exists(mainExe))
+            {
+                try
+                {
+                    using var p = Process.Start(new ProcessStartInfo(mainExe, "--remove-autostart") { UseShellExecute = false });
+                    if (p != null && p.WaitForExit(30000)) log.Add("已移除登录自启计划任务（退出码 " + p.ExitCode + "）");
+                    else
+                    {
+                        try { p?.Kill(true); } catch { }
+                        log.Add("移除登录自启计划任务超时");
+                    }
+                }
+                catch (Exception ex) { log.Add("移除登录自启计划任务失败：" + ex.Message); }
+            }
+
             // 注册表
             DeleteRegistryValue(Registry.CurrentUser, RunKey, RegName, log);
             try

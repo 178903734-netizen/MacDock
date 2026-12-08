@@ -217,7 +217,9 @@ public partial class DockWindow : Window
 
     public DockWindow()
     {
+        StartupTrace.Mark("dock ctor begin");
         InitializeComponent();
+        StartupTrace.Mark("xaml loaded");
         SourceInitialized += (_, _) =>
         {
             _hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
@@ -248,14 +250,18 @@ public partial class DockWindow : Window
         DragOver += OnDragOver;
         DragLeave += OnDragLeave;
         Drop += OnDrop;
+        StartupTrace.Mark("dock ctor done");
     }
 
     // ---------------- 生命周期 ----------------
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        StartupTrace.Mark("onloaded begin");
         _tipWindow = new TipWindow();
+        StartupTrace.Mark("tip window ready");
         _preview = new WindowPreviewWindow();
+        StartupTrace.Mark("preview window ready");
         _preview.Chosen += OnPreviewChosen;
         _preview.CloseRequested += OnPreviewCloseRequested;
         // 重预热（气泡/预览渲染面、切片兜底层）+ 台前调度的开启动画（要抓一整轮窗口快照，1~5s）：
@@ -290,12 +296,19 @@ public partial class DockWindow : Window
             }
             catch (Exception ex) { RunLog.AppendFly("stage: startup enable failed " + ex.Message); }
         }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        StartupTrace.Mark("gpu layers begin");
         EnsureDCompFly();        // DComp 替身层（主用，最小化动画要用，保持在启动路径上）
+        StartupTrace.Mark("dcomp fly ready");
         EnsureGpuLayer();        // Dock 本体的 GPU 渲染层（波浪/图标/底座全部走 DComp）
+        StartupTrace.Mark("gpu layer ready");
         BuildFromScratch();
+        StartupTrace.Mark("build from scratch done");
         RebuildVisuals();
+        StartupTrace.Mark("rebuild visuals done");
         PlaceAtScreenBottom();
+        StartupTrace.Mark("place at bottom done");
         LayoutVisuals();
+        StartupTrace.Mark("layout visuals done");
         RunLog.AppendFly($"settings: startup style={AppSettings.Current.BarStyle} base={_baseIconSize} " +
                          $"eff={_iconSize} slot={_slot} peak={RunLog.F(_peakScale)}");
 
@@ -310,6 +323,31 @@ public partial class DockWindow : Window
         InstallAppsHook();
         InstallMinimizeHook();
         InstallMouseHook();
+
+        // Explorer 崩溃/被结束任务后会重建任务栏并广播 TaskbarCreated：新任务栏默认可见，不处理就盖住 Dock。
+        // 回调会被调三次（立刻 / 400ms / 1200ms），所以必须幂等：只在任务栏可见时截图 + 隐藏，AppBar 标志只清一次。
+        var appBarStale = true;
+        ShellReady.WatchTaskbarCreated(_hwnd, () =>
+        {
+            if (_exiting || _parkedForTaskbar) return;   // 退出中 / 用户主动让位给原生任务栏：别抢
+            if (Taskbar.IsVisible())
+            {
+                var bar = Taskbar.FindBar();
+                var rect = bar != IntPtr.Zero ? RunningApps.WindowRectPx(bar) : null;
+                if (rect != null)
+                {
+                    _taskbarRectPx = rect.Value;
+                    _taskbarShot = RunningApps.CaptureScreen(rect.Value);   // 退出动画要升回新任务栏的样子
+                }
+                Taskbar.SetVisible(false);
+            }
+            if (appBarStale)
+            {
+                appBarStale = false;
+                _appBarRegistered = false;      // 新 shell 里旧注册已经丢了，标志必须先清
+            }
+            RegisterAppBar();
+        });
         StartFullScreenWatch();
         StartWaveWatchdog();
 
@@ -336,6 +374,7 @@ public partial class DockWindow : Window
             _ = PlayStartupSequenceAsync();
         };
         startTimer.Start();
+        StartupTrace.Mark("dock loaded");
     }
 
     /// <summary>
@@ -400,6 +439,19 @@ public partial class DockWindow : Window
 
     /// <summary>当前 Dock 窗口（设置中心 / 托盘菜单拿到它才能立刻应用设置、走完整退出流程）。</summary>
     internal static DockWindow? Current { get; private set; }
+
+    /// <summary>登录自启时由 App 填入：Dock 接管完任务栏之后再起菜单栏 / 托盘，别让它们顶在接管前面。</summary>
+    internal static Action? CompanionsStarter;
+
+    /// <summary>接管完成（或启动序列出错）时调用一次，通知 App 可以起菜单栏 / 托盘了。</summary>
+    private static void RaiseTakeoverDone()
+    {
+        var starter = CompanionsStarter;
+        if (starter == null) return;
+        CompanionsStarter = null;
+        try { starter(); }
+        catch (Exception ex) { RunLog.AppendFly("dock: companions start failed " + ex.Message); }
+    }
 
     /// <summary>决定运行指示点颜色的配色键：图片背景当作深色处理。</summary>
     private static string IndicatorStyleKey =>
@@ -631,6 +683,47 @@ public partial class DockWindow : Window
     // ---------------- 启动/退出序列（任务栏滑出 + Dock 浮入）----------------
 
     /// <summary>
+    /// 登录自启的接管：不做"任务栏滑走 / Dock 浮入"的过渡（开机时用户没在看桌面，过渡只是多花时间）。
+    /// 截图只为退出时"任务栏升回来"的动画留底。
+    /// </summary>
+    private void QuickTakeoverAtLogon(double targetTop)
+    {
+        try
+        {
+            var bar = Taskbar.FindBar();
+            if (bar != IntPtr.Zero)
+            {
+                var rect = RunningApps.WindowRectPx(bar);
+                if (rect != null)
+                {
+                    _taskbarRectPx = rect.Value;
+                    _taskbarShot = RunningApps.CaptureScreen(rect.Value);
+                }
+            }
+
+            if (Taskbar.IsVisible())
+            {
+                Taskbar.SetVisible(false);
+                UpdateTaskbarMenuText();
+            }
+            RegisterAppBar();      // Dock 此刻还在屏幕外：shell 不会去挪它
+
+            Top = targetTop;
+            _sliding = false;
+            PlaceAtScreenBottom();
+            StartupTrace.Mark("taskbar hidden, dock in place");
+        }
+        finally
+        {
+            RaiseTakeoverDone();   // 菜单栏 / 托盘排在接管之后起
+        }
+
+        // 守护进程是第二个冷启动的 .NET 进程，要占一段 CPU/磁盘。它只在"Dock 被强杀"时才有用，
+        // 晚 2 秒起不影响安全（崩溃走的是 UnhandledException 里的 EnsureVisible），但让出开机最忙的那一段。
+        _ = Task.Delay(2000).ContinueWith(_ => Taskbar.StartGuard());
+    }
+
+    /// <summary>
     /// 启动序列：Dock 先藏到屏幕下方 → 截任务栏 → 截图替身盖住任务栏 → 隐藏真任务栏 →
     /// 替身下滑 + Dock 上浮同时进行 → 替身关闭。退出序列是它的逆过程（见 PlayExitSequence）。
     /// </summary>
@@ -647,6 +740,18 @@ public partial class DockWindow : Window
             // 1. 确保 Dock 在屏幕外（OnLoaded 已经预先移出去），截图里不会拍进 Dock 自己
             _sliding = true;
             Top = screenH;
+
+            if (ShellReady.IsLogonLaunch())
+            {
+                // 登录自启：计划任务可能比 Explorer 的任务栏还早。Dock 此刻已在屏幕外建好，
+                // 在这里等任务栏搭完，一就绪立刻接管 —— Dock 出现的时刻只取决于 Explorer。
+                StartupTrace.Mark("waiting for taskbar");
+                var ready = await ShellReady.WaitForTaskbarAsync(TimeSpan.FromSeconds(30));
+                StartupTrace.Mark(ready ? "taskbar ready" : "taskbar wait timed out");
+                QuickTakeoverAtLogon(targetTop);
+                return;
+            }
+
             await Task.Delay(16);
 
             // 2. 截图任务栏（此刻还可见）
@@ -706,6 +811,7 @@ public partial class DockWindow : Window
             RunLog.AppendFly("dock: startup sequence failed " + ex.Message);
             _sliding = false;
             PlaceAtScreenBottom();
+            RaiseTakeoverDone();
         }
     }
 
@@ -1843,6 +1949,9 @@ public partial class DockWindow : Window
     {
         if (_exiting || !IsLoaded) return;
         _desktopSwitchInstant = true;
+        // 台前调度跟着桌面走：只显示当前桌面的窗口；当前桌面没有窗口就隐藏整个界面。
+        // 注意这里不能等枚举结果——DWM 解除遮蔽有延迟，台前调度自己会重试（见 OnDesktopSwitched）。
+        _stage?.OnDesktopSwitched();
         try
         {
             // 正有一轮普通刷新在跑（工作线程枚举中）：等它结束再提交，最多等 120ms，
@@ -5318,6 +5427,7 @@ public partial class DockWindow : Window
             _fsH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
 
             var layer = new DCompFlyLayer();
+            StartupTrace.Mark("dcomp fly layer created");
             if (!layer.Initialize(_fsW, _fsH))
             {
                 layer.Dispose();
