@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-08c（切桌面一次性成型：去掉"缩略图先变、窗口再从缩略图切出来"的两段跳跃）
+
+> 用户反馈原话：「切换是这样子 会有个切换的过程 就是 到那边 缩略图变成本桌面的 然后还有有个桌面窗口从缩略图切出来 会有明显的跳跃现象」。
+
+### 根因
+1. `DesktopSwitchRefreshCore` 切到"还没来过的桌面"时，`DiscoverAsync` 发现窗口后调用
+   `SyncFreshAsync` → `TransitionAsync`：新发现窗口的 `InStack` 一律是 true，卡片列先按
+   "所有窗口都在列里"排出来（第一段），再把前台组从卡片槽位飞上舞台、整列重排（第二段）。
+2. `TransitionAsync` 的 `toStack` 只收 `!InStack` 的窗口，刚发现的窗口一个都不收 ——
+   别的组的真窗口留在新桌面上，卡片和真窗口同时存在（主分支 12-08b 修过的第 5 条洞）。
+
+### 变更（全部在 prototype/StageManager.cs）
+- 新增 `ApplyDesktopLayoutInstantAsync(fresh)`：定前台组 → 刷新真实矩形 → 记账 `InStack` →
+  真窗口按舞台矩形 `RestoreWindowTo`、别组窗口 `Park` 到屏幕外 → `PushScene` 一次推到位 → `AnchorBack`。
+- `DesktopSwitchRefreshCore` 与 `DesktopSwitchLegacyCore` 改用它，并把 `_layer.Show` 移到布局之后
+  （`Show(true, false)`）：不再先露旧场景，也不再演交接动画。
+- 别组窗口的 `toStack` 不再用 `!InStack` 筛。
+- 第二轮（用户要求"切过去先让桌面和缩略图变空、再显示"）：瞬时布局里先把**全部**真窗口 `Park` 到屏幕外
+  （桌面瞬间空），再显示卡片列并等一帧画完（`WaitForSceneAsync`），最后才把前台组摆上舞台 ——
+  前台窗口直接出现在最终位置，不再"从系统原位跳到舞台"被看见。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` → **0 错误 19 警告**（与改动前一致）。
+- 未验证（要真机跑）：实际切桌面观感（空屏 → 卡片列 → 舞台窗口出现的节奏是否舒服）；
+  回到已存档桌面是否仍是零重排。
+
 ## 2026-12-08b（切桌面：按桌面 id 判归属 / 最小化卡片跟着桌面回来 / 隐藏会自愈）
 
 > 用户反馈原话：「切换桌面显示页不对 切回来 之前桌面台前调度反而消失了 看下原因」→「帮我改好」。

@@ -1127,6 +1127,20 @@ float4 PSMain(VSOut i) : SV_Target
         _textures.Remove(key);
     }
 
+    /// <summary>
+    /// 切虚拟桌面后确认两层窗口在当前桌面上（被 cloak 才会真搬，没被 cloak 是一次廉价的空判断）。
+    /// 两层平时靠"工具窗全桌面可见"跟着走；万一系统把它们算到了某个桌面，这里兜住。
+    /// </summary>
+    public void FollowDesktop()
+    {
+        try
+        {
+            if (_back.Hwnd != IntPtr.Zero) VirtualDesktop.EnsureOnCurrentDesktop(_back.Hwnd, "stage-back");
+            if (_fly.Hwnd != IntPtr.Zero) VirtualDesktop.EnsureOnCurrentDesktop(_fly.Hwnd, "stage-fly");
+        }
+        catch { /* 搬不动也不影响其余流程 */ }
+    }
+
     /// <summary>显示/隐藏两层。过渡层只在有"盖在真窗口上面的代理"时才显示。</summary>
     public void Show(bool back, bool fly)
     {
@@ -1182,6 +1196,9 @@ float4 PSMain(VSOut i) : SV_Target
                 break;
             }
             if (!Native.IsWindowVisible(h)) continue;
+            // 别的虚拟桌面上的窗口也在 EnumWindows 里（可见但被 cloak）：拿它们当锚点，
+            // 背景层会被排到当前桌面窗口的上面，盖住缩略图列附近的真窗口
+            if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out var cloakedWin, sizeof(int)) == 0 && cloakedWin != 0) continue;
             if ((Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64() & 0x00000008L) != 0) continue;  // TOPMOST
             Native.GetWindowThreadProcessId(h, out var pid);
             if (pid == self) continue;

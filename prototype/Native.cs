@@ -528,14 +528,22 @@ internal static class Native
     public static extern IntPtr GetCurrentProcess();
 
     /// <summary>令牌完整性级别 RID（Medium=0x2000，High=0x3000，System=0x4000）；失败返回 -1。pid=0 取自身。</summary>
-    private static int IntegrityRidOf(uint pid)
+    private static int IntegrityRidOf(uint pid) => IntegrityRidOf(pid, out _);
+
+    /// <param name="tokenDenied">进程能打开、但令牌被拒（ERROR_ACCESS_DENIED）：同一用户下几乎只有"权限更高"才会这样。</param>
+    private static int IntegrityRidOf(uint pid, out bool tokenDenied)
     {
+        tokenDenied = false;
         var own = pid == 0;
         var h = own ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return -1;
         try
         {
-            if (!OpenProcessToken(h, TOKEN_QUERY, out var token)) return -1;
+            if (!OpenProcessToken(h, TOKEN_QUERY, out var token))
+            {
+                tokenDenied = !own && Marshal.GetLastWin32Error() == 5;   // ERROR_ACCESS_DENIED
+                return -1;
+            }
             try
             {
                 GetTokenInformation(token, TokenIntegrityLevel, IntPtr.Zero, 0, out var need);
@@ -577,12 +585,21 @@ internal static class Native
         try
         {
             if (hwnd == IntPtr.Zero) return false;
-            if (_selfRid == null) _selfRid = IntegrityRidOf(0);
-            if (_selfRid is not { } selfRid || selfRid < 0) return false;
+            // 自身的完整性级别只缓存"读成功"的结果：以前失败的 -1 也被缓存，之后整个进程生命周期里
+            // 这个方法永远返回 false —— 任务管理器这类提权窗口就被当成普通窗口去接管/挪动，
+            // 而 UIPI 会静默丢掉这些操作，表现就是"点了任务管理器没反应"。
+            if (_selfRid is not { } selfRid || selfRid < 0)
+            {
+                var r = IntegrityRidOf(0);
+                if (r < 0) return false;
+                _selfRid = selfRid = r;
+            }
             GetWindowThreadProcessId(hwnd, out var pid);
             if (pid == 0) return false;
-            var rid = IntegrityRidOf(pid);
-            return rid > selfRid;
+            var rid = IntegrityRidOf(pid, out var denied);
+            if (rid >= 0) return rid > selfRid;
+            // 读不到对方令牌：进程打得开、令牌被拒 = 权限比自己高（以前这里当"同级"，提权窗口就漏过去了）
+            return denied;
         }
         catch
         {

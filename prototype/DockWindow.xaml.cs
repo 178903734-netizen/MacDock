@@ -4565,13 +4565,18 @@ public partial class DockWindow : Window
             {
                 PreemptStageForNewLaunch();    // 12-06j：旧组先退，新窗口弹出前舞台已空
                 Process.Start(new ProcessStartInfo(entry.LaunchTarget) { UseShellExecute = true });
+                RunLog.AppendFly($"dock: launch {entry.Name} -> {entry.LaunchTarget}");
                 // macOS 的"打开应用图标跳一跳"：点击启动后一直弹跳，直到应用窗口出现
                 //（RefreshRunning 检测到 Running 或 4 秒超时后停止）。
                 StartLaunchBounce(entry);
             }
             catch (Exception ex)
             {
-                Debug.WriteLine("启动失败: " + ex.Message);
+                // 以前只写 Debug 输出，fly.log 里看不到：提权程序（任务管理器）被 UAC 拒绝（1223）、
+                // 路径失效这类失败，用户看到的就是"点了没反应"，却没有任何线索。
+                var code = (ex as System.ComponentModel.Win32Exception)?.NativeErrorCode;
+                RunLog.AppendFly($"dock: launch FAILED {entry.Name} target={entry.LaunchTarget} " +
+                                 $"err={code?.ToString() ?? ex.GetType().Name} {ex.Message}");
             }
         }
     }

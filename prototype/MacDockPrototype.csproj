@@ -8,6 +8,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MacDockPrototype</AssemblyName>
     <RootNamespace>MacDockPrototype</RootNamespace>
+    <!-- 自定义入口（Program.cs）：在碰 WPF 之前先记一个时间点，把开机冷启动的耗时拆成"进程→Main / Main→OnStartup"两段 -->
+    <StartupObject>MacDockPrototype.Program</StartupObject>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>assets\MacDock.ico</ApplicationIcon>
     <!-- 托盘图标（设置中心的稳定入口）用 WinForms 的 NotifyIcon：WPF 自己不带托盘 API -->
