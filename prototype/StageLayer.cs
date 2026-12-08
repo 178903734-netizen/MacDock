@@ -1142,23 +1142,32 @@ float4 PSMain(VSOut i) : SV_Target
         {
             lock (_gpuLock)
             {
-                DropLocked(key);
-                var tex = _device.CreateTexture2D(new Texture2DDescription
+                // 同尺寸的纹理直接复用，只 UpdateSubresource：4K 下重建纹理实测 50–100ms，
+                // 而切桌面时这笔开销正好压在"盖子必须抢在系统动画前上屏"的关键路径上。
+                if (_textures.TryGetValue(key, out var reuse) && reuse.Tex != null && reuse.W == w && reuse.H == h)
                 {
-                    Width = (uint)w,
-                    Height = (uint)h,
-                    MipLevels = 1u,
-                    ArraySize = 1,
-                    Format = Format.B8G8R8A8_UNorm,
-                    SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default,
-                    BindFlags = BindFlags.ShaderResource,
-                    CPUAccessFlags = CpuAccessFlags.None,
-                    MiscFlags = ResourceOptionFlags.None,
-                });
-                _context.UpdateSubresource(tex, 0, null, pixels, (uint)(w * 4), 0);
-                var srv = _device.CreateShaderResourceView(tex);
-                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = (long)w * h * 4 };
+                    _context.UpdateSubresource(reuse.Tex, 0, null, pixels, (uint)(w * 4), 0);
+                }
+                else
+                {
+                    DropLocked(key);
+                    var tex = _device.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = (uint)w,
+                        Height = (uint)h,
+                        MipLevels = 1u,
+                        ArraySize = 1,
+                        Format = Format.B8G8R8A8_UNorm,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.ShaderResource,
+                        CPUAccessFlags = CpuAccessFlags.None,
+                        MiscFlags = ResourceOptionFlags.None,
+                    });
+                    _context.UpdateSubresource(tex, 0, null, pixels, (uint)(w * 4), 0);
+                    var srv = _device.CreateShaderResourceView(tex);
+                    _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = (long)w * h * 4 };
+                }
             }
             _back.Dirty = true;
             _fly.Dirty = true;

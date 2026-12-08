@@ -1,5 +1,60 @@
 # Changelog
 
+## 2026-12-08f（微信卡片空白：收尾补抓抓到屏幕外的白帧顶掉卡片图 —— 已修）
+
+### 背景
+- 用户反馈台前调度下微信卡片约 1 秒后变白；同事给的假设是「`TransitionAsync` 收尾补抓用屏幕外的白帧顶掉了卡片好图，给 `WS_POPUP` 窗口加过滤」。
+
+### 根因（fly.log 实测）
+- 17:52:57 / 17:52:58 同一次切换，微信 `hwnd=394246`：
+  - `parked=False`（在舞台）`tag=tail`：1912x1393 mean=233.2 stdev=39.2 white=93.4% —— 有内容；
+  - `parked=True`（停到屏幕外）`tag=tail`：1890x1382 mean=254.6 **stdev=9.1 white=99.8%** —— 近乎纯白。
+- `IsUnusableShot` 只在 stdev<2 时拦纯色，9.1 能通过 → 白帧被上传，顶掉卡片原来那张有内容的图；时间点正好是交接结束后的补抓。
+- 同一次切换里另外两个窗口 parked 补抓正常（Mini-Code Pro stdev 36.0 / 38.5，另一个 30.3）——只有微信这类 Qt 自绘边框窗口在屏幕外被 DWM 合成成白底。
+- 上一轮"实测否定"是探针方法偏差：用 960 宽 + 移到 (-4000,-4000) 抓，实际场景是 1890 宽（接近窗口原尺寸）+ 停到屏幕右侧（x=3900）；缩放链缓存的 960 宽副本仍保留内容，所以没复现。
+
+### 变更
+- `StageManager.CaptureAsync` 上传前判白：`w.Parked && (stdev < 15 || white > 99%)` 的图**不上传**，保留旧纹理，日志记 `BLANK-KEEP-OLD`。其他窗口（含 parked 但抓到内容的）照旧刷新。
+- 新增 `diag-capture` 诊断：每张要上传的图记 hwnd / tag / hiRes / tex / parked / inStack / iconic / 尺寸 / mean / stdev / white%；抓图失败也记 `FAILED`（原来失败是静默的）；纹理 key→hwnd 记账，两窗口共用一个 key 时带 `dup-with`。`dump-capture.flag` 存在时另存 PNG（诊断用，默认不开）。
+
+### 验证
+- `dotnet build -c Release` → 0 错误 19 警告（既有）。
+- 真机 17:52:58.871 一次真实切换命中：`diag-capture: hwnd=394246 tag=tail BLANK-KEEP-OLD parked=True size=1890x1382 mean=254.6 stdev=9.1 white=99.8%`；同批 Mini-Code Pro / 另一窗口正常上传（stdev 36.5 / 37.4）。
+
+### 没有做的
+- 卡片人眼效果没逐帧截图确认（开台前调度会收走用户正在用的对话窗口），留给用户复现确认。
+- `WS_POPUP` 过滤没采纳（改用抓图判据，覆盖面更广、不依赖窗口样式）。
+- `_nextTex++` 并发撞号没改（本轮日志没出现真撞号；17:52 那次 `dup-with` 是诊断顺序 bug 造成的假阳性，已修）。
+- 切换桌面时"先出现完整窗口再变缩略图"的问题仍排在下一步。
+
+## 2026-12-08e（切桌面"第一次乱"：纹理复用 + 启用时等盖子就绪 + 发现路径边解除边抓）
+
+> 用户反馈：「现在其实也还行，只是第一次切换到时候会乱一点」。
+
+### 根因（fly.log 实测）
+- 每次切换收尾 `ExitCoverAsync` 都 `DropTexture(CoverTexKey)`，下次切要重建 4K 纹理：tex 上传在 22/25ms 与 71/93/95/120/167/390ms 之间跳，重建那几次正压在"盖子必须抢在系统动画前上屏"的关键路径上，盖子晚到就露出 1–2 帧新桌面窗口。
+- 开启台前调度时没有等快照/纹理就绪就亮舞台：首帧抓屏 78–94ms + 首次上传 199–239ms，这半秒内切桌面没有盖子，直接硬切。
+- 切到没去过的桌面要现场枚举 + 等"全部"窗口解除遮蔽再一起抓图：各窗口解除时刻能差几百毫秒（探针日志 round2 实测最后一扇 +470ms），等在最后一扇上等于白等。
+
+### 变更
+- `StageLayer.UploadTextureRaw`：同尺寸纹理直接复用，只 `UpdateSubresource`；不再每次 `DropLocked` + `CreateTexture2D`。
+- `StageManager.ExitCoverAsync` / `EndCover`：不再 `DropTexture(CoverTexKey)`，纹理留给下次复用。
+- `StageManager.WarmCoverTexture` → `WarmCoverTextureAsync`（返回 Task，`finally` 里必定 Release 抓屏）+ 新增 `WaitCoverReadyAsync(700)`：舞台亮出来之前先等"至少一帧快照 + 纹理预热完成"，等不到也不阻塞。
+- `StageCover.TryTake`：返回 false（还没抓到帧）时恢复 `_paused` —— 旧实现一次失败就把抓屏永久停掉、盖子静默失效；新增 `HasFrame`。
+- `StageManager.DiscoverOnDesktopAsync`：把"等全部解除遮蔽再一起抓"改成边解除边抓（先解除的先抓），400ms 兜底不变。
+
+### 验证（真机，12:23–12:24）
+- 编译：`dotnet build -c Release` → **0 错误 19 警告**（与改动前一致）。
+- 启用：`cover texture warmed 3840x2160 in 20ms`（原 51/199/239ms）。
+- 第一次切（右）：`cover on tex=25ms copies=5` → `covered dir=1 restored=False hold=931ms`。
+- 切回（左）：`cover on tex=26ms` → `covered dir=-1 restored=True hold=435ms`。
+- 每次切换的 tex 都落在 25–26ms，原先 71–390ms 的波动消失。
+
+### 已知限制
+- 第一次切到没去过的桌面仍要 931ms：抓图 + 摆位本身占大头，本次没动"预发现"。
+- C 探针（验证"切到指定桌面是否无动画"）未完成：本机是 Windows 10 22H2（19045），而依据（SylphyHornPlusWin11 #40、ViVeTool 特性开关）都来自 Win11；`raw.githubusercontent.com` / `cdn.jsdelivr.net` 均不可达，只拿到 `CLSID_ImmersiveShell = {C2F03A33-21F5-47FA-B4BB-156362A2F239}`，缺 `SID/IID_VirtualDesktopManagerInternal`，写不出可靠的 `SwitchDesktop` 调用。
+- 未验证：多显示器、连续快速切换、最终画面观感。
+
 ## 2026-12-08d（切桌面盖子：用切换前的整屏快照盖住系统动画，新布局摆好再滑走淡出）
 
 > 用户反馈原话：「切换缩略图变成另外一个界面缩略图 主界面也变 总是很跳跃 你可有啥好办法」。

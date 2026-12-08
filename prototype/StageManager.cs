@@ -125,6 +125,9 @@ internal sealed class StageManager : IDisposable
     private int _nextGroupId = 1;
     private int _nextTex = 1000;
     private int _nextQuadId = 1;
+    /// <summary>诊断用：纹理 key → 第一次用它的 hwnd。两个窗口共用一个 key 时就能在 diag-capture 行看到 dup-with。</summary>
+    private static readonly Dictionary<int, IntPtr> _texOwner = new();
+    private static bool? _diagDump;
     /// <summary>有窗口的状态变了但场景还没重推（动画中最小化的兜底），下一轮 Tick 补上。</summary>
     private bool _sceneStale;
     private long _anchorAt;
@@ -209,6 +212,8 @@ internal sealed class StageManager : IDisposable
     private const long CoverBusyWaitMs = 3000;
     private long _lastCloakAt;
     private int _switchReruns;
+    /// <summary>盖子纹理预热（启用台前调度时先传一次；舞台可见前等它完成）。</summary>
+    private Task? _warmTask;
 
     public bool Enabled => _enabled;
     public bool Busy => _busy;
@@ -406,8 +411,8 @@ internal sealed class StageManager : IDisposable
                 var v = _layout.Virtual;
                 _cover = new StageCover(v);
                 _cover.Start();
-                WarmCoverTexture();
             }
+            _warmTask ??= WarmCoverTextureAsync();
 
             // macOS 的台前调度不盖桌面：桌面照常可见，只是窗口被收走。所以这里不抓任何背景。
             await DiscoverAsync();
@@ -438,6 +443,10 @@ internal sealed class StageManager : IDisposable
             // 此刻所有窗口都还在屏幕上：代理从每扇窗口自己现在的位置出发
             var from = new Dictionary<Win, WRect>();
             foreach (var w in _wins.Values) from[w] = w.RectPx;
+
+            // 舞台亮出来之前先等盖子可用：没有快照/纹理的那一次切换只能硬切，
+            // 正是用户说的"第一次切换会乱一点"。等不到也不阻塞（最多 700ms）。
+            await WaitCoverReadyAsync(700);
 
             _layer.Show(true, true);
             _layer.AnchorBack();
@@ -1063,22 +1072,43 @@ internal sealed class StageManager : IDisposable
     /// 预热盖子纹理：第一张 3840×2044 的纹理首次上传实测要 189ms（驱动分配显存），放在切换那一刻做，
     /// 盖子就晚到、系统动画已经播开了。开启台前调度时先传一次，之后每次只要 ~18ms。
     /// </summary>
-    private async void WarmCoverTexture()
+    /// <summary>
+    /// 预热盖子纹理：第一张 4K 纹理首次上传实测要 189–239ms（驱动分配显存），
+    /// 放在切换那一刻做，盖子就晚到、系统动画已经播开了。开启台前调度时先传一次，之后每次只要 ~18ms。
+    /// 返回的 Task 让启用流程可以等"盖子真的可用"再把舞台亮出来。
+    /// </summary>
+    private async Task WarmCoverTextureAsync()
     {
+        var layer = _layer;
+        var cover = _cover;
+        if (layer == null || cover == null) return;
+        for (var i = 0; i < 40 && !cover.HasFrame; i++) await Task.Delay(20);   // 等第一帧抓完（实测 78–94ms）
+        if (_cover != cover || _layer != layer) return;
+        if (!cover.TryTake(out var bits, out var w, out var h)) return;        // 没抓到帧：TryTake 已自行恢复抓屏
         try
         {
-            var layer = _layer;
-            var cover = _cover;
-            if (layer == null || cover == null) return;
-            for (var i = 0; i < 30 && cover.LastCostMs == 0; i++) await Task.Delay(100);   // 等第一帧抓完
-            if (_cover != cover || _layer != layer) return;
-            if (!cover.TryTake(out var bits, out var w, out var h)) return;
             var t0 = _clock.ElapsedMilliseconds;
             await Task.Run(() => layer.UploadTextureRaw(CoverTexKey, bits, w, h));
-            cover.Release();
             RunLog.AppendFly($"stage: cover texture warmed {w}x{h} in {_clock.ElapsedMilliseconds - t0}ms");
         }
-        catch { /* 预热失败不影响切换：只是第一张盖子慢一点 */ }
+        finally { cover.Release(); }   // 上传成功与否都必须放开抓屏，否则盖子从此不可用
+    }
+
+    /// <summary>
+    /// 等盖子真的可用（至少抓到一帧 + 纹理预热完），最多 maxMs。
+    /// 没有盖子的那一次切桌面会退回硬切 —— 正是用户说的"第一次切换会乱一点"。
+    /// </summary>
+    private async Task WaitCoverReadyAsync(int maxMs)
+    {
+        var cover = _cover;
+        if (cover == null) return;
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxMs && !cover.HasFrame) await Task.Delay(10);
+        var warm = _warmTask;
+        if (warm == null || warm.IsCompleted) return;
+        var left = (int)Math.Max(0, maxMs - sw.ElapsedMilliseconds);
+        if (left <= 0) return;
+        try { await Task.WhenAny(warm, Task.Delay(left)); } catch { /* 预热失败不影响启用 */ }
     }
 
     /// <summary>把盖子盖上：上传快照纹理 → 过渡层画"盖子 + 原样补画的旧卡片" → 抬到所有置顶窗口之上。</summary>
@@ -1204,13 +1234,24 @@ internal sealed class StageManager : IDisposable
             fresh.Add(w);
         }
 
-        // 解除遮蔽之后才抓得到图（探针实测：遮蔽事件后 10–20ms 就解除）
+        // 解除遮蔽之后才抓得到图。以前是等"全部"窗口解除完再一起抓：本机实测各窗口的解除时刻
+        // 能差几百毫秒，等在最后一扇上等于白等。改成边等边抓，先解除的先抓。
         var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 400 && epoch == _epoch && fresh.Any(w => VirtualDesktop.IsCloaked(w.Hwnd)))
+        var pending = new List<Win>(fresh);
+        while (pending.Count > 0 && sw.ElapsedMilliseconds < 400 && epoch == _epoch)
+        {
+            var ready = pending.Where(w => !VirtualDesktop.IsCloaked(w.Hwnd)).ToList();
+            if (ready.Count > 0)
+            {
+                await CaptureAsync(ready);
+                pending.RemoveAll(ready.Contains);
+                continue;
+            }
             await Task.Delay(8);
+        }
         if (epoch != _epoch) return fresh;
-
-        await CaptureAsync(fresh);
+        // 400ms 还没解除的（异常情况）：照样抓一次，抓不到就走下面的失败处理
+        if (pending.Count > 0) await CaptureAsync(pending);
         var failed = fresh.Where(w => w.TexKey == 0).ToList();
         if (failed.Count > 0)
         {
@@ -1259,7 +1300,8 @@ internal sealed class StageManager : IDisposable
         layer.HoldFly = false;
         layer.Show(hasCards, false);
         PushScene(null);
-        layer.DropTexture(CoverTexKey);
+        // 盖子纹理故意不丢：下次切换复用同尺寸纹理只 UpdateSubresource，
+        // 重建 4K 纹理要 50–100ms，正好卡在"盖子必须抢在系统动画前上屏"的关键路径上
         _coverQuads.Clear();
         if (hasCards) { try { layer.AnchorBack(); } catch { /* 锚不动也不影响显示 */ } }
     }
@@ -1280,7 +1322,7 @@ internal sealed class StageManager : IDisposable
             layer.HoldFly = false;
             layer.Show(hasCards, false);
             PushScene(null);
-            layer.DropTexture(CoverTexKey);
+            // 同上：保留盖子纹理供下次复用
         }
         catch { }
     }
@@ -1498,6 +1540,11 @@ internal sealed class StageManager : IDisposable
         if (w.Minimized) return false;
         try
         {
+            // 窄或矮的窗口一律不接管（悬浮球/状态条/细长悬浮侧条）。有标题也拦：
+            // 细长侧条通常带标题（实测 84x536 的 "Dock"），只看"无标题"会漏过去。
+            var size = RunningApps.WindowRectPx(w.Hwnd);
+            if (size == null) return true;
+            if (size.Value.Width < 200 || size.Value.Height < 120) return true;
             if (Native.DwmGetWindowAttribute(w.Hwnd, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
                 && cloaked != 0)
             {
@@ -1514,9 +1561,7 @@ internal sealed class StageManager : IDisposable
             var ex = Native.GetWindowLongPtr(w.Hwnd, Native.GWL_EXSTYLE).ToInt64();
             if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
             if ((ex & Native.WS_EX_NOACTIVATE) != 0) return true;
-            var rect = RunningApps.WindowRectPx(w.Hwnd);
-            if (rect == null) return true;
-            return rect.Value.Width * rect.Value.Height < 40_000 && rect.Value.Width < 200;
+            return false;
         }
         catch { return true; }
     }
@@ -1654,7 +1699,7 @@ internal sealed class StageManager : IDisposable
         try
         {
             // 1) 趁窗口还在屏幕上，抓一张最新画面（滑走的代理用它，比开台前时抓的那张新）
-            await CaptureAsync(new List<Win> { w }, hiRes: true);
+            await CaptureAsync(new List<Win> { w }, hiRes: true, tag: "slide");
             if (epoch != _epoch) return;
 
             // 2) 改标记、算新槽位，代理从窗口原位出发滑进列里
@@ -1831,7 +1876,7 @@ internal sealed class StageManager : IDisposable
     /// 以前跑在 UI 线程上，渲染线程（DrawLayer）要同一把锁 —— 两边互相等，
     /// 表现就是"界面卡住不动 + 动画先顿一下"。
     /// </summary>
-    private async Task CaptureAsync(List<Win> wins, bool hiRes = false)
+    private async Task CaptureAsync(List<Win> wins, bool hiRes = false, string tag = "")
     {
         if (_layer == null || wins.Count == 0) return;
         var layer = _layer;
@@ -1839,6 +1884,7 @@ internal sealed class StageManager : IDisposable
         var hi = hiRes && layer.TextureBytes < ProxyBudgetBytes;
         // 并行抓：多窗口时逐个 DWM 抓图会线性叠加（实测每个 30~80ms），合成一次 ~60ms 省掉这段延迟
         var shots = new (Win W, BitmapSource? Shot, WRect? Rect)[wins.Count];
+        var fails = new string?[wins.Count];
         await Task.Run(() => Parallel.For(0, wins.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
         {
             var w = wins[i];
@@ -1849,11 +1895,18 @@ internal sealed class StageManager : IDisposable
                 // 卡片列里的卡只有 ~300px 宽、用的是 mip，大纹理缩小显示反而更干净。
                 var width = hi ? (int)Math.Clamp(rect?.Width ?? w.SizePx.Width, 960, 2560) : 960;
                 var s = RunningApps.CaptureViaDwm(w.Hwnd, width);
-                if (s != null && RunningApps.IsUnusableShot(s)) s = null;
+                if (s == null) fails[i] = $"null stage={RunningApps.LastDwmFailStage}";
+                else if (RunningApps.IsUnusableShot(s)) { fails[i] = $"unusable stage={RunningApps.LastDwmFailStage}"; s = null; }
                 shots[i] = (w, s, rect);
             }
-            catch { shots[i] = (w, null, null); }
+            catch (Exception ex) { fails[i] = "exception " + ex.Message; shots[i] = (w, null, null); }
         }));
+        // 诊断：抓不到图的也记一行 —— "卡片白"很可能就是这张图一直没抓到，而原来失败是静默的
+        for (var i = 0; i < fails.Length; i++)
+            if (fails[i] != null)
+                RunLog.AppendFly($"diag-capture: hwnd={shots[i].W.Hwnd} tag={tag} FAILED {fails[i]} " +
+                    $"parked={shots[i].W.Parked} inStack={shots[i].W.InStack} tex={shots[i].W.TexKey} " +
+                    $"rect={(shots[i].Rect is { } r ? $"{(int)r.Width}x{(int)r.Height}" : "null")}");
 
         foreach (var (w, _, rect) in shots)
         {
@@ -1870,15 +1923,120 @@ internal sealed class StageManager : IDisposable
         await Task.Run(() =>
         {
             foreach (var (w, shot) in jobs)
-            {
-                try
                 {
-                    if (w.TexKey == 0) w.TexKey = _nextTex++;
-                    layer.UploadTexture(w.TexKey, shot);
+                    try
+                    {
+                        if (w.TexKey == 0) w.TexKey = _nextTex++;
+                        var (mean, sd, white) = ShotStats(shot);
+                        // 屏幕外的窗口有时只被 DWM 合成出一张白底（微信这类自绘边框窗口实测 stdev 9.1 / 白 99.8%），
+                        // 拿它顶掉卡片原来那张有内容的图，就是"缩略图先有内容、约 1 秒后变白"。保留旧纹理。
+                        var blank = w.Parked && (sd < 15 || white > 99);
+                        DiagCapture(w, shot, hiRes, tag, mean, sd, white, blank ? " BLANK-KEEP-OLD" : "");
+                        if (blank) continue;
+                        layer.UploadTexture(w.TexKey, shot);
+                    }
+                    catch { /* 单张上传失败：这张卡没纹理，不影响其它 */ }
                 }
-                catch { /* 单张上传失败：这张卡没纹理，不影响其它 */ }
-            }
         });
+    }
+
+    /// <summary>
+    /// 抓图诊断（12-08）：每次要上传卡片画面时记一行 `diag-capture:`，把这张图的像素统计、
+    /// 纹理 key、窗口状态一起写进 fly.log —— 用来确认"卡片变白"到底是抓到了白图、还是 key 被别的贴图顶掉。
+    /// 只写日志，不改任何行为。想在 fly.log 之外再存图：在 %LOCALAPPDATA%\MacDockPrototype\ 放个
+    /// 空文件 dump-capture.flag，图会落到同目录 capture-dumps\（只留最近 60 张）。
+    /// </summary>
+    private static void DiagCapture(Win w, BitmapSource shot, bool hiRes, string tag,
+        double mean, double sd, double white, string extra = "")
+    {
+        try
+        {
+            var dup = "";
+            lock (_texOwner)
+            {
+                if (_texOwner.TryGetValue(w.TexKey, out var owner) && owner != w.Hwnd)
+                    dup = $" dup-with={owner}";
+                else
+                    _texOwner[w.TexKey] = w.Hwnd;
+            }
+            RunLog.AppendFly(
+                $"diag-capture: hwnd={w.Hwnd} tag={tag} hiRes={hiRes} tex={w.TexKey}{dup}{extra} " +
+                $"parked={w.Parked} inStack={w.InStack} iconic={Native.IsIconic(w.Hwnd)} " +
+                $"size={shot.PixelWidth}x{shot.PixelHeight} mean={mean:0.0} stdev={sd:0.0} white={white:0.0}%");
+            if (DiagDumpOn()) DumpShot(w, shot, tag);
+        }
+        catch
+        {
+            // 诊断失败不影响抓图
+        }
+    }
+
+    /// <summary>诊断开关：dump-capture.flag 存在才存 PNG（每个进程只读一次）。</summary>
+    private static bool DiagDumpOn()
+    {
+        if (_diagDump is bool on) return on;
+        var flag = false;
+        try { flag = System.IO.File.Exists(System.IO.Path.Combine(RunLog.Dir, "dump-capture.flag")); }
+        catch { }
+        _diagDump = flag;
+        return flag;
+    }
+
+    private static void DumpShot(Win w, BitmapSource shot, string tag)
+    {
+        try
+        {
+            var dir = System.IO.Path.Combine(RunLog.Dir, "capture-dumps");
+            System.IO.Directory.CreateDirectory(dir);
+            var name = $"{DateTime.Now:HHmmss-fff}_{w.Hwnd}_{(tag.Length == 0 ? "cap" : tag)}_{(w.Parked ? "parked" : "on")}.png";
+            using (var fs = System.IO.File.Create(System.IO.Path.Combine(dir, name)))
+            {
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(shot));
+                enc.Save(fs);
+            }
+            // 只留最近 60 张，免得长期开着把磁盘塞满
+            var files = new System.IO.DirectoryInfo(dir).GetFiles("*.png");
+            if (files.Length > 60)
+                foreach (var f in files.OrderBy(x => x.LastWriteTimeUtc).Take(files.Length - 60))
+                    try { f.Delete(); } catch { }
+        }
+        catch
+        {
+            // 存图失败不影响抓图
+        }
+    }
+
+    /// <summary>
+    /// 画面统计（抽样每 401 个像素取一个）：平均亮度 / 亮度标准差 / 接近纯白占比。
+    /// 标准差 &lt;2 就是 IsUnusableShot 判的"纯色"；微信这类浅色界面白占比天然很高，要和白帧分开看。
+    /// </summary>
+    private static (double Mean, double Sd, double White) ShotStats(BitmapSource src)
+    {
+        var conv = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+        int w = conv.PixelWidth, h = conv.PixelHeight;
+        if (w <= 0 || h <= 0) return (0, 0, 0);
+        var stride = w * 4;
+        var row = new byte[stride];
+        long sum = 0, sum2 = 0, n = 0, white = 0, index = 0;
+        for (var y = 0; y < h; y++)
+        {
+            conv.CopyPixels(new Int32Rect(0, y, w, 1), row, stride, 0);
+            for (var x = 0; x < w; x++, index++)
+            {
+                if (index % 401 != 0) continue;
+                var i = x * 4;
+                double v = (row[i] + row[i + 1] + row[i + 2]) / 3.0;
+                sum += (long)v;
+                sum2 += (long)(v * v);
+                if (v > 200) white++;
+                n++;
+            }
+        }
+        if (n == 0) return (0, 0, 0);
+        var mean = (double)sum / n;
+        var sd = Math.Sqrt(Math.Max(0, (double)sum2 / n - mean * mean));
+        return (mean, sd, 100.0 * white / n);
     }
 
     /// <summary>每个应用抓一张大图标当卡片角标（苹果的缩略图左下角就挂着这个）。</summary>
@@ -2427,7 +2585,7 @@ internal sealed class StageManager : IDisposable
                     if (!recapture.Contains(w)) recapture.Add(w);
             }
             if (recapture is { Count: > 0 })
-                _ = Task.Run(async () => { try { await CaptureAsync(recapture, hiRes: true); } catch { } });
+                _ = Task.Run(async () => { try { await CaptureAsync(recapture, hiRes: true, tag: "tail"); } catch { } });
 
             _mode = Mode.Idle;
             RunLog.AppendFly($"stage: transition done toStack={toStack.Count} toStage={toStage.Count} " +

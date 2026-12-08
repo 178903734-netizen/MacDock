@@ -218,8 +218,10 @@ internal static class RunningApps
                     var vis = VisibleRectPx(h);
                     if (vis != null) RememberVisibleRect(h, vis.Value);
                     area = (long)(rect.Value.Width * rect.Value.Height);
-                    // 只排除真正的小挂件/气泡/工具条（56x56 图标块、280x40 状态条、114x114 输入法框）
-                    if (area < 40_000 && rect.Value.Width < 200) return true;
+                    // 窄或矮的窗口一律不接管：悬浮球/气泡/状态条/输入法框（56x56 图标块、280x40 状态条），
+                    // 以及细长的悬浮侧条（实测 84x536 的 "Dock" 条）。以前要求"面积小 且 窄"才排除，
+                    // 细长条面积过线就漏过去 → 台前调度给它出卡片、还把它 Park 到屏幕外压住界面。
+                    if (rect.Value.Width < 200 || rect.Value.Height < 120) return true;
                     score = area + (tool ? 0 : 300_000) + (title.Length > 0 ? 150_000 : 0);
                 }
 

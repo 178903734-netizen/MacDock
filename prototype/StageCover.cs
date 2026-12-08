@@ -130,14 +130,24 @@ internal sealed class StageCover : IDisposable
     /// </summary>
     public bool TryTake(out IntPtr bits, out int w, out int h)
     {
-        _paused = true;
+        _paused = true;                   // 先停：保证拿到的这块内存不会被覆写
         var idx = _last;
-        if (idx < 0) { bits = IntPtr.Zero; w = h = 0; return false; }
+        if (idx < 0)
+        {
+            // 还没抓到过任何一帧：必须把抓屏放开，否则一次失败就永久停摆、盖子静默失效
+            _paused = false;
+            bits = IntPtr.Zero;
+            w = h = 0;
+            return false;
+        }
         bits = _bits[idx];
         w = _w;
         h = _h;
         return true;
     }
+
+    /// <summary>是否已经抓到过至少一帧（= 盖子现在能用）。</summary>
+    public bool HasFrame => _last >= 0;
 
     public void Release() => _paused = false;
 
