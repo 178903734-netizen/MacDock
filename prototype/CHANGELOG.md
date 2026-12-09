@@ -1,5 +1,40 @@
 # Changelog
 
+## 2026-12-09（台前调度切换动画：砍掉"落地后冻着"的那 280ms）
+
+> 用户要求原话：「你看下台前调度模式下的切换动画 还能优化的更舒服么 先分析一下」→「给个完整方案」→「按这个方案改 改之前记得git备份一下」。备份提交 `4f083a0`。
+
+### 根因（fly.log 实测：12-09 08:17–08:48，40 次带入场代理的切换）
+- 一次切换 `cost` 中位 **842ms**，其中 `tail` 中位 **447ms**（代理已经盖在真窗口上、画面完全冻结的那一段）。
+- 拆开：揭示真窗口到高清重抓完成 **280ms**（192px 轮询中位 90ms + 高清重抓中位 187ms，最慢 632ms）＋ 重抓完成到结束 **145ms**（90ms 淡出 + 两次等帧，40 次里稳定在 128–218ms）。
+- 上一轮分析把"等旧组缩略图收敛到 0.3px"的 320ms 当成主因；按时间戳核对后不成立 —— 它和上面那段并行，40 次里只有 1 次超时（`above-idle timeout after 351ms`）。
+- 离群：`08:45:57 park=832ms`（无响应窗口的 SetWindowPos 卡住整次交接）、`08:46:01 paint=763ms`（第 7 步在 UI 线程上摆位，Dock 跟着卡）、`08:46:01 tail=1225ms`。
+
+### 变更（prototype/StageManager.cs）
+- **埋点**：`stage: transition done` 新增 `poll` / `refresh(cap/up)` / `above1` / `fade` / `frames`；`proxy refreshed` 拆出 `cap=` / `up=`。下次只看日志就能判断该改哪一段。
+- **高清重抓减负**：抓图宽度上限 2560 → `ProxyCaptureMaxWidth = 1600`（本机窗口约 1900px 宽，90ms 淡出里放大 1.19 倍看不出软）。
+- **"视觉到位"判定**：第一次等过渡层（换层前）改用宽松判定；`WaitEnterDoneAsync` 走的 `EnterDone` 事件同样（见 StageLayer）。
+- **收尾少等一帧**：淡出后过渡层只剩旧组代理（和背景层像素一致）与 alpha=0 的入场代理，`UpdateScene(SteadyScene())` 之后直接 `Show(true,false)`，不再等清空帧。
+- **卡死窗口兜底**：第 7 步揭示与 2b 的 Fresh 摆位挪到后台并行（`RestoreWindowsAsync`，4 并发）；停靠最多等 `ParkWaitMs=150`，超时后 `ParkRetryDelayMs=400` 后台补停一次（只补仍然 `InStack && !Parked` 且 epoch 没变的）。
+- **手感常量**：`EnterOmega=58` / `LeaveOmega=46` / `EnterLeadMs=140` 提成命名常量（本轮数值不变，留作 A/B）。
+
+### 变更（prototype/StageLayer.cs）
+- `QuadRt.SettledLoose` + `VisuallySettled()`：还差 ≤1.5px、速度 <15px/s、倾角差 <0.01 即"视觉到位"。只给换层/揭示用；严格阈值（0.3px / 2px/s）不动，悬停推挤、避让、整列重排照旧。
+- `AboveSettled(bool loose = false)`；`_enterPending` 的到位检测改用 `SettledLoose`。
+- `UploadTexture`：同尺寸且 mip 配置一致时只 `UpdateSubresource`（不再每张都 Drop + CreateTexture2D），像素缓冲改 `ArrayPool<byte>` 复用（原先每张 `new byte[stride*h]`，1900×1380 就是 10MB 大对象）。`TexEntry` 新增 `Mips` 标记，`UploadTextureRaw` 的复用也要求 `!Mips`。
+- 新增 `FrameSeq`（已渲染帧数），给"限帧是否值得做"提供读数。
+
+### 验证
+- `dotnet build prototype/MacDockPrototype.csproj -c Release -o <临时目录>` → **0 错误 0 警告**。
+- 直接 `dotnet build -c Release` 的收尾复制失败：`bin\Release\...\MacDockPrototype.exe` 被正在运行的两个实例锁住（PID 9500 / 23956）——**需要关掉现有实例后重建**，Dock 才会用上新代码。
+- 真机切换未测：需要 `--stage on` 后连切 20 次以上，再按新日志的 `poll / refresh / above1 / fade / frames` 判断。
+
+### 没有做的
+- 第 5 步"渲染线程限帧"：等 `frames=` 的实测值，帧数接近刷新率就不做。
+- 第 6 步曲线 A/B（ω40 / 起飞延迟 100ms）：主观手感，要真机对比。
+- 1c"把 192px 轮询并进高清抓图"：常见情况省约 90ms，但慢重绘应用会多花一次大抓图，先不做。
+- 收尾补抓（`CaptureAsync(..., tag:"tail")`）是否造成切换后卡顿未测，日志里还没拆耗时。
+
 ## 2026-12-08f（微信卡片空白：收尾补抓抓到屏幕外的白帧顶掉卡片图 —— 已修）
 
 ### 背景

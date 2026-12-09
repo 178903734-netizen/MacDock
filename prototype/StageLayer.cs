@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -203,6 +204,8 @@ float4 PSMain(VSOut i) : SV_Target
         public ID3D11Texture2D? Tex;
         public ID3D11ShaderResourceView? Srv;
         public int W, H;
+        /// <summary>这张纹理建的时候带不带 mip 链：同 key 换 mip 配置必须重建，不能只 Update。</summary>
+        public bool Mips;
         /// <summary>这张纹理占的显存（含 mip，估算）：调度器用它控制高清纹理的总量。</summary>
         public long Bytes;
     }
@@ -245,6 +248,12 @@ float4 PSMain(VSOut i) : SV_Target
         public double CloseCx, CloseCy, ClosePx;
         public bool Seen;
         public bool Animating;
+        /// <summary>
+        /// 宽松的"视觉到位"：还差 ≤1.5px、速度 &lt; 15px/s —— 人眼已经看不出在动。
+        /// 换层 / 揭示真窗口只看它（严格阈值 0.3px 那一段是看不见的蠕动，白等约 100ms）。
+        /// 精确落位、悬停、避让、整列重排仍然按严格阈值，不受影响。
+        /// </summary>
+        public bool SettledLoose;
         /// <summary>入场代理：到位后配合 _enterPending 触发 EnterDone（渲染线程读）。</summary>
         public bool NeedEnter;
         /// <summary>悬停展开倍率（1 = 原大小）。展开在渲染线程里做：卡片跟着指针连续变化。</summary>
@@ -382,6 +391,8 @@ float4 PSMain(VSOut i) : SV_Target
     public IntPtr BackHwnd => _back.Hwnd;
     public IntPtr FlyHwnd => _fly.Hwnd;
     public bool IsAnimating { get; private set; }
+    /// <summary>已渲染的帧数（只增）。切换流程用它统计"这次动画一共画了多少帧"，限帧前后对比用。</summary>
+    public long FrameSeq => Interlocked.Read(ref _frameSeq);
 
     /// <summary>背景层空白处被点到（屏幕物理像素）。在创建窗口的线程（UI 线程）上回调。</summary>
     public event Action<int, int>? Click;
@@ -409,10 +420,14 @@ float4 PSMain(VSOut i) : SV_Target
     /// 只看 Above：背景层卡片列的重排慢一档、时间长一点，但它不影响"代理和静态卡重影"，
     /// 所以换层不该等它（等它会把"揭示真窗口"推迟到 400ms 以上，只见代理不动）。
     /// </summary>
-    public bool AboveSettled()
+    public bool AboveSettled(bool loose = false)
     {
         foreach (var rt in _rts.Values)
-            if (rt.Above && (rt.Animating || !rt.Started || rt.StagedAt >= 0)) return false;
+        {
+            if (!rt.Above) continue;
+            if (!rt.Started || rt.StagedAt >= 0) return false;
+            if (rt.Animating && !(loose && rt.SettledLoose)) return false;
+        }
         return true;
     }
 
@@ -1092,34 +1107,53 @@ float4 PSMain(VSOut i) : SV_Target
             var h = conv.PixelHeight;
             if (w < 2 || h < 2) return;
             var stride = w * 4;
-            var pixels = new byte[stride * h];
-            conv.CopyPixels(pixels, stride, 0);
-
-            lock (_gpuLock)
+            // 复用缓冲池：以前每次都是 new byte[stride*h]（一张 1900x1380 就 10MB 大对象），
+            // 切换收尾一次要传好几张，分配 + GC 全压在关键路径上。
+            var pixels = ArrayPool<byte>.Shared.Rent(stride * h);
+            try
             {
-                DropLocked(key);
-                var tex = _device.CreateTexture2D(new Texture2DDescription
+                conv.CopyPixels(pixels, stride, 0);
+
+                lock (_gpuLock)
                 {
-                    Width = (uint)w,
-                    Height = (uint)h,
-                    MipLevels = mips ? 0u : 1u,
-                    ArraySize = 1,
-                    Format = Format.B8G8R8A8_UNorm,
-                    SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default,
-                    BindFlags = mips ? BindFlags.ShaderResource | BindFlags.RenderTarget : BindFlags.ShaderResource,
-                    CPUAccessFlags = CpuAccessFlags.None,
-                    MiscFlags = mips ? ResourceOptionFlags.GenerateMips : ResourceOptionFlags.None,
-                });
-                var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
-                try { _context.UpdateSubresource(tex, 0, null, pinned.AddrOfPinnedObject(), (uint)stride, 0); }
-                finally { pinned.Free(); }
-                var srv = _device.CreateShaderResourceView(tex);
-                if (mips) _context.GenerateMips(srv);
-                // 带 mip 的纹理约占 4/3：用来给调度器算"高清纹理还能不能再抓"
-                var bytes = (long)w * h * 4 * (mips ? 4 : 3) / 3;
-                _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = bytes };
+                    // 同尺寸 + 同 mip 配置：只 Update 内容，不重建纹理。重建实测 4K 下 50–100ms（12-08e），
+                    // 而代理刷新每轮都要传一张全窗口宽的图 —— 正好压在淡出前的关键路径上。
+                    if (_textures.TryGetValue(key, out var reuse) && reuse.Tex != null &&
+                        reuse.W == w && reuse.H == h && reuse.Mips == mips)
+                    {
+                        var pinReuse = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+                        try { _context.UpdateSubresource(reuse.Tex, 0, null, pinReuse.AddrOfPinnedObject(), (uint)stride, 0); }
+                        finally { pinReuse.Free(); }
+                        if (mips && reuse.Srv != null) _context.GenerateMips(reuse.Srv);
+                    }
+                    else
+                    {
+                        DropLocked(key);
+                        var tex = _device.CreateTexture2D(new Texture2DDescription
+                        {
+                            Width = (uint)w,
+                            Height = (uint)h,
+                            MipLevels = mips ? 0u : 1u,
+                            ArraySize = 1,
+                            Format = Format.B8G8R8A8_UNorm,
+                            SampleDescription = new SampleDescription(1, 0),
+                            Usage = ResourceUsage.Default,
+                            BindFlags = mips ? BindFlags.ShaderResource | BindFlags.RenderTarget : BindFlags.ShaderResource,
+                            CPUAccessFlags = CpuAccessFlags.None,
+                            MiscFlags = mips ? ResourceOptionFlags.GenerateMips : ResourceOptionFlags.None,
+                        });
+                        var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+                        try { _context.UpdateSubresource(tex, 0, null, pinned.AddrOfPinnedObject(), (uint)stride, 0); }
+                        finally { pinned.Free(); }
+                        var srv = _device.CreateShaderResourceView(tex);
+                        if (mips) _context.GenerateMips(srv);
+                        // 带 mip 的纹理约占 4/3：用来给调度器算"高清纹理还能不能再抓"
+                        var bytes = (long)w * h * 4 * (mips ? 4 : 3) / 3;
+                        _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = bytes, Mips = mips };
+                    }
+                }
             }
+            finally { ArrayPool<byte>.Shared.Return(pixels); }
             _back.Dirty = true;
             _fly.Dirty = true;
             _wake.Set();
@@ -1144,7 +1178,7 @@ float4 PSMain(VSOut i) : SV_Target
             {
                 // 同尺寸的纹理直接复用，只 UpdateSubresource：4K 下重建纹理实测 50–100ms，
                 // 而切桌面时这笔开销正好压在"盖子必须抢在系统动画前上屏"的关键路径上。
-                if (_textures.TryGetValue(key, out var reuse) && reuse.Tex != null && reuse.W == w && reuse.H == h)
+                if (_textures.TryGetValue(key, out var reuse) && reuse.Tex != null && reuse.W == w && reuse.H == h && !reuse.Mips)
                 {
                     _context.UpdateSubresource(reuse.Tex, 0, null, pixels, (uint)(w * 4), 0);
                 }
@@ -1166,7 +1200,7 @@ float4 PSMain(VSOut i) : SV_Target
                     });
                     _context.UpdateSubresource(tex, 0, null, pixels, (uint)(w * 4), 0);
                     var srv = _device.CreateShaderResourceView(tex);
-                    _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = (long)w * h * 4 };
+                    _textures[key] = new TexEntry { Tex = tex, Srv = srv, W = w, H = h, Bytes = (long)w * h * 4, Mips = false };
                 }
             }
             _back.Dirty = true;
@@ -1407,9 +1441,11 @@ float4 PSMain(VSOut i) : SV_Target
                 rt.Tilt = rt.TTilt;
                 rt.Expand = wantExpand; rt.Dg = wantDg;
                 rt.Vx = rt.Vy = rt.Vw = rt.Vh = rt.VTilt = rt.VExpand = rt.VDg = 0;
+                rt.SettledLoose = true;
             }
             else
             {
+                rt.SettledLoose = VisuallySettled(rt, wantExpand, wantDg);
                 rt.Animating = true;
                 if (rt.Above) _fly.Animating = true; else _back.Animating = true;
             }
@@ -1418,11 +1454,13 @@ float4 PSMain(VSOut i) : SV_Target
         // 入场代理（卡片列→舞台）全部到位 → 通知 UI 线程提前揭示真窗口（12-06f：
         // 以前要等整场收敛，可见过程多出"旧组滑列尾巴"那 ~300ms）。只看 NeedEnter 的代理，
         // 旧组滑进卡片列的收敛早晚不用等——入场代理已经把视线焦点带到舞台上了。
+        // 12-09：判定改用"视觉到位"（≤1.5px / <15px/s）。严格阈值那最后 0.3px 是看不见的蠕动，
+        // 却要多等约 40ms 才能揭示，期间代理一动不动盖着真窗口。
         if (_enterPending)
         {
             var flying = false;
             foreach (var rt in _rts.Values)
-                if (rt.NeedEnter && (!rt.Started || rt.Animating)) { flying = true; break; }
+                if (rt.NeedEnter && (!rt.Started || (rt.Animating && !rt.SettledLoose))) { flying = true; break; }
             if (!flying)
             {
                 _enterPending = false;
@@ -1750,6 +1788,22 @@ float4 PSMain(VSOut i) : SV_Target
         Put(i + 5, lx0, ly1);
         _vertCount += 6;
     }
+
+    /// <summary>
+    /// 宽松的"视觉到位"判定：还差 ≤1.5px、速度 &lt; 15px/s —— 人眼已经看不出在动。
+    /// 只给"换层 / 揭示真窗口"用；精确落位仍按 RenderFrameOnce 里的严格阈值（0.3px / 2px/s），
+    /// 悬停推挤、避让、整列重排都不受影响。
+    /// </summary>
+    private static bool VisuallySettled(QuadRt rt, double wantExpand, double wantDg) =>
+        Math.Abs(rt.X - rt.TX) < 1.5 && Math.Abs(rt.Y - rt.TY) < 1.5 &&
+        Math.Abs(rt.W - rt.TW) < 1.5 && Math.Abs(rt.H - rt.TH) < 1.5 &&
+        Math.Abs(rt.Tilt - rt.TTilt) < 0.01 &&
+        Math.Abs(rt.Vx) < 15 && Math.Abs(rt.Vy) < 15 &&
+        Math.Abs(rt.Vw) < 15 && Math.Abs(rt.Vh) < 15 &&
+        Math.Abs(rt.VTilt) < 0.2 &&
+        Math.Abs(rt.Expand - wantExpand) < 0.01 && Math.Abs(rt.VExpand) < 0.2 &&
+        Math.Abs(rt.Dg - wantDg) < 0.01 && Math.Abs(rt.VDg) < 0.2 &&
+        rt.AlphaStart < 0 && rt.StagedAt < 0;
 
     /// <summary>临界阻尼弹簧（解析解，任意 dt 稳定）。与 Dock 渲染层同一套。</summary>
     private static void StepSpring(ref double x, ref double v, double target, double omega, double dt)
