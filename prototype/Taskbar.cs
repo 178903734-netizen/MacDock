@@ -78,5 +78,8 @@ internal static class Taskbar
 
         // 被强杀 / 崩溃时主进程来不及还原的「系统通知横幅」设置，也在这里按磁盘记录还原
         BannerSuppressor.RestoreFromDisk();
+
+        // 控制中心「桌面文件」隐藏过的那一次也按磁盘标记恢复（用户自己在桌面右键关掉图标则不碰）
+        DesktopIcons.RestoreIfHiddenByUs();
     }
 }

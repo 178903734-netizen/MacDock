@@ -1,5 +1,65 @@
 # Changelog
 
+## 2026-12-09c（全屏窗口右上角被当成"自绘标题栏最小化按钮"：点击被吞 + 窗口被最小化）
+
+### 根因（fly.log 实测 21:09:22）
+- 用户在**全屏** Mini-Code 窗口右上角 (3621,36) 点了一下：
+  `minhook: down on custom-min-button hwnd=80743840 ht=1 at=3621,36` → `minhook: intercept minimize hwnd=80743840`。
+- 钩子对"自绘标题栏"窗口按几何猜最小化按钮（`TryCustomCaptionRects`：窗口顶部从右往左第 3 个 `46*DPI` 按钮槽）。
+  全屏 / 无边全屏窗口根本没有标题栏按钮，但它的窗口矩形 = 整块显示器，于是"右上角三个按钮槽"正好落在应用自己的内容上：
+  点一下被吞掉、窗口还被我们最小化；紧接着台前调度把它收进堆叠（`stage: minimized into stack`），
+  用户看到的就是"全屏界面点不动"。
+- 同一次排查确认**不是**遮挡 / 输入被抢：全屏窗口 ENABLED=True、未 cloaked、无窗口区域、无鼠标捕获，
+  `GetGUIThreadInfo` 显示它就是前台且有焦点；系统命中测试在该点返回 HTCLIENT；台前调度那层返回 HTTRANSPARENT；
+  同一只鼠标在 Dock 上悬停正常（`tip=` 日志）。把点击直接塞进它的窗口过程（SendMessage WM_LBUTTONDOWN/UP）
+  侧栏有反应（截图差异 4823 采样像素）—— 应用自己的点击处理是活的，被吃掉的是系统派发那一步。
+
+### 变更
+- `prototype/DockWindow.xaml.cs`
+  - 新增 `CoversWholeMonitor(hwnd, rectPx)`：`MonitorFromWindow` + `GetMonitorInfoW` 取显示器矩形，窗口盖住整块显示器（容差 2px）即判为真全屏。
+  - `TryCustomCaptionRects` 开头加守卫：全屏窗口直接返回 false（不认标题栏按钮槽），普通 / 最大化窗口照旧。
+- `prototype/App.xaml.cs`：新增自检 `--minhook-test`（造一个盖住整块显示器的无边窗口 + 一个 800×600 窗口，问同一个判定）。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release -o .probe-banner-20261209` → **0 错误 0 警告**。
+- 自检 `--minhook-test`（真机 4K / 175%）：
+  - `fullscreen rect=0,0-3840,2160 coversMonitor=True want=True OK`
+  - `windowed rect=210,210-1610,1260 coversMonitor=False want=False OK`（普通窗口的几何猜测没被误伤）
+  - `fullscreen min-slot point=(3639,35) insideOldZone=True guard=True` —— 正是修复前会被吞的那一下。
+
+### 没有做的
+- 没让用户用真实鼠标在全屏应用右上角复测（需要重启开发版后点一下确认）。
+- 全屏窗口右上角若**真有**应用自绘的最小化按钮（罕见），现在也不拦了，交回系统默认行为。
+
+## 2026-12-09b（通知横幅 ✕ 被圆角裁掉点不到 + 控制中心「桌面文件」一键隐藏/显示）
+
+### 根因（探针 `.probe-banner-20261209/hit.ps1` / `shoot.ps1`，跑真实 `--banner-test`）
+- 三条自检横幅的 ✕ 圆心（窗口内 (20.5, 20.5) DIP）处 `WindowFromPoint` 返回 **`SysListView32`（pid 8328 = explorer 桌面图标列表）**，不是横幅；卡片中心才命中横幅窗口 —— ✕ 那块区域根本不属于横幅。
+- 悬停前后截图逐像素比对：**0 像素差异**，✕ 从来没画出来过。
+- 原因：✕ 原来挂在 `_root`（Border，`Clip = RectangleGeometry(圆角 16)` 用来裁玻璃底图）里面，17px 圆点用 `-6,-6` 负边距压角：圆心离圆角弧心 **19.1 > 16**，整颗圆心落在圆角外 → 被 Clip 裁掉，也不参与命中测试，点击直接穿透到桌面图标。
+- 顺带：窗口比横幅本体大一圈 18 DIP 阴影留白，点在留白上会走 Window 的 `MouseLeftButtonUp`（激活来源应用 + 关横幅），看着像点空却误触。
+
+### 变更
+- `prototype/NotificationBanner.cs`
+  - 新增 `_host`（Grid，滑入/淡入淡出动画改作用在它上面），`_root` 保留圆角 Clip；关闭按钮 `_close` 改成 `_host` 的直接子元素（20 DIP 圆，圆心压在圆角上，一半在横幅外）—— 整颗圆可见、可点。
+  - 悬停整条横幅（窗口级 `MouseEnter`，含阴影留白）就亮出 ✕ 并把描边提亮；✕ 自身悬停变 macOS 红 `#FF5F57`：多条堆叠时一眼看出压着哪一条、点 ✕ 会关哪一条。
+  - `IsInsideCard`：只有点在圆角矩形本体里才算"点横幅"，阴影留白 / 圆角外侧不再误触。
+- `prototype/DesktopIcons.cs`（新增）：桌面图标列表（`SHELLDLL_DefView` → `SysListView32 "FolderView"`，Progman 与 WorkerW 两条路径都找）用 `ShowWindow` 隐藏/恢复（不重启 explorer、不动壁纸）；隐藏时写 `%LOCALAPPDATA%\MacDockPrototype\desktop-icons-hidden.by-macdock` 标记，退出 / 守护进程只恢复"自己隐藏过的那一次"，用户在桌面右键关掉图标（HKCU `HideIcons=1`）时一律不碰。
+- `prototype/MenuBarPreview.cs`：控制中心「只用 MacDock 横幅」下面新增「桌面文件」卡片（图标 + 两行字 + 右侧 macOS 开关，整张卡片可点），副标题永远读真实状态；新增 `GDesktopFiles` 图标。
+- `prototype/Native.cs`：补 `FindWindowExW`。
+- `prototype/App.xaml.cs` / `prototype/Taskbar.cs`：正常退出与守护进程路径调 `DesktopIcons.RestoreIfHiddenByUs()`；新增自检 `--cc-test <输出目录>`（离屏渲染控制中心 + 真对卡片发一次 `MouseLeftButtonUp`）；补 `using System.Windows.Controls/Input`。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release -o .probe-banner-20261209` → **0 错误 0 警告**（临时输出目录，不锁正在运行的实例）。
+- 横幅（`--banner-test` + `verify.ps1`）：悬停卡片后 ✕ 圆心 `WindowFromPoint` **命中横幅**（pid 21856）；点击后 banner1 消失、banner2/3 仍在；截图 `v1-hover-card.png`（✕ 完整可见 + 描边提亮）、`v2-hover-close.png`（✕ 变红）。
+- 桌面文件（`--cc-test`，走真 C# 代码路径）：`cc-test: card=True sub=已显示 · 点一下隐藏` → 点一次 `deskicons: set visible=False -> now=False hwnd=0x1020E`、副标题变「已隐藏 · 点一下显示」→ 再点 `now=True`、副标题回「已显示」→ `cc-test: VERDICT OK visible=True (before=True)`。截图 `cc-panel.png`（卡片排版）、`desk-1-before.png` / `desk-2-hidden.png`（桌面图标真的消失，2.5 秒后仍隐藏）/ `desk-4-shown.png`（恢复）。
+
+### 没有做的
+- 桌面文件只切运行时可见性，**不改** HKCU `HideIcons`：explorer 重启或用户右键切「显示桌面图标」后图标会回来（下次点卡片再隐藏）。要持久化再单独加。
+- 没在重启后的正式实例里跑：当前正在运行的 MacDock 还是旧代码，需重启才看到新功能。
+- 横幅堆叠间距仍是窗口间 8 DIP（内容间 44 DIP，含上下 18 DIP 阴影留白），本轮没动。
+- 多显示器只按主屏算（既有行为）；面板里「蓝牙」副标题被卡片宽度裁掉（既有，未动）。
+
 ## 2026-12-09（台前调度切换动画：砍掉"落地后冻着"的那 280ms）
 
 > 用户要求原话：「你看下台前调度模式下的切换动画 还能优化的更舒服么 先分析一下」→「给个完整方案」→「按这个方案改 改之前记得git备份一下」。备份提交 `4f083a0`。

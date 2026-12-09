@@ -237,6 +237,9 @@ internal sealed class MenuBarWindow : Window
     const string GTaskbar = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z M3 14.5 H21 M7.5 17 H7.6 M11.5 17 H11.6 M15.5 17 H15.6";
     // 台前调度：左边一大块舞台 + 右边一列堆叠
     const string GStage = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z M15 4.5 V19.5 M17.2 8 H18.8 M17.2 12 H18.8 M17.2 16 H18.8";
+    /// <summary>桌面文件：一块屏幕轮廓 + 里面 2×2 个文件小块（控制中心「桌面文件」开关）。</summary>
+    const string GDesktopFiles = "M5 4.5 H19 A2 2 0 0 1 21 6.5 V17.5 A2 2 0 0 1 19 19.5 H5 A2 2 0 0 1 3 17.5 V6.5 A2 2 0 0 1 5 4.5 Z " +
+                                 "M7.2 8.6 H9.6 V11 H7.2 Z M12.4 8.6 H14.8 V11 H12.4 Z M7.2 13.4 H9.6 V15.8 H7.2 Z M12.4 13.4 H14.8 V15.8 H12.4 Z";
     /// <summary>桌面总览：两块并排的屏幕（= 多个虚拟桌面），中间留缝。</summary>
     const string GDesktopOverview = "M4 5.5 H9.5 A1.5 1.5 0 0 1 11 7 V17 A1.5 1.5 0 0 1 9.5 18.5 H4 A1.5 1.5 0 0 1 2.5 17 V7 A1.5 1.5 0 0 1 4 5.5 Z " +
                                     "M14.5 5.5 H20 A1.5 1.5 0 0 1 21.5 7 V17 A1.5 1.5 0 0 1 20 18.5 H14.5 A1.5 1.5 0 0 1 13 17 V7 A1.5 1.5 0 0 1 14.5 5.5 Z";
@@ -1825,6 +1828,9 @@ internal sealed class MenuBarWindow : Window
 
     // ================= 控制中心 =================
 
+    /// <summary>自检用（--cc-test）：把控制中心的内容搭出来但不弹面板。</summary>
+    internal UIElement BuildControlCenterForTest() => BuildControlCenter();
+
     UIElement BuildControlCenter()
     {
         var root = new StackPanel();
@@ -1966,6 +1972,9 @@ internal sealed class MenuBarWindow : Window
 
         // 系统横幅开关：打开后 Windows 自己的通知横幅不再弹，只留 MacDock 的（通知照样进通知中心）
         root.Children.Add(BuildBannerCard());
+
+        // 桌面文件（桌面图标）一键隐藏 / 显示：录屏、截图、专心干活时清桌面用
+        root.Children.Add(BuildDesktopIconsCard());
 
         // 亮度 / 声音（真实硬件）
         // 亮度：显式读一次当前值（开机时若显示器还没就绪，这里会重试成功并点亮滑块）
@@ -2162,6 +2171,73 @@ internal sealed class MenuBarWindow : Window
     static string BannerSub(bool on, int? n = null) =>
         on ? (n is > 0 ? $"已开启 · 已接管 {n} 个应用" : "已开启 · Windows 横幅已隐藏")
            : (n is > 0 ? $"已关闭 · 已还原 {n} 个应用" : "已关闭 · 与 Windows 横幅同时显示");
+
+    /// <summary>
+    /// 「桌面文件」卡片：一键隐藏 / 一键显示桌面上的图标（只动桌面图标列表，不重启 explorer、不动壁纸）。
+    /// 左图标 + 两行字 + 右侧 macOS 风格开关，整张卡片都能点；副标题永远读真实状态。
+    /// </summary>
+    UIElement BuildDesktopIconsCard()
+    {
+        var shown = DesktopIcons.IsVisible();
+        var card = Card(new Thickness(11, 9, 11, 9));
+        card.Margin = new Thickness(0, 0, 0, 9);
+        card.Cursor = Cursors.Hand;
+
+        var dot = new Border
+        {
+            Width = 30, Height = 30, CornerRadius = new CornerRadius(15),
+            Background = shown ? Accent : Frozen(0x29, 0xFF, 0xFF, 0xFF),
+            Margin = new Thickness(0, 0, 9, 0),
+            Child = Glyph(GDesktopFiles, 16, 1.5),
+        };
+        var sub = new TextBlock
+        {
+            Text = DesktopSub(shown), FontSize = 10.5, Foreground = W65, Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 170,
+        };
+        var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(new TextBlock { Text = "桌面文件", FontSize = 12.5, Foreground = W90 });
+        text.Children.Add(sub);
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(dot);
+        left.Children.Add(text);
+
+        var knob = new Shapes.Ellipse
+        {
+            Width = 16, Height = 16, Fill = Brushes.White, Margin = new Thickness(2),
+            HorizontalAlignment = shown ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+        };
+        var pill = new Border
+        {
+            Width = 34, Height = 20, CornerRadius = new CornerRadius(10),
+            Background = shown ? Accent : Frozen(0x33, 0xFF, 0xFF, 0xFF),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            Child = knob,
+        };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.Children.Add(left);
+        Grid.SetColumn(pill, 1);
+        grid.Children.Add(pill);
+        card.Child = grid;
+
+        card.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            // 以真实可见性为准取反：面板开着的时候用户也可能在桌面右键改过
+            var now = DesktopIcons.SetVisible(!DesktopIcons.IsVisible());
+            dot.Background = now ? Accent : Frozen(0x29, 0xFF, 0xFF, 0xFF);
+            pill.Background = now ? Accent : Frozen(0x33, 0xFF, 0xFF, 0xFF);
+            knob.HorizontalAlignment = now ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            sub.Text = DesktopSub(now);
+        };
+        return card;
+    }
+
+    static string DesktopSub(bool shown) => shown
+        ? "已显示 · 点一下隐藏"
+        : "已隐藏 · 点一下显示";
 
     /// <summary>控制中心蓝牙卡片的副标题：连了几个 / 有没有蓝牙。</summary>
     string BtSummary()

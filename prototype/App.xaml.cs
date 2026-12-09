@@ -4,6 +4,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -235,6 +237,21 @@ public partial class App : Application
         if (e.Args.Length >= 1 && e.Args[0] == "--banner-test")
         {
             RunBannerSelfTest();
+            return;
+        }
+
+        // 自检：控制中心「桌面文件」卡片（--cc-test <输出目录>）—— 离屏渲染控制中心 + 真触发一次卡片点击
+        if (e.Args.Length >= 1 && e.Args[0] == "--cc-test")
+        {
+            RunControlCenterSelfTest(e.Args.Length >= 2 ? e.Args[1] : null);
+            Shutdown(0);
+            return;
+        }
+
+        // 自检：全屏窗口不该被当成"自绘标题栏最小化按钮"（--minhook-test）
+        if (e.Args.Length >= 1 && e.Args[0] == "--minhook-test")
+        {
+            Shutdown(RunMinHookCaptionSelfTest() ? 0 : 1);
             return;
         }
 
@@ -2131,7 +2148,198 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// 自检：废纸篓走的是不是真·系统回收站。
+    /// 自检：控制中心「桌面文件」卡片（--cc-test）。
+    /// ① 把控制中心内容按面板内宽离屏渲染成 PNG（看卡片在不在、排版对不对）；
+    /// ② 真对卡片发一次 MouseLeftButtonUp：桌面图标必须隐藏、副标题变「已隐藏」；
+    /// ③ 再点一次：必须恢复显示。任何一步失败都先把桌面图标放回来。
+    /// </summary>
+    private void RunControlCenterSelfTest(string? outDir)
+    {
+        var ok = true;
+        var before = DesktopIcons.IsVisible();
+        try
+        {
+            var bar = new MenuBarWindow(null);              // 不 Show：只借它搭控制中心的内容
+            var content = bar.BuildControlCenterForTest();
+
+            var host = new Border
+            {
+                Width = 250,                                // 面板内宽 = 308 - 阴影 36 - 内边距 22
+                Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x1C, 0x1C, 0x1E)),
+                Child = content,
+            };
+            host.Measure(new Size(250, 2000));
+            host.Arrange(new Rect(0, 0, 250, host.DesiredSize.Height));
+            host.UpdateLayout();
+
+            var dir = string.IsNullOrWhiteSpace(outDir)
+                ? Path.Combine(RunLog.Dir, "cc-test")
+                : outDir;
+            var w = Math.Max(1, (int)Math.Ceiling(host.ActualWidth));
+            var h = Math.Max(1, (int)Math.Ceiling(host.ActualHeight));
+            var rtb = new RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
+            rtb.Render(host);
+            SavePng(rtb, Path.Combine(dir, "cc-panel.png"));
+            RunLog.AppendFly($"cc-test: panel {w}x{h} dip -> cc-panel.png");
+
+            // 找「桌面文件」那张卡片（最外层包含这个标题的 Border）
+            var card = FindByText(host, "桌面文件") is TextBlock title
+                ? OuterBorder(host, title)
+                : null;
+            var sub = card == null ? null : FindSubText(card, "已显示", "已隐藏");
+            RunLog.AppendFly($"cc-test: card={(card != null)} sub={(sub?.Text ?? "-")}");
+            if (card == null || sub == null) { ok = false; return; }
+
+            // 第一次点：隐藏
+            card.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonUpEvent,
+            });
+            var hidden = !DesktopIcons.IsVisible();
+            var subHidden = sub.Text;
+            RunLog.AppendFly($"cc-test: after click1 visible={DesktopIcons.IsVisible()} sub={subHidden}");
+            if (hidden) SavePng(RunningApps.CaptureScreen(new Rect(0, 0, 520, 1400)), Path.Combine(dir, "desktop-hidden.png"));
+            ok &= hidden && subHidden.StartsWith("已隐藏");
+
+            // 第二次点：恢复
+            card.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonUpEvent,
+            });
+            var shown = DesktopIcons.IsVisible();
+            RunLog.AppendFly($"cc-test: after click2 visible={shown} sub={sub.Text}");
+            if (shown) SavePng(RunningApps.CaptureScreen(new Rect(0, 0, 520, 1400)), Path.Combine(dir, "desktop-shown.png"));
+            ok &= shown && sub.Text.StartsWith("已显示");
+        }
+        catch (Exception ex)
+        {
+            ok = false;
+            RunLog.AppendFly($"cc-test: failed {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            // 无论如何别把用户的桌面图标留在隐藏状态
+            if (DesktopIcons.IsVisible() != before) DesktopIcons.SetVisible(before);
+            RunLog.AppendFly($"cc-test: VERDICT {(ok ? "OK" : "FAIL")} visible={DesktopIcons.IsVisible()} (before={before})");
+        }
+    }
+
+    /// <summary>
+    /// 自检：全屏窗口不该被当成"自绘标题栏最小化按钮"（--minhook-test）。
+    /// 12-09 实测：全屏 Mini-Code 右上角点一下，钩子按"右上角三个按钮槽"猜成最小化按钮，
+    /// 点击被吞掉、窗口还被最小化。这里造一个盖住整块显示器的无边窗口和一个普通窗口问同一个判定：
+    /// 全屏必须"不认"（CoversWholeMonitor=true），普通窗口必须照旧（false）。
+    /// </summary>
+    private bool RunMinHookCaptionSelfTest()
+    {
+        var ok = true;
+        var wins = new List<Window>();
+        try
+        {
+            Window Make(double w, double h, double left, double top, string title)
+            {
+                var win = new Window
+                {
+                    Title = title,
+                    WindowStyle = WindowStyle.None,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    ResizeMode = ResizeMode.NoResize,
+                    WindowStartupLocation = WindowStartupLocation.Manual,
+                    Left = left, Top = top, Width = w, Height = h,
+                    Content = new Border { Background = Brushes.DimGray },
+                };
+                win.Show();
+                win.UpdateLayout();
+                wins.Add(win);
+                return win;
+            }
+
+            var full = Make(SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight, 0, 0, "minhook-fs");
+            var small = Make(800, 600, 120, 120, "minhook-small");
+
+            var dpi = VisualTreeHelper.GetDpi(full).DpiScaleX;
+            if (dpi < 0.5) dpi = 1;
+
+            foreach (var (win, want, name) in new[] { (full, true, "fullscreen"), (small, false, "windowed") })
+            {
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                var rect = RunningApps.VisibleRectPx(hwnd) ?? RunningApps.WindowRectPx(hwnd);
+                var covers = rect != null && DockWindow.CoversWholeMonitor(hwnd, rect.Value);
+                var good = covers == want;
+                ok &= good;
+                var rectText = rect is { } rr ? $"{rr.Left:0},{rr.Top:0}-{rr.Right:0},{rr.Bottom:0}" : "null";
+                RunLog.AppendFly($"minhook-test: {name} rect={rectText} coversMonitor={covers} want={want} {(good ? "OK" : "FAIL")}");
+            }
+
+            // 修复前会被吞的那一下：全屏窗口右上角"最小化槽"中心必须落在旧几何区里
+            var fsHwnd = new System.Windows.Interop.WindowInteropHelper(full).Handle;
+            if ((RunningApps.VisibleRectPx(fsHwnd) ?? RunningApps.WindowRectPx(fsHwnd)) is { } fr)
+            {
+                var capH = Math.Min(40 * dpi, Math.Max(24 * dpi, fr.Height * 0.06));
+                var bw = 46 * dpi;
+                var px = fr.Right - 3 * bw + bw / 2;
+                var py = fr.Top + capH / 2;
+                var inOldSlot = px >= fr.Right - 3 * bw && px <= fr.Right - 2 * bw && py <= fr.Top + capH;
+                var guard = DockWindow.CoversWholeMonitor(fsHwnd, fr);
+                RunLog.AppendFly($"minhook-test: fullscreen min-slot point=({px:0},{py:0}) insideOldZone={inOldSlot} guard={guard} (want True)");
+                ok &= inOldSlot && guard;
+            }
+        }
+        catch (Exception ex)
+        {
+            ok = false;
+            RunLog.AppendFly($"minhook-test: failed {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            foreach (var w in wins) { try { w.Close(); } catch { } }
+        }
+        RunLog.AppendFly($"minhook-test: VERDICT {(ok ? "OK" : "FAIL")}");
+        return ok;
+    }
+
+    /// <summary>在可视树里找第一段文本等于 <paramref name="text"/> 的 TextBlock。</summary>
+    private static TextBlock? FindByText(DependencyObject root, string text)
+    {
+        if (root is TextBlock tb && tb.Text == text) return tb;
+        var n = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < n; i++)
+        {
+            var hit = FindByText(VisualTreeHelper.GetChild(root, i), text);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    /// <summary>从某段文字往上找最外层的 Border（= 整张卡片）。</summary>
+    private static Border? OuterBorder(DependencyObject top, DependencyObject el)
+    {
+        Border? outer = null;
+        var cur = el;
+        while (cur != null && !ReferenceEquals(cur, top))
+        {
+            if (cur is Border b) outer = b;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return outer;
+    }
+
+    /// <summary>卡片里那段以 <paramref name="a"/> 或 <paramref name="b"/> 开头的副标题。</summary>
+    private static TextBlock? FindSubText(DependencyObject root, string a, string b)
+    {
+        var n = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < n; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is TextBlock tb && (tb.Text.StartsWith(a) || tb.Text.StartsWith(b))) return tb;
+            var hit = FindSubText(child, a, b);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+
     /// 只动自己新建的临时文件：建两个 → 移到回收站 → 校验源文件消失、回收站条目数变化。
     /// </summary>
     private void RunTrashSelfTest()
@@ -2721,6 +2929,7 @@ public partial class App : Application
         try { _menuBar?.Close(); } catch { /* 退出路径不抛 */ }
         try { _tray?.Dispose(); } catch { /* 退出路径不抛 */ }
         try { BannerSuppressor.RestoreAll(); } catch { /* 退出路径不抛 */ }
+        try { DesktopIcons.RestoreIfHiddenByUs(); } catch { /* 退出路径不抛 */ }
         Taskbar.EnsureVisible();
         _single?.Dispose();
         base.OnExit(e);

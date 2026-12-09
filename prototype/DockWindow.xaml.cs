@@ -6873,6 +6873,9 @@ public partial class DockWindow : Window
         if (rect == null) return false;
 
         var r = rect.Value;
+        // 真全屏 / 无边全屏窗口没有标题栏按钮：把整块显示器都盖住的窗口不能套"右上角三个按钮槽"的几何猜测，
+        // 否则用户在全屏应用右上角点一下就被钩子吞掉、窗口还被最小化（12-09 21:09:22 实测 Mini-Code）。
+        if (CoversWholeMonitor(root, r)) return false;
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         var capH = Math.Min(40 * dpi, Math.Max(24 * dpi, r.Height * 0.06));   // 标题条高度上限
         if (capH > r.Height) capH = r.Height;
@@ -6880,6 +6883,29 @@ public partial class DockWindow : Window
         zone = new Rect(r.Right - 3 * bw, r.Top, 3 * bw, capH);
         minSlot = new Rect(r.Right - 3 * bw, r.Top, bw, capH);
         return true;
+    }
+
+    /// <summary>
+    /// 窗口是不是把整块显示器都盖住了（真全屏 / 无边全屏）。这种窗口没有标题栏按钮，
+    /// 不能按"右上角三个按钮槽"去猜最小化按钮 —— 猜中的结果是点击被吞、窗口被最小化。
+    /// </summary>
+    internal static bool CoversWholeMonitor(IntPtr hwnd, Rect rPx)
+    {
+        try
+        {
+            var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+            if (mon == IntPtr.Zero) return false;
+            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+            if (!Native.GetMonitorInfoW(mon, ref info)) return false;
+            var m = info.rcMonitor;
+            // 容差 2px：DWM 边框 / 取整会差一两像素
+            return rPx.Left <= m.Left + 2 && rPx.Top <= m.Top + 2 &&
+                   rPx.Right >= m.Right - 2 && rPx.Bottom >= m.Bottom - 2;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>自检用：自绘标题栏"最小化槽"和"非最小化槽"的点击点（物理像素）。</summary>

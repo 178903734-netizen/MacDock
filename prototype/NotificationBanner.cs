@@ -101,13 +101,23 @@ internal sealed class NotificationBannerWindow : Window
     public const double ShadowPad = 18;
     const double Radius = 16;
     const int LifeSeconds = 5;
+    /// <summary>关闭按钮直径（DIP）。</summary>
+    const double CloseSize = 20;
+    /// <summary>关闭按钮圆心相对横幅左上角往外探出多少（DIP）：压着圆角，和 macOS 的位置一致。</summary>
+    const double CloseOut = 8;
 
     readonly BannerSpec _spec;
+    /// <summary>整条横幅的动画容器：滑入/淡入淡出都作用在它上面，关闭按钮跟着一起动。</summary>
+    readonly Grid _host;
     readonly Border _root;
+    /// <summary>悬停才出现的关闭按钮：必须放在 _root 外面（见构造函数里的说明）。</summary>
+    readonly Border _close;
     readonly Image _bg;
     readonly Border _tint;
     readonly TranslateTransform _slide = new(0, 0);
     readonly DispatcherTimer _life;
+    readonly Brush _borderIdle;
+    readonly Brush _borderHover;
     bool _closing;
 
     public bool Expired { get; private set; }
@@ -159,12 +169,17 @@ internal sealed class NotificationBannerWindow : Window
         glass.Children.Add(sheen);
         glass.Children.Add(body);
 
+        _borderIdle = spec.Warn
+            ? new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xB0, 0x2E))
+            : new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF));
+        _borderHover = spec.Warn
+            ? new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0xB0, 0x2E))
+            : new SolidColorBrush(Color.FromArgb(0x8A, 0xFF, 0xFF, 0xFF));
+
         _root = new Border
         {
             CornerRadius = new CornerRadius(Radius),
-            BorderBrush = spec.Warn
-                ? new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xB0, 0x2E))
-                : new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)),
+            BorderBrush = _borderIdle,
             BorderThickness = new Thickness(1),
             Margin = new Thickness(ShadowPad),
             Child = glass,
@@ -172,19 +187,31 @@ internal sealed class NotificationBannerWindow : Window
             {
                 BlurRadius = 34, ShadowDepth = 10, Direction = 270, Opacity = 0.45, Color = Colors.Black,
             },
-            RenderTransform = _slide,
-            Opacity = 0,
         };
-        Content = _root;
+
+        // 关闭按钮**不能**放进 _root：_root 上有圆角 Clip（用来裁玻璃底图），挂在里面会被圆角切掉大半。
+        // 实测（2026-12-09 探针）：✕ 圆心落在圆角外面 → 既看不见也点不到，点击直接穿透到桌面图标列表。
+        _close = BuildCloseButton();
+
+        _host = new Grid { RenderTransform = _slide, Opacity = 0 };
+        _host.Children.Add(_root);
+        _host.Children.Add(_close);
+        Content = _host;
         _root.SizeChanged += (_, _) => UpdateClip();
 
         _life = new DispatcherTimer { Interval = TimeSpan.FromSeconds(LifeSeconds) };
         _life.Tick += (_, _) => { _life.Stop(); Expired = true; Dismiss(animated: true); };
 
-        // 悬停就暂停自动消失（macOS 一样），离开后再给 2 秒
-        MouseEnter += (_, _) => _life.Stop();
+        // 悬停就暂停自动消失（macOS 一样），离开后再给 2 秒；
+        // 同时亮出关闭按钮、描边提亮 —— 多条堆叠时一眼看出压着的是哪一条、点 ✕ 会关哪一条。
+        MouseEnter += (_, _) =>
+        {
+            _life.Stop();
+            ShowClose(true);
+        };
         MouseLeave += (_, _) =>
         {
+            ShowClose(false);
             if (_closing) return;
             _life.Interval = TimeSpan.FromSeconds(2);
             _life.Start();
@@ -192,6 +219,9 @@ internal sealed class NotificationBannerWindow : Window
         MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
+            // 只有点在横幅本体（圆角矩形）上才算"点横幅"。窗口比本体大一圈阴影留白，
+            // 以前点在留白 / 圆角外侧也会关掉横幅并激活应用，看着像点空了却误触。
+            if (!IsInsideCard(e.GetPosition(_root))) return;
             try { _spec.OnClick?.Invoke(); } catch (Exception ex) { RunLog.AppendFly("banner: click failed " + ex.Message); }
             Dismiss(animated: true);
         };
@@ -254,34 +284,70 @@ internal sealed class NotificationBannerWindow : Window
         Grid.SetColumn(text, 2);
         grid.Children.Add(text);
 
-        // ---- 悬停才出现的关闭按钮（左上角，和 macOS 一致的位置） ----
+        return grid;
+    }
+
+    /// <summary>
+    /// 悬停才出现的关闭按钮（左上角，和 macOS 一致的位置：圆心压在圆角上，一半在横幅外）。
+    /// 它是 <see cref="_host"/> 的直接子元素（不在 _root 的圆角 Clip 里），所以整颗圆都看得见、点得到。
+    /// </summary>
+    Border BuildCloseButton()
+    {
         var close = new Border
         {
-            Width = 17, Height = 17, CornerRadius = new CornerRadius(8.5),
-            Background = new SolidColorBrush(Color.FromArgb(0x55, 0, 0, 0)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x3A, 0xFF, 0xFF, 0xFF)),
+            Width = CloseSize, Height = CloseSize, CornerRadius = new CornerRadius(CloseSize / 2),
+            Background = new SolidColorBrush(Color.FromArgb(0x66, 0, 0, 0)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x4A, 0xFF, 0xFF, 0xFF)),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(-6, -6, 0, 0),
+            Margin = new Thickness(ShadowPad - CloseOut, ShadowPad - CloseOut, 0, 0),
             Cursor = Cursors.Hand,
             Opacity = 0,
             Child = new TextBlock
             {
-                Text = "✕", FontSize = 9, Foreground = MenuBarWindow.W90,
+                Text = "✕", FontSize = 10, Foreground = MenuBarWindow.W90,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
         };
+        // 点 ✕ = 只关这一条（不触发"点横幅跳应用"）
         close.MouseLeftButtonUp += (_, e) => { e.Handled = true; Dismiss(animated: true); };
-        close.MouseEnter += (_, _) => close.Background = new SolidColorBrush(Color.FromArgb(0x88, 0, 0, 0));
+        close.MouseEnter += (_, _) =>
+        {
+            // macOS：指针压上去变红，明确"这一下是关闭"
+            close.Background = new SolidColorBrush(Color.FromArgb(0xF2, 0xFF, 0x5F, 0x57));
+            close.BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF));
+        };
+        close.MouseLeave += (_, _) =>
+        {
+            close.Background = new SolidColorBrush(Color.FromArgb(0x66, 0, 0, 0));
+            close.BorderBrush = new SolidColorBrush(Color.FromArgb(0x4A, 0xFF, 0xFF, 0xFF));
+        };
+        return close;
+    }
 
-        var host = new Grid();
-        host.Children.Add(grid);
-        host.Children.Add(close);
-        host.MouseEnter += (_, _) => close.BeginAnimation(OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(120)));
-        host.MouseLeave += (_, _) => close.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(160)));
-        return host;
+    /// <summary>亮出 / 收起关闭按钮，同时把描边提亮（悬停态：这条横幅是"活的"）。</summary>
+    void ShowClose(bool on)
+    {
+        _close.BeginAnimation(OpacityProperty,
+            new DoubleAnimation(on ? 1 : 0, TimeSpan.FromMilliseconds(on ? 120 : 160)));
+        _root.BorderBrush = on ? _borderHover : _borderIdle;
+    }
+
+    /// <summary>点是不是落在横幅本体（圆角矩形）里 —— 阴影留白和四个圆角外侧不算。</summary>
+    bool IsInsideCard(Point p)
+    {
+        var w = _root.ActualWidth;
+        var h = _root.ActualHeight;
+        if (w <= 0 || h <= 0) return false;
+        if (p.X < 0 || p.Y < 0 || p.X > w || p.Y > h) return false;
+        // 圆角：把点夹到最近的圆角圆心，超出半径就是圆角外面
+        var cx = p.X < Radius ? Radius : (p.X > w - Radius ? w - Radius : p.X);
+        var cy = p.Y < Radius ? Radius : (p.Y > h - Radius ? h - Radius : p.Y);
+        var dx = p.X - cx;
+        var dy = p.Y - cy;
+        return dx * dx + dy * dy <= Radius * Radius;
     }
 
     UIElement BuildIcon()
@@ -354,7 +420,7 @@ internal sealed class NotificationBannerWindow : Window
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         var dur = TimeSpan.FromMilliseconds(240);
-        _root.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, dur) { EasingFunction = ease });
+        _host.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, dur) { EasingFunction = ease });
         _slide.BeginAnimation(TranslateTransform.YProperty,
             new DoubleAnimation(-18, 0, dur) { EasingFunction = ease });
 
@@ -410,7 +476,7 @@ internal sealed class NotificationBannerWindow : Window
         var dur = TimeSpan.FromMilliseconds(170);
         var fade = new DoubleAnimation(0, dur) { EasingFunction = ease };
         fade.Completed += (_, _) => { try { Close(); } catch { } };
-        _root.BeginAnimation(OpacityProperty, fade);
+        _host.BeginAnimation(OpacityProperty, fade);
         _slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-12, dur) { EasingFunction = ease });
     }
 }
