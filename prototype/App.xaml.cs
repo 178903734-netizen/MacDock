@@ -469,6 +469,9 @@ public partial class App : Application
                 Dispatcher.BeginInvoke(new Action(SettingsWindow.ShowCenter),
                     System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             }
+
+            // 自动更新：延迟错峰后再查，绝不和冷启动抢资源
+            StartUpdateWatchdog();
         }
         catch (Exception ex)
         {
@@ -482,6 +485,64 @@ public partial class App : Application
             Taskbar.EnsureVisible();
             MessageBox.Show("Dock 启动失败：" + ex.Message, "MacDock", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
+        }
+    }
+
+    /// <summary>
+    /// 自动更新看门狗：延迟错峰检查一次，之后每 6 小时一次；跑满 10 秒才算"这一版能跑"。
+    ///
+    /// 为什么延迟：Dock 对冷启动极敏感（项目里 StartupTrace / ReadyToRun / 关 TieredPGO 都是为这个）。
+    /// 启动瞬间发网络请求会抢 IO 和线程池，得不偿失。30~120 秒随机还能把用户错开，避免同一时刻打服务器。
+    ///
+    /// 为什么要"跑满 10 秒才算健康"：回退机制靠这个区分"新版起不来"和"用户开了又关"。
+    /// 立即标健康的话，新版在显示窗口后崩掉也会被当成没问题。
+    /// </summary>
+    private void StartUpdateWatchdog()
+    {
+        // 只有安装版才自动更新；便携版/开发运行直接跳过
+        if (Updater.InstalledDir() == null)
+        {
+            RunLog.AppendFly("update: 非安装版，跳过自动更新");
+            return;
+        }
+
+        // 10 秒后确认健康（能稳定跑 10 秒 = 这一版可用）
+        var healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        healthTimer.Tick += (_, _) =>
+        {
+            healthTimer.Stop();
+            try { Updater.MarkHealthy(); } catch { }
+            try { Updater.CleanupBackup(); } catch { }
+        };
+        healthTimer.Start();
+
+        // 30~120 秒随机延迟后首次检查
+        var delay = TimeSpan.FromSeconds(30 + Random.Shared.Next(90));
+        var first = new DispatcherTimer { Interval = delay };
+        first.Tick += (_, _) =>
+        {
+            first.Stop();
+            _ = SafeCheckUpdateAsync(false);
+        };
+        first.Start();
+        RunLog.AppendFly($"update: {delay.TotalSeconds:0} 秒后首次检查更新");
+
+        // 之后每 6 小时
+        var periodic = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+        periodic.Tick += (_, _) => { _ = SafeCheckUpdateAsync(false); };
+        periodic.Start();
+    }
+
+    /// <summary>检查更新，任何异常都不许抛到 UI 线程。</summary>
+    internal static async Task SafeCheckUpdateAsync(bool manual)
+    {
+        try
+        {
+            await Updater.CheckAsync(manual);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("update: 检查异常 " + ex.Message);
         }
     }
 
@@ -2926,6 +2987,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // 正常退出 = 这一版能跑。标记健康，下次启动就不会被回退机制误判成"起不来"
+        try { Updater.MarkHealthy(); } catch { /* 退出路径不抛 */ }
         try { _menuBar?.Close(); } catch { /* 退出路径不抛 */ }
         try { _tray?.Dispose(); } catch { /* 退出路径不抛 */ }
         try { BannerSuppressor.RestoreAll(); } catch { /* 退出路径不抛 */ }

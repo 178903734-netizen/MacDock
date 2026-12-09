@@ -6,15 +6,32 @@
 
 $ErrorActionPreference = 'Stop'
 
-$root      = Split-Path -Parent $PSScriptRoot          # D:\MacDock\prototype（仓库根）
+# $PSScriptRoot 在某些调用方式（被别的脚本 & 调用、或相对路径 -File）下会是空串，
+# 这里兜一手：取不到就用 $MyInvocation 里的脚本路径，再不行就用当前目录。
+$scriptDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($scriptDir)) {
+    $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+if ([string]::IsNullOrWhiteSpace($scriptDir)) {
+    $scriptDir = (Get-Location).Path
+}
+Write-Host "脚本目录：$scriptDir"
+
+$root      = Split-Path -Parent $scriptDir          # D:\MacDock\prototype（仓库根）
 $protoDir  = $root
-$stageDir  = Join-Path $PSScriptRoot 'stage'
+$stageDir  = Join-Path $scriptDir 'stage'
 $appDir    = Join-Path $stageDir 'app'
 $uninstDir = Join-Path $stageDir 'uninstall'
 $setupDir  = Join-Path $stageDir 'setup'
-$payload   = Join-Path $PSScriptRoot 'MacDockSetup\payload'
-$distDir   = Join-Path $PSScriptRoot 'dist'
-$version   = '1.0.0'
+$payload   = Join-Path $scriptDir 'MacDockSetup\payload'
+$distDir   = Join-Path $scriptDir 'dist'
+
+# 版本号唯一来源：prototype\version.txt（Directory.Build.props 会把同一份值注入三个工程）
+$versionFile = Join-Path $protoDir 'version.txt'
+if (!(Test-Path $versionFile)) { throw "缺少版本号文件：$versionFile" }
+$version = (Get-Content $versionFile -Raw).Trim()
+if ($version -notmatch '^\d+\.\d+\.\d+') { throw "version.txt 内容不像版本号：'$version'" }
+Write-Host "版本号：$version（来自 version.txt）"
 
 Write-Host '== 1/5 编译并发布 MacDock 主程序 =='
 if (Test-Path $appDir) { Remove-Item $appDir -Recurse -Force }

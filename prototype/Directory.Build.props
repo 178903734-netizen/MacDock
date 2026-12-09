@@ -1,0 +1,15 @@
+<Project>
+
+  <!--
+    版本号唯一来源：本文件同级的 version.txt。
+    主程序、安装器、卸载器三个工程都在 prototype/ 之下，这个 props 会被它们自动继承，
+    所以改 version.txt 一处，三个程序集的 Version 全部跟着变。
+
+    为什么必须这样：自动更新靠"清单里的版本号"和"程序集版本号"比对来决定更不更新。
+    这两边只要差一点，就会出现装完还提示有新版（无限更新循环），或者永远不提示新版。
+  -->
+  <PropertyGroup>
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)version.txt').Trim())</Version>
+  </PropertyGroup>
+
+</Project>

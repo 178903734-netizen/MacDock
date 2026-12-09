@@ -17,6 +17,18 @@ internal static class Program
     public static int Main(string[] args)
     {
         StartupTrace.EarlyMark();      // 此刻还没碰 WPF，量的是纯"进程创建 → 托管入口"
+
+        // 回退自检必须在碰任何 WPF 代码之前：新版如果连界面都起不来，
+        // 走到 OnStartup 就已经晚了。返回 true = 已安排回退，本进程应立即退出。
+        try
+        {
+            if (Updater.HandleStartupRollback()) return 0;
+        }
+        catch
+        {
+            // 回退逻辑本身出错绝不能挡住启动
+        }
+
         var app = new App();
         app.InitializeComponent();
         return app.Run();

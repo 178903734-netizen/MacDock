@@ -16,10 +16,35 @@ internal static class Program
 
         if (silent)
         {
-            // 无人值守安装：默认位置、默认选项（开机自启 + 桌面/开始菜单快捷方式），装完不启动
+            // 无人值守安装：默认选项（开机自启 + 桌面/开始菜单快捷方式）。
+            //
+            // 自动更新调用时会多带两个参数，缺了它们就会出问题：
+            //   --dir "路径"  装到原安装目录。不带的话永远装到默认路径，
+            //                 用户在界面版里改过目录的，更新后就变成两份程序同时存在。
+            //   --launch      装完启动新版本。自动更新的整个过程中用户是不在场的，
+            //                 装完不启动就等于 Dock 消失了。
             try
             {
-                Installer.Run(new Installer.Options());
+                var opt = new Installer.Options();
+                var dirArg = ArgValue(args, "--dir");
+                if (!string.IsNullOrWhiteSpace(dirArg)) opt.Dir = dirArg!;
+
+                Installer.Run(opt);
+
+                if (args.Any(a => a.Equals("--launch", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var exe = Path.Combine(opt.Dir, "MacDockPrototype.exe");
+                    if (File.Exists(exe))
+                    {
+                        // 用 ShellExecute 启动：脱离安装器进程树，
+                        // 安装器退得快，不会拖住新程序的句柄
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
+                        }
+                        catch { /* 启动失败不算安装失败，用户还能从快捷方式开 */ }
+                    }
+                }
                 return 0;
             }
             catch
@@ -32,6 +57,19 @@ internal static class Program
         WinForms.Application.SetCompatibleTextRenderingDefault(false);
         WinForms.Application.Run(new SetupForm());
         return 0;
+    }
+
+    /// <summary>取 "--dir 值" 或 "--dir=值" 两种写法里的值。</summary>
+    private static string? ArgValue(string[] args, string name)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i].Equals(name, StringComparison.OrdinalIgnoreCase))
+                return i + 1 < args.Length ? args[i + 1] : null;
+            if (args[i].StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                return args[i][(name.Length + 1)..];
+        }
+        return null;
     }
 }
 

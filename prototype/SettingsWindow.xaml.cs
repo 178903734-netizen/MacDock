@@ -83,6 +83,10 @@ public partial class SettingsWindow : Window
         LoadAppIcon();
         LoadSettingsIntoUi();
 
+        // 自动更新面板：订阅状态变化，并在打开时立刻按当前状态显示一次
+        Updater.StatusChanged += OnUpdaterStatusChanged;
+        RefreshUpdateUi();
+
         // 毛玻璃底板：窗口还没显示，这时抓屏抓到的就是它身后真正的桌面/窗口
         CaptureBackdrop();
         Loaded += (_, _) =>
@@ -299,8 +303,7 @@ public partial class SettingsWindow : Window
             BarTaskbar.IsEnabled = DockWindow.Current != null;
 
             var v = typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
-            VersionText.Text = "版本 " + v;
-            AboutText.Text = "MacDock —— Windows 上的 macOS 风格 Dock。"
+            VersionText.Text = "版本 " + v;            AboutText.Text = "MacDock —— Windows 上的 macOS 风格 Dock。"
                              + "所有设置存在本机，不上传任何数据。";
             ConfigPathText.Text = "配置文件：" + AppSettings.SettingsPath;
             StatusText.Text = "";
@@ -587,9 +590,108 @@ public partial class SettingsWindow : Window
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
+    // ───────────────────────── 自动更新 ─────────────────────────
+
+    /// <summary>手动点「检查更新」。isManual 决定失败时是否显示具体错误（自动检查时静默）。</summary>
+    private async void OnCheckUpdateClick(object sender, RoutedEventArgs e)
+    {
+        CheckUpdateButton.IsEnabled = false;
+        try
+        {
+            await App.SafeCheckUpdateAsync(true);
+        }
+        finally
+        {
+            CheckUpdateButton.IsEnabled = true;
+            RefreshUpdateUi();
+        }
+    }
+
+    private async void OnDownloadUpdateClick(object sender, RoutedEventArgs e)
+    {
+        DownloadUpdateButton.IsEnabled = false;
+        try
+        {
+            var path = await Updater.DownloadAsync();
+            if (path == null) RefreshUpdateUi();
+        }
+        finally
+        {
+            DownloadUpdateButton.IsEnabled = true;
+            RefreshUpdateUi();
+        }
+    }
+
+    private void OnInstallUpdateClick(object sender, RoutedEventArgs e)
+    {
+        var setup = Updater.LatestDownloadedSetup();
+        if (setup == null)
+        {
+            UpdateStatusText.Text = "安装包不见了，请重新下载";
+            return;
+        }
+
+        if (!Updater.ApplyUpdate(setup))
+        {
+            RefreshUpdateUi();
+            return;
+        }
+
+        InstallUpdateButton.IsEnabled = false;
+        UpdateStatusText.Text = "正在安装，MacDock 即将重启…";
+
+        // 让安装器接管：本进程必须退出，否则文件被自己锁着覆盖不了
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try { Close(); } catch { }
+            try { Application.Current.Shutdown(); } catch { }
+        }), System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    /// <summary>把 Updater.Status 翻译成界面状态。所有按钮的可见性只在这里决定。</summary>
+    internal void RefreshUpdateUi()
+    {
+        try
+        {
+            var s = Updater.Status;
+
+            UpdateCurrentText.Text = $"版本 {Updater.CurrentVersionText}"
+                + (Updater.InstalledDir() == null ? "（当前不是安装版，不支持自动更新）" : "");
+
+            UpdateStatusText.Text = string.IsNullOrEmpty(s.Message) ? "尚未检查" : s.Message;
+
+            var downloading = s.Phase == UpdatePhase.Downloading;
+            UpdateProgress.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
+            if (downloading) UpdateProgress.Value = Math.Max(0, Math.Min(100, s.Percent));
+
+            DownloadUpdateButton.Visibility = s.Phase == UpdatePhase.Available
+                ? Visibility.Visible : Visibility.Collapsed;
+            InstallUpdateButton.Visibility = s.Phase == UpdatePhase.Ready
+                ? Visibility.Visible : Visibility.Collapsed;
+
+            CheckUpdateButton.IsEnabled = s.Phase != UpdatePhase.Checking
+                                        && s.Phase != UpdatePhase.Downloading
+                                        && s.Phase != UpdatePhase.Installing;
+            CheckUpdateButton.Content = s.Phase == UpdatePhase.Checking ? "检查中…" : "检查更新";
+        }
+        catch { /* 界面刷新失败不影响主功能 */ }
+    }
+
+    private void OnUpdaterStatusChanged()
+    {
+        // 更新状态在后台线程变，必须切回 UI 线程再碰控件
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(RefreshUpdateUi));
+            return;
+        }
+        RefreshUpdateUi();
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _saveTimer.Stop();
+        Updater.StatusChanged -= OnUpdaterStatusChanged;
         base.OnClosed(e);
     }
 }

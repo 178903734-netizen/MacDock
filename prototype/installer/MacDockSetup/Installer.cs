@@ -19,7 +19,12 @@ internal static class InstallInfo
     /// <summary>注册表 Run 值名 + 卸载项子键名，和程序里的 AutoStart.ValueName 一致。</summary>
     internal const string RegName = "MacDockDesktop";
     internal const string UninstallerName = "MacDockUninstall.exe";
-    internal const string Version = "1.0.0";
+    /// <summary>
+    /// 安装器自己的版本号 = 打包时的 version.txt（经 Directory.Build.props 注入程序集）。
+    /// 不再写死：写死的话改了 version.txt 却忘改这里，卸载列表里显示的版本就和实际装的对不上。
+    /// </summary>
+    internal static string Version =>
+        typeof(InstallInfo).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
     internal static string DefaultInstallDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

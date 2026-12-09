@@ -17,7 +17,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Version>1.0.0</Version>
+    <!-- 版本号由 prototype/version.txt 统一提供（见 Directory.Build.props），这里不再写死 -->
     <Company>MacDock</Company>
     <Product>MacDock</Product>
     <!-- .NET 8 默认开 TieredPGO：热点方法先跑一段"带插桩的慢代码"再升级。Dock 的波浪/动画函数
