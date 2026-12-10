@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/hero.webp" alt="MacDock v1.0.1 宣传封面" width="620" />
+<img src="docs/hero.webp" alt="MacDock v1.0.1 封面：Windows 秒变 Mac? —— 自研原生 Dock，装完就有 Mac 手感" width="100%" />
 
 # MacDock v1.0.1 — 让 Windows 也有一条像 macOS 的 Dock
 
