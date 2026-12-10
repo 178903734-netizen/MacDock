@@ -45,6 +45,12 @@ internal sealed class AppSettings
     /// </summary>
     public List<string> BarHidden { get; set; } = new();
 
+    /// <summary>
+    /// 已经用横幅提示过的版本号。同一个版本只打扰用户一次 ——
+    /// 自动检查每 6 小时跑一次，没有这个字段就会每 6 小时弹一次同样的"有新版本"。
+    /// </summary>
+    public string LastUpdateNotified { get; set; } = "";
+
     /// <summary>顶栏可以单独显隐的项。顺序 = 设置里列的观察顺序。</summary>
     public static readonly (string Key, string Label, string Hint)[] BarKeys =
     {

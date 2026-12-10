@@ -56,6 +56,29 @@ public partial class SettingsWindow : Window
         }
     }
 
+    /// <summary>
+    /// 从更新横幅点进来：打开设置中心 → 切到「关于」→ 直接开始下载。
+    /// 用户点横幅的意图就是"现在就更新"，不该让他进来后再找一个按钮点第二次。
+    /// 已经下载过（Ready）的只刷新界面，让「立即重启更新」露出来。
+    /// </summary>
+    internal static void ShowAboutAndUpdate()
+    {
+        try
+        {
+            ShowCenter();
+            var w = _inst;
+            if (w == null) return;
+            w.NavAbout.IsChecked = true;   // 走导航的 Checked → ShowSection("about")
+            w.Activate();
+            w.RefreshUpdateUi();
+            w.StartDownloadAsync();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("settings: about-update failed " + ex.Message);
+        }
+    }
+
     public SettingsWindow()
     {
         // 必须在 InitializeComponent 之前置位：XAML 里 Slider 的 Minimum 会把 Value 从 0 顶到 0.55，
@@ -607,8 +630,17 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async void OnDownloadUpdateClick(object sender, RoutedEventArgs e)
+    private void OnDownloadUpdateClick(object sender, RoutedEventArgs e) => StartDownloadAsync();
+
+    /// <summary>开始下载。已经下好（Ready）就只刷新界面，不重复下同一份包。</summary>
+    private async void StartDownloadAsync()
     {
+        if (Updater.Status.Phase != UpdatePhase.Available)
+        {
+            RefreshUpdateUi();
+            return;
+        }
+
         DownloadUpdateButton.IsEnabled = false;
         try
         {

@@ -70,7 +70,10 @@ $manifest = [ordered]@{
 }
 
 $manifestPath = Join-Path $distDir 'update.json'
-$manifest | ConvertTo-Json -Depth 6 | Set-Content $manifestPath -Encoding utf8
+# 必须写【无 BOM】的 UTF-8。Set-Content -Encoding utf8 在 PowerShell 5.1 会给文件加 EF BB BF，
+# 而客户端用 System.Text.Json 解析，BOM 会让它直接抛异常 —— 全量客户端就查不到更新了。
+$jsonText = $manifest | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($manifestPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "   清单：$manifestPath"
 Get-Content $manifestPath | Write-Host
 

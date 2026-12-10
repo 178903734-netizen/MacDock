@@ -81,7 +81,7 @@ internal static class Installer
                     var target = Path.Combine(dir, entry.FullName.Replace('/', Path.DirectorySeparatorChar));
                     var parent = Path.GetDirectoryName(target);
                     if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                    entry.ExtractToFile(target, true);
+                    ExtractWithRetry(entry, target, log);
                 }
                 i++;
                 if (i % 8 == 0 || i == zip.Entries.Count)
@@ -138,6 +138,33 @@ internal static class Installer
         progress?.Invoke("正在登记卸载信息…", 94);
         WriteUninstallEntry(dir, exePath);
         progress?.Invoke("完成", 100);
+    }
+
+    /// <summary>
+    /// 解压单个文件，遇到文件锁/权限抖动就重试。
+    ///
+    /// 自动更新场景下这一步最容易失败：旧进程可能刚被关掉、句柄还没完全释放，
+    /// 或者杀毒软件正在扫描刚落盘的文件 —— 第一次 ExtractToFile 会撞 IOException。
+    /// 不重试的后果是整包安装失败，而 --silent 模式没有界面，用户只会看到"点了没反应"。
+    /// </summary>
+    private static void ExtractWithRetry(ZipArchiveEntry entry, string target, Action<string>? log)
+    {
+        var delay = 250;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                entry.ExtractToFile(target, true);
+                if (attempt > 0) log?.Invoke($"重试 {attempt} 次后解压成功：{Path.GetFileName(target)}");
+                return;
+            }
+            catch (Exception ex) when (attempt < 4 && (ex is IOException || ex is UnauthorizedAccessException))
+            {
+                log?.Invoke($"解压 {Path.GetFileName(target)} 第 {attempt + 1} 次失败（{ex.GetType().Name}），{delay}ms 后重试");
+                Thread.Sleep(delay);
+                delay *= 2;
+            }
+        }
     }
 
     /// <summary>跑一下主程序的一个参数分支（--install-autostart / --remove-autostart），等它退出。</summary>

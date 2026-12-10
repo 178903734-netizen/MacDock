@@ -1,5 +1,77 @@
 # Changelog
 
+## 2026-12-10c（修复：点「立即重启更新」后 Dock 退掉却不再启动）
+
+### 根因
+自动更新拉起安装器时用了 `ProcessStartInfo { UseShellExecute = true }`，走 ShellExecute 的进程创建是
+**异步**的；调用方拿到 true 后立刻 `Close()` + `Application.Shutdown()` 退出进程，安装器实际没跑起来
+（无进程、注册表 `DisplayVersion` 与 exe 都没变）。而 `--silent` 安装器把异常直接 `catch { return 1; }`，
+一个字都不留，所以现象就是「点了、界面退掉了、然后什么都没有」。
+
+### 做了什么
+- `Updater.ApplyUpdate`：改用 `UseShellExecute = false`（CreateProcess，`Start` 返回时进程真实存在）、
+  设置 `WorkingDirectory`、启动后等 400ms 让安装器起步、并校验 `HasExited`/`ExitCode`；
+  日志里现在会打出安装器 pid。
+- `SetupForm` 的 `--silent` 分支全程写 `%LOCALAPPDATA%\MacDockPrototype\setup.log`（每步 + 任何异常），
+  失败不再无声无息。
+- `Installer` 解压改为重试：单文件 `ExtractToFile` 撞 `IOException`/`UnauthorizedAccessException`
+  会以 250→500→1000→2000ms 重试 4 次。更新场景下旧进程刚被关掉、或杀软正在扫刚落盘的文件，
+  第一次解压失败是常态——不重试就会整包安装失败。
+
+### 实测（真机）
+- 手动 `--silent` 安装：exit 0，`setup.log` 逐步记录（含「运行中的 MacDock 已关闭」，为此等了约 4.6s）。
+- 复现自动更新路径：本地假清单 1.2.2 → 点横幅 → 自动下载 → 点「立即重启更新」，
+  `setup.log` 记录 `start … --launch` → `程序文件已解压` → `install ok` → **`launched …MacDockPrototype.exe`**，
+  新进程于 11:52:09 / 11:52:14 起来，注册表 `DisplayVersion=1.2.1`、exe 版本 1.2.1.0。
+
+## 2026-12-10b（发现新版自动提示：常驻横幅 + 点击直达下载）
+
+### 做了什么
+- **发现新版本时不再静默**：以前只有打开"设置中心 → 关于"才看得到有更新，现在自动检查发现新版会弹一条
+  右上角通知横幅（复用 `NotificationBanner`），提示「有新版本 x.y.z」。
+- **横幅常驻**：新增 `BannerSpec.Sticky` —— 不启动 5 秒生命计时器，鼠标移开也不开始倒计时，
+  只能由用户点正文或 ✕ 关掉。更新提示错过一次要等 6 小时，所以不能像普通通知那样自己滑走。
+- **点击直达**：点横幅 → 打开设置中心（已在则激活）→ 自动切到「关于」→ 立刻调用下载，
+  不需要用户再找一个按钮点第二次。已经下载好的只刷新界面，露出「立即重启更新」。
+- **每版只提示一次**：`AppSettings.LastUpdateNotified` 记下提示过的版本号，
+  否则 6 小时一次的自动检查会每 6 小时弹一遍同样的横幅。
+
+### 实测（真机，非推断）
+- 编译：`dotnet build -c Release -r win-x64` **0 错误**。
+- 触发：本地假清单（1.3.0）指到 127.0.0.1:8899 → `11:33:12 update: 发现新版 1.3.0` →
+  `11:33:12.470 update: 已弹出更新横幅`，横幅窗口实测 `388×110` DIP。
+- 常驻：两次全屏截图间隔 **18 秒**（生命期只有 5 秒），右上角 17200 个采样点像素**差异 0%**。
+- 点击：真实鼠标点击横幅中心 → 设置中心打开并停在「关于」（日志 `settings: layout … navAbout`），
+  1.5 秒后 `update: 下载完成并校验通过`（11,001,458 字节，服务端日志有 `GET /MacDock-Setup-1.3.0.exe 200`）。
+- 界面状态（UI Automation 读出的实际文字）：`当前版本 / 版本 1.2.0`、`新版本 1.3.0 已下载并校验通过`、
+  按钮 `立即重启更新`。
+
+### 已知限制
+- 提示记在本机 `settings.json`：换机器/清配置后会重新提示一次同一版本。
+
+## 2026-12-10（发布清单 BOM 缺陷修复 + 1.2.0 正式上 OSS）
+
+### 做了什么
+- **修复一个让自动更新整体失效的缺陷**：发布脚本用 `Set-Content -Encoding utf8` 写 `update.json`，
+  PowerShell 5.1 会给文件加 UTF-8 BOM（`EF BB BF`），而客户端用 `System.Text.Json` 解析，
+  遇到 BOM 直接抛 `'0xEF' is an invalid start of a value` —— 所有客户端都查不到更新，
+  而且后台自动检查是静默失败的（只写日志），没人会发现。
+  - 发布端：`publish-update.ps1` 改为 `[System.IO.File]::WriteAllText(..., UTF8Encoding($false))`，写无 BOM。
+  - 客户端：新增 `Updater.ParseManifest()`，解析前剥掉开头的 `U+FEFF`，一个字节的失误不再废掉整条链路。
+- 上传工具就位：`ossutil v1.7.19` 位于 `D:\Toolchains\ossutil`（已在用户 PATH），
+  `publish-update.ps1` 一条命令完成 构建 → 算 sha256 → 生成清单 → 上传 → 线上校验。
+
+### 实测（真机）
+- 发布 1.2.0：脚本退出码 **0**，脚本自身校验通过（清单 version=1.2.0，安装包大小 10999922）。
+- 独立复核：线上 `update.json` 首字节为 `7b`（`{`，**无 BOM**）；对线上包重新下载算
+  sha256 = `581a9140…982ce5`，与清单字段**完全一致**。
+- BOM 行为用独立 .NET 程序实测：带 BOM 必抛 `JsonException`，剥掉后解析正常。
+
+### 已知限制
+- 更新是**全量**：每次升级下载整个安装包（1.2.0 ≈ 10.49 MB）并整包解压覆盖，无差量机制。
+  这是有意选择——差量会破坏"整包一次 sha256 校验"和"整目录备份回退"这两条保证。
+- 跨版本 1.0.0→1.2.0 直升未实测（历史实测为逐级 1.0.0→1.1.0→1.2.0）。
+
 ## 2026-12-09d（自动更新：检测 / 下载 / 安装 / 失败自动回退）
 
 ### 做了什么

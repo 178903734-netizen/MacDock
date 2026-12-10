@@ -28,6 +28,11 @@ internal sealed class BannerSpec
     public Action? OnClick;
     /// <summary>右上角的次要说明（"刚刚"之类），可空。</summary>
     public string Meta = "";
+    /// <summary>
+    /// 常驻横幅：不自动消失，只能由用户点正文或 ✕ 关掉。
+    /// 更新提示必须用这个 —— 普通通知自己滑走没关系，但"有新版本"一旦错过就要再等 6 小时。
+    /// </summary>
+    public bool Sticky;
 }
 
 /// <summary>
@@ -212,7 +217,7 @@ internal sealed class NotificationBannerWindow : Window
         MouseLeave += (_, _) =>
         {
             ShowClose(false);
-            if (_closing) return;
+            if (_closing || _spec.Sticky) return;   // 常驻横幅：鼠标移开也不开始倒计时
             _life.Interval = TimeSpan.FromSeconds(2);
             _life.Start();
         };
@@ -424,7 +429,8 @@ internal sealed class NotificationBannerWindow : Window
         _slide.BeginAnimation(TranslateTransform.YProperty,
             new DoubleAnimation(-18, 0, dur) { EasingFunction = ease });
 
-        _life.Start();
+        // 常驻横幅不启动自动消失计时器：它唯一的出口是用户点正文或 ✕
+        if (!_spec.Sticky) _life.Start();
     }
 
     double MeasureHeight()

@@ -23,13 +23,32 @@ internal static class Program
             //                 用户在界面版里改过目录的，更新后就变成两份程序同时存在。
             //   --launch      装完启动新版本。自动更新的整个过程中用户是不在场的，
             //                 装完不启动就等于 Dock 消失了。
+            //
+            // 全程写 setup.log：--silent 没有界面，失败必须留下痕迹。
+            // 之前这里 catch 完直接 return 1，实测出现过"点了立即重启更新、Dock 退掉后再没起来，
+            // 注册表版本没变、也找不到任何错误"的死胡同。
+            var logPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MacDockPrototype", "setup.log");
+            void Log(string s)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+                    File.AppendAllText(logPath, $"{DateTime.Now:HH:mm:ss.fff} {s}{Environment.NewLine}");
+                }
+                catch { /* 连日志都写不了就只能放弃记录 */ }
+            }
+
             try
             {
                 var opt = new Installer.Options();
                 var dirArg = ArgValue(args, "--dir");
                 if (!string.IsNullOrWhiteSpace(dirArg)) opt.Dir = dirArg!;
 
-                Installer.Run(opt);
+                Log($"start dir={opt.Dir} args={string.Join(' ', args)}");
+                Installer.Run(opt, Log);
+                Log("install ok, version=" + InstallInfo.Version);
 
                 if (args.Any(a => a.Equals("--launch", StringComparison.OrdinalIgnoreCase)))
                 {
@@ -41,14 +60,17 @@ internal static class Program
                         try
                         {
                             Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
+                            Log("launched " + exe);
                         }
-                        catch { /* 启动失败不算安装失败，用户还能从快捷方式开 */ }
+                        catch (Exception ex) { Log("launch failed: " + ex.Message); }
                     }
+                    else Log("exe missing: " + exe);
                 }
                 return 0;
             }
-            catch
+            catch (Exception ex)
             {
+                Log("FAILED " + ex);
                 return 1;
             }
         }

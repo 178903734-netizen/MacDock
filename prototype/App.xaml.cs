@@ -506,6 +506,9 @@ public partial class App : Application
             return;
         }
 
+        // 发现新版本就弹横幅（每版只提示一次，点击直接进设置开始下载）
+        Updater.StatusChanged += OnUpdaterStatusChangedForBanner;
+
         // 10 秒后确认健康（能稳定跑 10 秒 = 这一版可用）
         var healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         healthTimer.Tick += (_, _) =>
@@ -531,6 +534,51 @@ public partial class App : Application
         var periodic = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
         periodic.Tick += (_, _) => { _ = SafeCheckUpdateAsync(false); };
         periodic.Start();
+    }
+
+    /// <summary>
+    /// 发现新版本时弹通知横幅。
+    /// 只提示一次／每版本：状态本身没有"用户已看过"的标记，所以把提示过的版本号落盘
+    /// （AppSettings.LastUpdateNotified），否则每 6 小时查一次就会每 6 小时骚扰一遍。
+    /// 横幅是 Sticky 的：不点就一直留在右上角，点了会关掉并直接进设置开始下载。
+    /// </summary>
+    private void OnUpdaterStatusChangedForBanner()
+    {
+        var s = Updater.Status;
+        if (s.Phase != UpdatePhase.Available || string.IsNullOrWhiteSpace(s.NewVersion)) return;
+
+        var cfg = AppSettings.Current;
+        if (string.Equals(cfg.LastUpdateNotified, s.NewVersion, StringComparison.OrdinalIgnoreCase)) return;
+
+        // 先记账再弹：哪怕弹的瞬间失败，也不会变成每 6 小时重弹一次
+        cfg.LastUpdateNotified = s.NewVersion;
+        try { cfg.Save(); } catch { /* 写盘失败最多多提示一次，不影响更新 */ }
+
+        var version = s.NewVersion;
+        var notes = s.Notes;
+        // 状态在后台线程变，横幅必须回 UI 线程建
+        Dispatcher.BeginInvoke(new Action(() => ShowUpdateBanner(version, notes)));
+    }
+
+    private void ShowUpdateBanner(string version, string notes)
+    {
+        try
+        {
+            NotificationBanner.Show(new BannerSpec
+            {
+                App = "MacDock",
+                Title = $"有新版本 {version}",
+                Body = string.IsNullOrWhiteSpace(notes) ? "点击立即下载更新" : notes,
+                Meta = "更新",
+                Sticky = true,
+                OnClick = SettingsWindow.ShowAboutAndUpdate,
+            });
+            RunLog.AppendFly($"update: 已弹出更新横幅 {version}");
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("update: 更新横幅失败 " + ex.Message);
+        }
     }
 
     /// <summary>检查更新，任何异常都不许抛到 UI 线程。</summary>

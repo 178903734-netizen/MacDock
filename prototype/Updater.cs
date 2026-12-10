@@ -347,7 +347,7 @@ del "%~f0"
                 }
 
                 var json = await resp.Content.ReadAsStringAsync(ct);
-                var parsed = JsonSerializer.Deserialize<UpdateManifest>(json);
+                var parsed = ParseManifest(json);
                 if (parsed?.File == null || parsed.File.Mirrors.Count == 0 || string.IsNullOrWhiteSpace(parsed.Version))
                 {
                     errors.Add($"{url} → 清单内容不完整");
@@ -428,7 +428,7 @@ del "%~f0"
                     req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
                     using var r = await Http.SendAsync(req, ct);
                     if (!r.IsSuccessStatusCode) continue;
-                    m = JsonSerializer.Deserialize<UpdateManifest>(await r.Content.ReadAsStringAsync(ct));
+                    m = ParseManifest(await r.Content.ReadAsStringAsync(ct));
                     if (m?.File != null) break;
                 }
                 catch { }
@@ -519,6 +519,19 @@ del "%~f0"
         return null;
     }
 
+    /// <summary>
+    /// 解析清单。必须容忍 UTF-8 BOM：发布端用 PowerShell 的 Set-Content -Encoding utf8 写清单时，
+    /// 文件头会多出 EF BB BF，System.Text.Json 读到这个字符会直接抛异常 ——
+    /// 结果就是所有客户端都查不到更新，而且后台自动检查是静默失败的，没人会发现。
+    /// 发布端已经改成写无 BOM，这里再兜一层：一个字节的失误不该让整条更新链路失效。
+    /// </summary>
+    private static UpdateManifest? ParseManifest(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return null;
+        if (json[0] == '\uFEFF') json = json[1..];
+        return JsonSerializer.Deserialize<UpdateManifest>(json);
+    }
+
     private static async Task<string> Sha256OfFileAsync(string path, CancellationToken ct)
     {
         await using var fs = File.OpenRead(path);
@@ -582,14 +595,37 @@ del "%~f0"
 
         try
         {
-            // --dir 装回原目录；--launch 装完自动开新版本
+            // --dir 装回原目录；--launch 装完自动开新版本。
+            //
+            // UseShellExecute 必须是 false：走 ShellExecute 时进程创建是异步的，
+            // 而调用方拿到 true 后立刻 Close() + Application.Shutdown() 退出进程。
+            // 实测出现过「日志写了已拉起安装器，注册表和 exe 却一个字节都没变」——
+            // 安装器根本没跑起来。false 走 CreateProcess，Start 返回时进程已经真实存在。
             var psi = new ProcessStartInfo(setupPath)
             {
-                UseShellExecute = true,
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetDirectoryName(setupPath) ?? AppDir,
                 Arguments = $"--silent --dir \"{dir}\" --launch",
             };
-            Process.Start(psi);
-            RunLog.AppendFly($"update: 已拉起安装器 {setupPath}");
+            using var p = Process.Start(psi);
+            if (p == null)
+            {
+                ClearState();
+                SetPhase(UpdatePhase.Failed, "启动安装程序失败：进程没起来");
+                return false;
+            }
+
+            // 给安装器一点起步时间再让调用方关窗退出：退出太早等于把它掐在门外
+            System.Threading.Thread.Sleep(400);
+            if (p.HasExited && p.ExitCode != 0)
+            {
+                RunLog.AppendFly($"update: 安装器启动后立即以 {p.ExitCode} 退出（详见 setup.log）");
+                ClearState();
+                SetPhase(UpdatePhase.Failed, $"安装程序启动失败（退出码 {p.ExitCode}），详见 setup.log");
+                return false;
+            }
+
+            RunLog.AppendFly($"update: 已拉起安装器 {setupPath}（pid={p.Id}）");
             return true;
         }
         catch (Exception ex)
