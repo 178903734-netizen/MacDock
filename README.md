@@ -13,9 +13,9 @@
 
 [🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.1.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
 
-<img src="docs/shot-desktop.webp" alt="MacDock 真实整屏效果：顶栏 + 桌面 + Dock" width="100%" />
+<img src="docs/shot-desktop.webp" alt="MacDock 整屏界面示意：顶栏 + 桌面 + 居中排版的 Dock" width="100%" />
 
-<sub>真实截图（本机 3840×2160 原图压缩）：顶栏 + 桌面 + Dock 同屏，Dock 未悬停时是排齐的一行</sub>
+<sub>界面示意（Dock 已居中排版）：画面取自本机 3840×2160 实机截图，仅把 Dock 条挪到水平正中，壁纸与顶栏保持原样</sub>
 
 > 独立开发与版权署名：**MacDock 作者（[@178903734-netizen](https://github.com/178903734-netizen)）**
 
