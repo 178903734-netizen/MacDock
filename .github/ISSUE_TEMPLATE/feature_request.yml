@@ -1,0 +1,49 @@
+name: 功能建议 / Feature request
+description: 想要 MacDock 多一个什么能力，或现有交互怎么改更顺手
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: pain
+    attributes:
+      label: 现在的痛点
+      description: 你在什么场景下觉得别扭，现在的行为是什么
+      placeholder: 例如：开了三个虚拟桌面后，切桌面时 Dock 上的固定图标会重新排一遍，看着跳
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么做
+      description: 你期望的效果，越具体越好；有参考的 macOS 行为可以直接说
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块
+      multiple: true
+      options:
+        - Dock
+        - 启动台
+        - 台前调度（Stage Manager）
+        - 顶栏 / 控制中心 / 通知中心
+        - 设置中心
+        - 自动更新 / 安装卸载
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 当前使用的 MacDock 版本
+      placeholder: 1.0.1
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明（可选）
+      description: 截图、录屏链接、相关讨论都可以放这里
+    validations:
+      required: false

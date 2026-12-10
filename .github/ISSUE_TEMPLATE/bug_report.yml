@@ -1,0 +1,77 @@
+name: 问题反馈 / Bug report
+description: 报告一个可以复现的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请先确认：本机已装 .NET 8 Desktop Runtime（x64），且问题能在最新版本上复现。
+        安装包与版本信息见官网 <https://macdock.meinb.com/>。
+  - type: input
+    id: version
+    attributes:
+      label: MacDock 版本
+      description: 设置中心 → 关于，或 Windows 设置 → 应用里显示的版本号
+      placeholder: 1.0.1
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本与架构
+      description: 运行 `winver` 查看
+      placeholder: Windows 10 22H2 (19045) x64
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题现象
+      description: 发生了什么，和你期望的差在哪
+      placeholder: 例如：悬停 Dock 图标时波浪放大只在左侧生效，右侧图标不动
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 越具体越好（点了哪里、拖了什么、当时有几个窗口 / 几个虚拟桌面）
+      placeholder: |
+        1. 打开两个记事本窗口
+        2. 鼠标从 Dock 左侧向右划过图标
+        3. 观察图标放大范围
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块
+      multiple: true
+      options:
+        - Dock
+        - 启动台
+        - 台前调度（Stage Manager）
+        - 顶栏 / 控制中心 / 通知中心
+        - 设置中心
+        - 自动更新 / 安装卸载
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志（有就贴）
+      description: |
+        `%LOCALAPPDATA%\MacDockPrototype\fly.log` 与 `setup.log` 里相关的行。
+        贴日志前请自行删掉不想公开的窗口标题、路径等信息。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我已确认这是 MacDock 自身的问题，且用的是最新版本
+          required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 官网与下载
+    url: https://macdock.meinb.com/
+    about: 最新版本、安装包直链、体积与 sha256 校验值都在这里
+  - name: 交流群与反馈
+    url: https://macdock.meinb.com/join.html
+    about: 装不上、用着不对劲，也可以先进群直接问
