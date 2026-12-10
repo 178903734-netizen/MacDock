@@ -16,6 +16,9 @@
 
 param(
     [string]$Notes = "",
+    # 发布版本号（如 1.0.1）。不传就用 version.txt 的本地打包版本：
+    # 本地打包固定 1.0.0，上传版本从 1.0.1 起递增。
+    [string]$Version = "",
     [switch]$SkipUpload,
     [string]$Osutil = "",
     [string]$Bucket = "macdock-dl",
@@ -31,13 +34,17 @@ $versionFile = Join-Path $protoDir 'version.txt'
 
 # ── 1. 版本号 ─────────────────────────────────────────────
 if (!(Test-Path $versionFile)) { throw "缺少 $versionFile" }
-$version = (Get-Content $versionFile -Raw).Trim()
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version.txt 必须是 x.y.z，当前是 '$version'" }
+$localVersion = (Get-Content $versionFile -Raw).Trim()
+$version = if ($Version) { $Version } else { $localVersion }
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号必须是 x.y.z，当前是 '$version'" }
 Write-Host "== 发布版本 $version ==" -ForegroundColor Cyan
+if ($Version -and $version -ne $localVersion) {
+    Write-Host "   本地 version.txt 是 $localVersion，本次构建按 -Version 出 $version" -ForegroundColor DarkGray
+}
 
 # ── 2. 构建安装包 ─────────────────────────────────────────
 Write-Host "`n== 1/4 构建安装包 ==" -ForegroundColor Cyan
-& (Join-Path $installer 'build-installer.ps1')
+& (Join-Path $installer 'build-installer.ps1') -Version $version
 if ($LASTEXITCODE -ne 0) { throw "安装包构建失败" }
 
 $setup = Join-Path $distDir "MacDock-Setup-$version.exe"

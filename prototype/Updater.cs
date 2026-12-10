@@ -308,6 +308,11 @@ del "%~f0"
     {
         var st = ReadState();
         if (st == null || st.Healthy) return;
+        // 只有"当前跑的正是这次更新装上去的那一版"才算这版健康。
+        // 少这个判断会出现：ApplyUpdate 刚写好 state（healthy=false）、安装器还没接管，
+        // 旧版本退出时 OnExit 调用 MarkHealthy 就把 healthy 标成 true，
+        // 新版本首次启动看到 healthy 直接清掉状态 —— 一旦新版真的起不来，回退永远不会触发。
+        if (!string.Equals(st.ToVersion, CurrentVersionText, StringComparison.OrdinalIgnoreCase)) return;
         st.Healthy = true;
         WriteState(st);
         RunLog.AppendFly($"update: {CurrentVersionText} 运行正常，标记健康");

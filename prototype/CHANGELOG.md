@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-10d（回退机制修复 + 本地打包版本与发布版本分离）
+
+### 修复：回退机制形同虚设
+`Updater.MarkHealthy()` 只要读到 state 就把它标成 `healthy=true`，没校验 state 里记的目标版本是不是**当前这一版**。
+真实更新时 `ApplyUpdate` 先写好 state（`healthy=false`），旧进程退出时 `OnExit` 调用 `MarkHealthy`，
+于是旧版本把自己标成"健康"，新版本首次启动看到 healthy 就清掉状态 —— 一旦新版起不来，**回退永远不会触发**。
+- 证据：修复前日志 `12:02:56.933 1.0.0 运行正常，标记健康` → `12:02:59.156 上一轮已确认健康，清理状态`。
+- 修复：`MarkHealthy` 增加 `state.toVersion == 当前版本` 判断。
+- 实测两条路径：`toVersion` 写成 1.0.1（≠当前 1.0.0）时，Dock 正常退出后 `healthy` 仍为 **false**；
+  写成 1.0.0（=当前）时，健康定时器触发后 `healthy` 变 **true**。
+
+### 版本策略：本地打包与上传版本分离
+- `version.txt` 固定 **1.0.0** 作为本地打包版本；上传版本从 **1.0.1** 起递增。
+- `build-installer.ps1` 新增 `-Version`：传入时用 `-p:Version` 覆盖三个工程的程序集版本，不改 `version.txt`。
+- `publish-update.ps1` 新增 `-Version`，透传给构建脚本；不传则沿用 `version.txt`。
+
+### 实测（真机）
+- `build-installer.ps1` → `MacDock-Setup-1.0.0.exe`（10.5 MB），安装后 `DisplayVersion=1.0.0`。
+- `publish-update.ps1 -Version 1.0.1` → 线上清单 `version=1.0.1`（无 BOM）、包 `11,003,506` 字节、`sha256=9e6c3e5b…3e26`；
+  本机 1.0.0 在真实 OSS 上 `12:02:21.670 已弹出更新横幅 1.0.1`，点横幅 `12:02:34` 下载校验通过，
+  点「立即重启更新」后 `setup.log` 记录 `install ok, version=1.0.1` → `launched`，
+  注册表 `DisplayVersion=1.0.1`、exe `1.0.1.0`、新进程起来。
+
 ## 2026-12-10c（修复：点「立即重启更新」后 Dock 退掉却不再启动）
 
 ### 根因
