@@ -3389,6 +3389,10 @@ internal sealed class StageManager : IDisposable
     private void Park(Win w)
     {
         if (Native.IsIconic(w.Hwnd)) return;
+        // 已经隐藏的窗口不用搬：它本来就不在屏幕上，搬走只会在它重新显示时把它留在屏外。
+        // 12-11 实测：安装包（NSIS）在解压和 UAC 前后会把自己的窗口藏起来，被我们搬到 x=3900 之后
+        // 再显示就没人看得见 —— 用户侧表现是"界面根本看不到，点卡片也回不来"。
+        if (!Native.IsWindowVisible(w.Hwnd)) return;
         var v = _layout.Virtual;
         if (Native.IsZoomed(w.Hwnd))
         {
@@ -3585,7 +3589,13 @@ internal sealed class StageManager : IDisposable
             var hidden = _wins.Values.Where(w => Native.IsWindow(w.Hwnd) &&
                 !Native.IsWindowVisible(w.Hwnd) && !Native.IsIconic(w.Hwnd)).ToList();
             foreach (var w in hidden)
+            {
                 RunLog.AppendFly($"stage: drop hidden window hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}");
+                // 退出跟踪 = 这扇窗口不归台前调度管了，那就得把它自己停过的位置还回去：
+                // 否则窗口重新显示时还待在屏幕外，用户"看不到、点卡片也回不来"
+                // （12-11 实测：安装包 UAC 前后停在 x=3900，consent 对话框出现过，安装界面始终不可见）。
+                if (!Native.IsIconic(w.Hwnd)) MoveBackOnScreen(w);
+            }
             dead.AddRange(hidden);
             if (dead.Count > 0)
             {
@@ -3733,6 +3743,34 @@ internal sealed class StageManager : IDisposable
     /// （12-08 用户反馈"缩略图还显示但桌面上显示两个界面"）。必须补进 toStack 让它被挪走。
     /// </summary>
     private static bool StackWinStillOnScreen(Win w) => !w.Parked && !Native.IsIconic(w.Hwnd);
+
+    /// <summary>
+    /// 把一扇已经退出跟踪的窗口搬回屏幕内（撤销台前调度自己的停车）。
+    /// 位置优先用它自己的原始矩形；原始矩形不可用/也在屏外时退回到虚拟屏内左上角的级联位。
+    /// 只对"当前确实完全在屏外"的窗口动手，已经能在屏幕上看到的一律不碰。
+    /// </summary>
+    private void MoveBackOnScreen(Win w)
+    {
+        try
+        {
+            var cur = RunningApps.WindowRectPx(w.Hwnd);
+            if (cur != null && RunningApps.IsUsableRect(cur.Value)) return;   // 已经在屏内
+            var v = _layout.Virtual;
+            var target = RunningApps.IsUsableRect(w.OrigPx)
+                ? w.OrigPx
+                : new WRect(v.Left + 160, v.Top + 160, w.SizePx.Width, w.SizePx.Height);
+            Native.SetWindowPos(w.Hwnd, IntPtr.Zero,
+                (int)target.Left, (int)target.Top, (int)target.Width, (int)target.Height,
+                0x0004 | 0x0010);          // SWP_NOZORDER | SWP_NOACTIVATE
+            var after = RunningApps.WindowRectPx(w.Hwnd);
+            var ok = after != null && RunningApps.IsUsableRect(after.Value);
+            RunLog.AppendFly($"stage: un-park dropped window hwnd={w.Hwnd} to " +
+                             $"{RunLog.F(target.Left)},{RunLog.F(target.Top)} ok={ok} " +
+                             $"elevated={Native.IsWindowHigherIntegrity(w.Hwnd)}");
+            w.Parked = false;
+        }
+        catch { /* 搬不动就算了，别影响其它窗口的清理 */ }
+    }
 
     /// <summary>
     /// 新出现的窗口：它那一组直接上舞台（macOS：从 Dock 打开的应用占住舞台），其余组让位进卡片列。
