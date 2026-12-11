@@ -61,6 +61,15 @@ public partial class DockWindow : Window
     // 固定区（启动台 + 固定应用 + 废纸篓）的底座宽度：窗口按它居中定位，
     // 运行中应用的增减只往右边长，固定图标一个像素都不动。
     private double _anchorBarWidth;
+    // 整条 Dock 在"固定区居中"之后统一再往左挪这么多 DIP（仅 CenterWholeBar=false 时生效）。
+    // 为什么是常量：开应用时窗口只往右长，固定图标本来不动，于是整条的重心会越来越偏右
+    //（实测 w=946 时条中心比屏幕中心右 147 DIP）；左挪一个固定量把两个状态都拉到接近屏幕正中，
+    // 又因为不跟着 Width 走，固定图标依旧一像素不漂。想调就只改这一个数。
+    private const double DockLeftOffset = 110;
+    // 用户 12-10 要先体验的版本：true = 整条 Dock（含运行中应用）一直居中，
+    // 开/关应用时整排跟着左右挪，任何状态下条中心都在屏幕正中（牺牲"固定图标不漂"）。
+    // false = 回到"只有左边固定区居中 + DockLeftOffset 左移"，固定图标不随开应用移动。
+    private const bool CenterWholeBar = true;
     // 动态图标按"第一次出现"的序号排队：应用退出再启动、切桌面来回，都回到原来的位置，不插到末尾。
     private readonly Dictionary<string, long> _exeSeenOrder = new(StringComparer.OrdinalIgnoreCase);
     private long _exeSeq;
@@ -569,10 +578,16 @@ public partial class DockWindow : Window
         // Dock 就会浮到工作区底边（实测窗口 Top 从 1992 变成 1876），不贴屏幕底。
         var screenW = ScreenWidthDip;
         var screenH = ScreenHeightDip;
-        // 窗口不再按"当前图标总数"居中，而是按**固定区**居中：运行中应用增减时窗口往右长，
-        // 已经显示的固定图标原地不动（否则每多一个应用，整排就左右挪半个槽）。
-        var anchor = _anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW);
-        var newLeft = Math.Round((screenW - anchor) / 2 - SideRoom);
+        // CenterWholeBar=true：按**整条**（含运行中应用）居中，任何状态下条中心都在屏幕正中；
+        // 开应用时整排会跟着左右挪半个槽（用户 12-10 要看的"一直居中"观感）。
+        // CenterWholeBar=false：按**固定区**居中，运行中应用增减时窗口往右长、固定图标原地不动，
+        // 再叠一个 DockLeftOffset 的固定左移。
+        var anchor = CenterWholeBar
+            ? Math.Min(Width, screenW)
+            : (_anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW));
+        var newLeft = CenterWholeBar
+            ? Math.Round((screenW - anchor) / 2)
+            : Math.Round((screenW - anchor) / 2 - SideRoom - DockLeftOffset);
         // 内容比固定区宽时窗口向右长，别让它右边缘出屏；左边缘也不能跑到屏幕外
         newLeft = Math.Max(0, Math.Min(newLeft, Math.Max(0, Math.Round(screenW - Width))));
 
@@ -643,11 +658,15 @@ public partial class DockWindow : Window
         timer.Start();
     }
 
-    /// <summary>按当前固定区居中 + 右侧让位，算出窗口 Left（不写窗口）。</summary>
+    /// <summary>按当前居中方式（整条居中 / 固定区居中）+ 右侧让位，算出窗口 Left（不写窗口）。</summary>
     private double ComputeLeftWithReserve(double screenW)
     {
-        var anchor = _anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW);
-        var left = Math.Round((screenW - anchor) / 2 - SideRoom);
+        var anchor = CenterWholeBar
+            ? Math.Min(Width, screenW)
+            : (_anchorBarWidth > 0 ? _anchorBarWidth : Math.Min(Width, screenW));
+        var left = CenterWholeBar
+            ? Math.Round((screenW - anchor) / 2)
+            : Math.Round((screenW - anchor) / 2 - SideRoom - DockLeftOffset);
         left = Math.Max(0, Math.Min(left, Math.Max(0, Math.Round(screenW - Width))));
         if (_rightReserve > 0)
         {

@@ -108,20 +108,51 @@ internal static class NotificationService
                         };
                         groups.Add(group);
                     }
+                    var created = n.CreationTime.ToLocalTime().DateTime;
                     group.Items.Add(new NotifItem
                     {
                         Id = n.Id,
                         Aumid = n.AppInfo?.AppUserModelId ?? "",
                         Title = texts[0],
                         Body = string.Join(" ", texts.Skip(1)),
-                        Time = Relative(n.CreationTime.ToLocalTime().DateTime),
+                        CreatedAt = created,
+                        Time = Relative(created),
                     });
                 }
                 catch { /* 单条坏数据不影响其它通知 */ }
             }
+
+            SortByTime(groups);
         }
         catch { /* 无身份 / 未授权 / API 异常：返回空 */ }
         return (groups, platform);
+    }
+
+    /// <summary>
+    /// 按时间排好：组内新的在前；组按各自最新一条排（最新来通知的应用排最上面）。
+    /// GetNotificationsAsync 不保证返回顺序，也不保证按时间排 —— 不排的话面板显示的就是 API 的原始顺序。
+    /// 时间相同的用 Id 兜底（Id 单调递增）：面板指纹按顺序算，顺序抖动会被当成"数据变了"而白白重建面板。
+    /// </summary>
+    internal static void SortByTime(List<NotifGroup> groups)
+    {
+        foreach (var g in groups)
+        {
+            if (g.Items.Count < 2) continue;
+            var sorted = g.Items
+                .OrderByDescending(i => i.CreatedAt)
+                .ThenByDescending(i => i.Id)
+                .ToList();
+            g.Items.Clear();
+            g.Items.AddRange(sorted);
+        }
+
+        // 组内已经排好，Items[0] 就是这一组最新的一条；空组（理论上不会有）排到最后
+        var ordered = groups
+            .OrderByDescending(g => g.Items.Count > 0 ? g.Items[0].CreatedAt : DateTime.MinValue)
+            .ThenByDescending(g => g.Items.Count > 0 ? g.Items[0].Id : 0u)
+            .ToList();
+        groups.Clear();
+        groups.AddRange(ordered);
     }
 
     public static void Remove(uint id)

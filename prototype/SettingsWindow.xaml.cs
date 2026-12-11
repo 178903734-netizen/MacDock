@@ -68,7 +68,8 @@ public partial class SettingsWindow : Window
             ShowCenter();
             var w = _inst;
             if (w == null) return;
-            w.NavAbout.IsChecked = true;   // 走导航的 Checked → ShowSection("about")
+            // 更新操作现在在独立的「更新」页，横幅点击直接落到那一页并开始下载
+            w.NavUpdate.IsChecked = true;
             w.Activate();
             w.RefreshUpdateUi();
             w.StartDownloadAsync();
@@ -109,6 +110,9 @@ public partial class SettingsWindow : Window
         // 自动更新面板：订阅状态变化，并在打开时立刻按当前状态显示一次
         Updater.StatusChanged += OnUpdaterStatusChanged;
         RefreshUpdateUi();
+
+        // 联系作者的二维码：从官网加载（失败就留着提示文字，不影响其它面板）
+        LoadContactImages();
 
         // 毛玻璃底板：窗口还没显示，这时抓屏抓到的就是它身后真正的桌面/窗口
         CaptureBackdrop();
@@ -250,6 +254,7 @@ public partial class SettingsWindow : Window
         PanelAppearance.Visibility = section == "appearance" ? Visibility.Visible : Visibility.Collapsed;
         PanelTopBar.Visibility = section == "topbar" ? Visibility.Visible : Visibility.Collapsed;
         PanelSystem.Visibility = section == "system" ? Visibility.Visible : Visibility.Collapsed;
+        PanelUpdate.Visibility = section == "update" ? Visibility.Visible : Visibility.Collapsed;
         PanelAbout.Visibility = section == "about" ? Visibility.Visible : Visibility.Collapsed;
         ContentScroll.ScrollToTop();
 
@@ -263,9 +268,13 @@ public partial class SettingsWindow : Window
                 SectionTitleText.Text = "系统";
                 SectionSubText.Text = "开机启动和 Windows 任务栏";
                 break;
+            case "update":
+                SectionTitleText.Text = "更新";
+                SectionSubText.Text = "检查新版本，装好后自动重启";
+                break;
             case "about":
                 SectionTitleText.Text = "关于";
-                SectionSubText.Text = "版本、配置文件位置和恢复默认";
+                SectionSubText.Text = "版本信息、官网和联系方式";
                 break;
             default:
                 SectionTitleText.Text = "外观";
@@ -718,6 +727,76 @@ public partial class SettingsWindow : Window
             return;
         }
         RefreshUpdateUi();
+    }
+
+    // ───────────────────────── 联系作者 ─────────────────────────
+
+    /// <summary>官网地址：改这一处就能换站。</summary>
+    private const string SiteUrl = "https://macdock.meinb.com/";
+
+    /// <summary>
+    /// 二维码图片固定从官网加载，不打进安装包：换图只要替换服务器上的
+    /// /assets/img/wechat-personal.jpg 和 wechat-group.jpg，用户不用重装程序。
+    /// </summary>
+    private const string QrPersonalUrl = SiteUrl + "assets/img/wechat-personal.png";
+    private const string QrGroupUrl = SiteUrl + "assets/img/wechat-group.png";
+
+    /// <summary>图片下载用独立 HttpClient：不跟更新检查共用超时，慢网也不至于卡住界面。</summary>
+    private static readonly System.Net.Http.HttpClient ContactHttp =
+        new() { Timeout = TimeSpan.FromSeconds(20) };
+
+    /// <summary>
+    /// 每个设置窗口实例只拉一次；关掉再打开会重新拉。
+    /// 这样服务器上换了二维码（群码 7 天就过期，必须随时能换），重开设置就能看到新的。
+    /// </summary>
+    private bool _contactLoaded;
+
+    private void OnOpenSiteClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(SiteUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("settings: open site failed " + ex.Message);
+        }
+    }
+
+    private async void LoadContactImages()
+    {
+        if (_contactLoaded) return;
+        _contactLoaded = true;
+        await LoadQrAsync(QrPersonalUrl, QrPersonalImage, QrPersonalHint, "个人微信");
+        await LoadQrAsync(QrGroupUrl, QrGroupImage, QrGroupHint, "交流群");
+    }
+
+    /// <summary>
+    /// 拉一张二维码并塞进界面。失败不抛：只剩提示文字（还能点「打开官网」），
+    /// 二维码过期或换图是常态，不能因为一张图让整个设置页报错。
+    /// </summary>
+    private static async System.Threading.Tasks.Task LoadQrAsync(
+        string url, Image target, TextBlock hint, string label)
+    {
+        try
+        {
+            var bytes = await ContactHttp.GetByteArrayAsync(url);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;   // 读完就释放流，不留文件锁
+            bmp.DecodePixelWidth = 460;                   // 显示宽度只有 170 DIP，解到 460px 够清晰又省内存
+            bmp.StreamSource = new MemoryStream(bytes);
+            bmp.EndInit();
+            bmp.Freeze();                                 // 冻结后可直接交给 UI，不用来回切线程
+            target.Source = bmp;
+            hint.Visibility = Visibility.Collapsed;
+        }
+        catch (Exception ex)
+        {
+            hint.Text = label + "二维码加载失败\n可点「打开官网」查看";
+            RunLog.AppendFly("settings: qr failed " + url + " " + ex.GetType().Name);
+        }
     }
 
     protected override void OnClosed(EventArgs e)

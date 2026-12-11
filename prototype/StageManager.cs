@@ -976,6 +976,9 @@ internal sealed class StageManager : IDisposable
         {
             _wins.Remove(w.Hwnd);
             _groups.FirstOrDefault(g => g.Id == w.GroupId)?.Wins.Remove(w);
+            // 注意：这里故意不清抓图失败黑名单 —— 抓不到图的窗口每 tick 都会被
+            // "撤出舞台 → 重新发现 → 再抓一次"，清掉就等于黑名单永远生效不了。
+            // 窗口真销毁/句柄被复用由 PruneCaptureFails（IsWindow + pid 校验）兜住。
             if (w.TexKey != 0) { try { _layer?.DropTexture(w.TexKey); } catch { } }
         }
         _groups.RemoveAll(g => g.Wins.Count == 0);
@@ -1981,8 +1984,22 @@ internal sealed class StageManager : IDisposable
         // 并行抓：多窗口时逐个 DWM 抓图会线性叠加（实测每个 30~80ms），合成一次 ~60ms 省掉这段延迟
         var shots = new (Win W, BitmapSource? Shot, WRect? Rect)[wins.Count];
         var fails = new string?[wins.Count];
+        // 抓图前先分拣（12-10）：防截屏窗口、已经连续失败被拉黑的窗口，直接从这批里剔掉。
+        // 它们每次抓图都要建宿主窗口 + 等两帧 + 拷屏（实测 30~80ms），结果永远是黑底 ——
+        // 迅雷悬浮球（Chrome_WidgetWin_0、整窗几乎全透明）就是这样：tick 每 250ms 拉一次，
+        // 每秒空转 2 次、fly.log 每秒刷 2 行。被跳过的窗口仍然照旧更新可见矩形（别的地方要用）。
+        PruneCaptureFails();
+        var skips = new string?[wins.Count];
+        for (var i = 0; i < wins.Count; i++)
+        {
+            var sk = CaptureSkip(wins[i].Hwnd);
+            if (sk == null) continue;
+            skips[i] = sk;
+            shots[i] = (wins[i], null, RunningApps.VisibleRectPx(wins[i].Hwnd));
+        }
         await Task.Run(() => Parallel.For(0, wins.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
         {
+            if (skips[i] != null) return;      // 上面判定过：这窗口抓不到，别再花一次抓图的时间
             var w = wins[i];
             try
             {
@@ -1997,12 +2014,17 @@ internal sealed class StageManager : IDisposable
             }
             catch (Exception ex) { fails[i] = "exception " + ex.Message; shots[i] = (w, null, null); }
         }));
-        // 诊断：抓不到图的也记一行 —— "卡片白"很可能就是这张图一直没抓到，而原来失败是静默的
+        // 诊断：抓不到图的记一行（同 hwnd 只在首次失败 + 到达阈值被拉黑时各写一行）——
+        // "卡片白"很可能就是这张图一直没抓到，但同一个抓不到的窗口不该每秒刷屏幕。
         for (var i = 0; i < fails.Length; i++)
+        {
             if (fails[i] != null)
-                RunLog.AppendFly($"diag-capture: hwnd={shots[i].W.Hwnd} tag={tag} FAILED {fails[i]} " +
-                    $"parked={shots[i].W.Parked} inStack={shots[i].W.InStack} tex={shots[i].W.TexKey} " +
-                    $"rect={(shots[i].Rect is { } r ? $"{(int)r.Width}x{(int)r.Height}" : "null")}");
+            {
+                NoteCaptureFail(shots[i].W, shots[i].Rect, fails[i]!, tag);
+                continue;
+            }
+            if (skips[i] == null && shots[i].Shot != null) NoteCaptureOk(shots[i].W.Hwnd);
+        }
 
         foreach (var (w, _, rect) in shots)
         {
@@ -2034,6 +2056,169 @@ internal sealed class StageManager : IDisposable
                     catch { /* 单张上传失败：这张卡没纹理，不影响其它 */ }
                 }
         });
+    }
+
+    // ---------------- 抓图失败黑名单（diag-capture 的重试策略，12-10） ----------------
+
+    /// <summary>
+    /// 同一扇窗口连续抓不到几次就拉黑、不再重试。阈值取 2：既容忍"窗口刚创建、DWM 还没合成出第一帧"
+    /// 这类一次就能恢复的抖动，又能在半秒内（tick 250ms）止住无限重试。
+    /// </summary>
+    private const int CaptureFailThreshold = 2;
+    /// <summary>
+    /// 拉黑之后隔多久放一次"探测"：窗口可能只是当时在过渡动画/最小化才抓不到，
+    /// 所以不是永久放弃。探测失败不会重复写日志（见 CapFail.LoggedFail）。
+    /// </summary>
+    private const long CaptureFailRetryMs = 60_000;
+    private const long CaptureFailPruneMs = 5_000;    // 多久清一次已销毁窗口的条目
+    private const int CaptureFailMaxEntries = 256;    // 兜底上限：句柄被反复复用时字典也不会无限长
+
+    /// <summary>一扇窗口当前的抓图失败状态。按 hwnd 记，不挂在 Win 上 —— 窗口被撤出舞台
+    /// 又立刻被重新接管的（迅雷悬浮球每 tick 都走一遍这个循环）不该把失败记录也一起丢掉。</summary>
+    private sealed class CapFail
+    {
+        public int Count;         // 这一轮（上次成功之后）连续失败的次数
+        public bool LoggedFail;   // "首次失败"那行写过一次；窗口恢复可抓之前不再重复写
+        public bool LoggedSkip;   // "防截屏 SKIP"那行写过一次
+        public long LastFailMs;   // 最近一次失败时刻（黑名单的"隔多久再探一次"以此计时）
+        public uint Pid;          // 记下当时的窗口进程：句柄被系统复用时换进程了就作废旧记录
+    }
+
+    private static readonly object _capFailLock = new();
+    private static readonly Dictionary<IntPtr, CapFail> _capFails = new();   // hwnd -> 失败状态
+    private static readonly Queue<IntPtr> _capFailOrder = new();             // 插入顺序（裁剪用）
+    private static long _capFailPruneAt;
+
+    /// <summary>
+    /// 这扇窗口现在该不该跳过抓图：返回 null 表示照常抓，否则是跳过原因。
+    /// 两道闸：① 窗口自己声明了防截屏（拷屏/DWM 缩略图都只有黑底，抓多少次都不会成功）；
+    /// ② 已经连续失败达到阈值被拉黑。
+    /// </summary>
+    private static string? CaptureSkip(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+
+        if (RunningApps.IsCaptureBlocked(hwnd, out var affinity))
+        {
+            var line = "";
+            lock (_capFailLock)
+            {
+                var st = PeekCapFailLocked(hwnd) ?? NewCapFailLocked(hwnd);
+                if (!st.LoggedSkip)          // 每个窗口只提示一次
+                {
+                    st.LoggedSkip = true;
+                    line = $"diag-capture: hwnd={hwnd} SKIP 窗口声明了防截屏 affinity=0x{affinity:X}" +
+                           "（抓出来只会是黑底，之后不再尝试）";
+                }
+            }
+            if (line.Length > 0) RunLog.AppendFly(line);
+            return $"affinity=0x{affinity:X}";
+        }
+
+        lock (_capFailLock)
+        {
+            var st = PeekCapFailLocked(hwnd);
+            if (st == null || st.Count < CaptureFailThreshold) return null;
+            // 到了重试间隔就放行一次探测：抓得到就恢复（成功会清掉记录），抓不到继续静默拉黑
+            if (Environment.TickCount64 - st.LastFailMs >= CaptureFailRetryMs) return null;
+            return $"blacklisted fails={st.Count}";
+        }
+    }
+
+    /// <summary>取这扇窗口的失败记录：pid 变了说明句柄已被别的窗口复用，旧记录（含拉黑）作废。</summary>
+    private static CapFail? PeekCapFailLocked(IntPtr hwnd)
+    {
+        if (!_capFails.TryGetValue(hwnd, out var st)) return null;
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid != 0 && st.Pid != 0 && pid != st.Pid)
+        {
+            _capFails.Remove(hwnd);
+            return null;
+        }
+        return st;
+    }
+
+    private static CapFail NewCapFailLocked(IntPtr hwnd)
+    {
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        var st = new CapFail { Pid = pid };
+        _capFails[hwnd] = st;
+        _capFailOrder.Enqueue(hwnd);
+        return st;
+    }
+
+    /// <summary>
+    /// 记一次抓图失败：同一个 hwnd 只在"首次失败"和"到达阈值被拉黑"时各写一行，之后静默。
+    /// 以前是每次失败都写一行 —— 一个永远抓不到的窗口（迅雷悬浮球）就能把 fly.log 每秒刷 2 行。
+    /// </summary>
+    private static void NoteCaptureFail(Win w, WRect? rect, string why, string tag)
+    {
+        var hwnd = w.Hwnd;
+        var line = "";
+        lock (_capFailLock)
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                line = FailLine(hwnd, rect, why, tag, w);
+            }
+            else
+            {
+                var st = PeekCapFailLocked(hwnd) ?? NewCapFailLocked(hwnd);
+                st.Count++;
+                st.LastFailMs = Environment.TickCount64;
+                if (!st.LoggedFail)
+                {
+                    st.LoggedFail = true;
+                    line = FailLine(hwnd, rect, why, tag, w);
+                }
+                else if (st.Count == CaptureFailThreshold)
+                {
+                    line = $"diag-capture: hwnd={hwnd} BLACKLIST 连续 {st.Count} 次抓不到" +
+                           "（原因见上一行 FAILED），之后不再尝试，每 60 秒最多重探一次";
+                }
+            }
+        }
+        if (line.Length > 0) RunLog.AppendFly(line);
+    }
+
+    private static string FailLine(IntPtr hwnd, WRect? rect, string why, string tag, Win w) =>
+        $"diag-capture: hwnd={hwnd} tag={tag} FAILED {why} " +
+        $"parked={w.Parked} inStack={w.InStack} tex={w.TexKey} " +
+        $"rect={(rect is { } r ? $"{(int)r.Width}x{(int)r.Height}" : "null")}";
+
+    /// <summary>抓到图了：清掉这扇窗口的失败计数/拉黑状态（窗口后来恢复了要能重新抓到）。</summary>
+    private static void NoteCaptureOk(IntPtr hwnd) => ForgetCaptureFail(hwnd);
+
+    /// <summary>忘掉某扇窗口的失败记录：窗口撤出舞台、或句柄会被系统复用时都必须清，免得误伤新窗口。</summary>
+    private static void ForgetCaptureFail(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        lock (_capFailLock) _capFails.Remove(hwnd);
+    }
+
+    /// <summary>
+    /// 清掉已经销毁窗口的黑名单条目（最多每 5 秒做一次），并兜一个条目数上限：
+    /// 句柄被反复复用的极端情况下，字典也不会随运行时间无限增长。
+    /// 句柄复用（窗口销毁、句柄号被新窗口拿到）另外由 PeekCapFailLocked 的 pid 校验兜住。
+    /// </summary>
+    private static void PruneCaptureFails()
+    {
+        var now = Environment.TickCount64;
+        lock (_capFailLock)
+        {
+            if (_capFails.Count == 0) return;
+            if (now - _capFailPruneAt < CaptureFailPruneMs && _capFails.Count <= CaptureFailMaxEntries) return;
+            _capFailPruneAt = now;
+            foreach (var h in _capFails.Keys.ToList())
+                if (!Native.IsWindow(h)) _capFails.Remove(h);
+            while (_capFails.Count > CaptureFailMaxEntries && _capFailOrder.Count > 0)
+                _capFails.Remove(_capFailOrder.Dequeue());
+            if (_capFailOrder.Count > CaptureFailMaxEntries * 4)   // 顺序队列里陈旧的句柄太多就重建
+            {
+                _capFailOrder.Clear();
+                foreach (var h in _capFails.Keys) _capFailOrder.Enqueue(h);
+            }
+        }
     }
 
     /// <summary>

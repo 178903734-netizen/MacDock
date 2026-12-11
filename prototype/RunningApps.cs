@@ -1222,6 +1222,33 @@ internal static class RunningApps
         return byTrim;
     }
 
+    /// <summary>
+    /// 这扇窗口是不是自己声明了"不允许抓屏"（SetWindowDisplayAffinity）。
+    /// <para>
+    /// WDA_EXCLUDEFROMCAPTURE(0x11) / WDA_MONITOR(0x1) 的窗口，拷屏和 DWM 缩略图都只会给黑底：
+    /// CaptureViaDwm 一定在 PrintHostWindow 那一步判成"黑/纯色"返回 null（stage=2），
+    /// 调多少次都不会变。调用方拿到 true 就别再试了，直接跳过去省掉每次 30~80ms 的空转。
+    /// </para>
+    /// affinity 原样返回，方便写进日志核对。查询本身只有几微秒，不需要缓存（缓存反而会
+    /// 在句柄被系统复用时误判）。
+    /// </summary>
+    public static bool IsCaptureBlocked(IntPtr hwnd, out uint affinity)
+    {
+        affinity = Native.WDA_NONE;
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            if (!Native.GetWindowDisplayAffinity(hwnd, out var a)) { affinity = Native.WDA_NONE; return false; }
+            affinity = a;
+            return a == Native.WDA_EXCLUDEFROMCAPTURE || a == Native.WDA_MONITOR;
+        }
+        catch
+        {
+            affinity = Native.WDA_NONE;
+            return false;
+        }
+    }
+
     public static BitmapSource? CaptureViaDwm(IntPtr hwnd, int targetWidth)
     {
         LastDwmFailStage = 0;

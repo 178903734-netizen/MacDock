@@ -283,6 +283,15 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
 
+    // 防截屏保护：窗口自己用 SetWindowDisplayAffinity 声明"别抓我"。
+    // WDA_NONE=0 正常；WDA_MONITOR=1 / WDA_EXCLUDEFROMCAPTURE=0x11 这两种，拷屏和 DWM 缩略图都只会拿到黑底。
+    public const uint WDA_NONE = 0x0;
+    public const uint WDA_MONITOR = 0x1;
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint affinity);
+
     /// <summary>z 序相邻窗口（cmd: 2 = GW_HWNDNEXT，即本窗口正下方那一个）。</summary>
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);

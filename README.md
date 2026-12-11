@@ -136,6 +136,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps
 
 `prototype\version.txt` 里的 `1.0.0` 是本地打包时的固定版本号；对外发布版本由 `-Version` 参数注入三个工程，不改这个文件。
 
+打包踩过的坑和打完后必查的几步（体积、依赖大小、payload 自检）记在 [prototype/installer/BUILD-LOG.md](prototype/installer/BUILD-LOG.md) 里，动手前建议先扫一眼。
+
 ---
 
 ## 📄 开源协议与第三方声明

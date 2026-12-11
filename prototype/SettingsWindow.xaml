@@ -350,6 +350,8 @@
                                          Content="顶栏" Checked="OnNavChecked" Tag="topbar" />
                             <RadioButton x:Name="NavSystem" Style="{StaticResource NavItem}" GroupName="Nav"
                                          Content="系统" Checked="OnNavChecked" Tag="system" />
+                            <RadioButton x:Name="NavUpdate" Style="{StaticResource NavItem}" GroupName="Nav"
+                                         Content="更新" Checked="OnNavChecked" Tag="update" />
                             <RadioButton x:Name="NavAbout" Style="{StaticResource NavItem}" GroupName="Nav"
                                          Content="关于" Checked="OnNavChecked" Tag="about" />
                         </StackPanel>
@@ -704,10 +706,8 @@
                                 </Border>
                             </StackPanel>
 
-                            <!-- ========== 关于 ========== -->
-                            <StackPanel x:Name="PanelAbout" Visibility="Collapsed">
-
-                                <!-- 版本与更新 -->
+                            <!-- ========== 更新 ========== -->
+                            <StackPanel x:Name="PanelUpdate" Visibility="Collapsed">
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel>
                                         <Grid>
@@ -741,18 +741,99 @@
                                                     Content="立即重启更新" Click="OnInstallUpdateClick" Visibility="Collapsed"
                                                     Margin="8,0,0,0" />
                                         </StackPanel>
+
+                                        <TextBlock Style="{StaticResource RowHint}" Margin="0,14,0,0" TextWrapping="Wrap"
+                                                   Text="启动后 1 分钟内错峰检查一次，之后每 6 小时一次。下载包会做 sha256 校验；万一新版本起不来，会自动退回上一版。" />
                                     </StackPanel>
                                 </Border>
+                            </StackPanel>
 
-                                <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                            <!-- ========== 关于 ========== -->
+                            <StackPanel x:Name="PanelAbout" Visibility="Collapsed">
+
+                                <!-- 应用信息 -->
+                                <Border Style="{StaticResource Card}">
                                     <StackPanel>
                                         <TextBlock x:Name="AboutText" Style="{StaticResource RowHint}" Text="" />
                                         <TextBlock x:Name="ConfigPathText" Style="{StaticResource RowHint}" Text="" Margin="0,8,0,0" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- 官网 -->
+                                <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="官网" />
+                                            <TextBlock x:Name="SiteUrlText" Style="{StaticResource RowHint}"
+                                                       Text="macdock.meinb.com" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <Button x:Name="OpenSiteButton" Grid.Column="1" Style="{StaticResource GhostButton}"
+                                                Content="打开" Click="OnOpenSiteClick" VerticalAlignment="Center" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- 联系作者：两张方形二维码，图片从官网实时加载 -->
+                                <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource RowLabel}" Text="联系作者" />
+                                        <TextBlock x:Name="ContactHint" Style="{StaticResource RowHint}" TextWrapping="Wrap"
+                                                   Margin="0,4,0,0" Text="二维码从官网加载，换图不用重装。" />
+
                                         <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                                            <Button x:Name="ResetButton" Style="{StaticResource GhostButton}" Content="恢复默认外观"
-                                                    Click="OnResetClick" />
+                                            <StackPanel Width="132">
+                                                <Border Width="112" Height="112" CornerRadius="9" Background="White"
+                                                        HorizontalAlignment="Left">
+                                                    <Grid>
+                                                        <Image x:Name="QrPersonalImage" Stretch="Uniform" />
+                                                        <TextBlock x:Name="QrPersonalHint" Style="{StaticResource RowHint}"
+                                                                   Text="加载中…" TextWrapping="Wrap" TextAlignment="Center"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="个人微信" FontSize="11.5"
+                                                           Margin="0,9,0,0" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="问题、定制扫这里" FontSize="10.5"
+                                                           Margin="0,2,0,0" />
+                                            </StackPanel>
+
+                                            <StackPanel Width="132" Margin="26,0,0,0">
+                                                <Border Width="112" Height="112" CornerRadius="9" Background="White"
+                                                        HorizontalAlignment="Left">
+                                                    <Grid>
+                                                        <Image x:Name="QrGroupImage" Stretch="Uniform" />
+                                                        <TextBlock x:Name="QrGroupHint" Style="{StaticResource RowHint}"
+                                                                   Text="加载中…" TextWrapping="Wrap" TextAlignment="Center"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </Border>
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="MacDock 交流群" FontSize="11.5"
+                                                           Margin="0,9,0,0" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="看更新、问问题" FontSize="10.5"
+                                                           Margin="0,2,0,0" />
+                                            </StackPanel>
                                         </StackPanel>
                                     </StackPanel>
+                                </Border>
+
+                                <!-- 恢复默认外观 -->
+                                <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="恢复默认外观" />
+                                            <TextBlock Style="{StaticResource RowHint}" Text="把 Dock 样式和开关恢复出厂值，不动已固定项"
+                                                       Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <Button x:Name="ResetButton" Grid.Column="1" Style="{StaticResource GhostButton}"
+                                                Content="恢复" Click="OnResetClick" VerticalAlignment="Center" />
+                                    </Grid>
                                 </Border>
                             </StackPanel>
 

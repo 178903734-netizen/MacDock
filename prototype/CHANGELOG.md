@@ -1,5 +1,73 @@
 # Changelog
 
+## 2026-12-11a（顶栏后台应用：UAC 提权窗口也能看见、能切换）
+
+### 修复：安装向导等提权窗口在顶栏「后台应用」里消失
+`MenuBarPreview.LoadApps` 对每个可见窗口取 `Process.MainModule.FileName` 判重，提权进程（UAC 之后的
+安装向导、任务管理器、管理员终端）要 `PROCESS_VM_READ` 才读得到 MainModule，普通权限的 MacDock 必被拒，
+`catch` 之后整条窗口被丢掉 —— 用户只能切回系统任务栏才能找到安装界面。
+- 读路径逐项降级，任何一项失败都不再丢窗口：先试 `ProcessName` / `MainModule`，失败改用
+  `Native.GetProcessPath`（`OpenProcess(QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`，
+  同一用户的提权进程读得到，托盘枚举和退出流程走的已经是这条）；路径也读不到（系统保护进程）时
+  留空 exe 照样进列表，图标退化成首字母块，点击仍能切过去。
+- 去重键从「exe 字符串」改成 `exe:<路径>` / `pid:<进程>`：以前读不到 exe 的窗口全落到空字符串上会互相顶掉。
+- 点击切换不需要额外改动：`RunningApps.Activate` 早已对提权窗口走 `WM_SYSCOMMAND/SC_RESTORE` 消息通道
+  + `SetForegroundWindow`（UIPI 会静默丢掉 ShowWindow）。
+- 连 exe 都读不到的窗口每个 pid 记一行 fly.log（`menubar: apps window without exe`），便于以后排查。
+
+## 2026-12-10f（通知中心按时间排序）
+
+### 修复：通知中心不按时间排序
+`NotificationService.FetchAsync` 只按 `GetNotificationsAsync` 的返回顺序把通知分到各应用组里，
+组内、组间都没排过时间 —— 面板显示的就是 API 的原始顺序，所以新通知可能排在旧通知下面。
+- `NotifItem` 新增 `CreatedAt`（原始创建时间，本地时间）；`Time` 仍是由它算出的相对时间文案。
+- `NotificationService.SortByTime`：组内新的在前；组按各自最新一条排，最新来通知的应用排最上面；
+  时间相同的按 Id 大的在前（Id 单调递增），顺序稳定，面板指纹不会因顺序抖动误判"数据变了"而重建。
+- 连带修一处会被排序带偏的地方：横幅原来取 `fresh.TakeLast(2)`，分组改成新的在前之后会弹成最旧的两条，
+  现在先按时间正序排再取最后两条（最新的两条，先弹旧的后弹新的）。
+- 折叠态分组只显示第一条，排序后显示的是该应用最新的一条（原来是谁排在 API 第一位就显示谁）。
+- 自检：`--notif-sort-test`（纯逻辑，合成乱序数据核对组内 / 组间 / 同时间兜底），结果写 fly.log，退出码 0 = 全过。
+
+## 2026-12-10e（1.0.3 发布：桌面图标开关 / 抓图黑名单 / Dock 整条居中 / 设置中心新页）
+
+### 功能
+- **桌面图标一键隐藏/显示**（`DesktopIcons.cs`，新增）：只切 `SHELLDLL_DefView` 下 `SysListView32 "FolderView"`
+  的可见性（`ShowWindow`），不重启 explorer、不闪屏、不动注册表 `HideIcons`；进程退出时按标记文件
+  `desktop-icons-hidden.by-macdock` 恢复自己隐藏过的那一次，用户自己关掉图标的情况不碰。
+- **舞台管理器抓图失败黑名单**（`StageManager.cs` / `Native.cs` / `RunningApps.cs`）：同一窗口连续 2 次抓不到图
+  就拉黑，60 秒后放一次探测，已销毁窗口每 5 秒清理；`SetWindowDisplayAffinity` 声明防截屏的窗口
+  （`WDA_MONITOR` / `WDA_EXCLUDEFROMCAPTURE`，如迅雷悬浮球）直接跳过，不再每 250ms 空转 30~80ms 的抓图。
+- **Dock 整条居中**（`DockWindow.xaml.cs`）：`CenterWholeBar=true` 时按整条（含运行中应用）居中，
+  任何状态下条中心都在屏幕正中；`false` 仍回到"固定区居中 + DockLeftOffset 左移"。
+- **设置中心新增「更新」「关于」页**（`SettingsWindow.xaml` / `.xaml.cs`）：官网入口、个人微信与群二维码
+  （从官网加载，换图不用重装）。
+
+### 打包工具链
+- `build-installer.ps1` 新增 `-SelfContained`：主程序 / 卸载器 / 安装器三个工程统一自包含
+  （缺一个都会让没装运行时的机器卡在那一步），产物命名 `MacDock-Setup-<ver>-full.exe`。
+  脚本必须保存为 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 解码中文会报"字符串缺少终止符"。
+
+### 官网：版本号 / 体积 / sha256 改为读 `update.json` 自动渲染
+以前这三样硬编码在 `index.html`（4 处 exe 链接、7 处 `data-version`、3 处字节数、5 处 MiB、1 处 hash）、
+`join.html`（2 + 2）和 `assets/site.js`，每次发版手工改，漏一处就"官网发旧包"。
+- `assets/site.js` 新增 `MANIFEST_URL` + `loadManifest()`：`fetch` OSS 的 `update.json`（`cache: no-store`），
+  成功后覆盖 `data-version` / `data-download` / `data-download-text` / `data-size-bytes` / `data-size-mib` / `#sha256Value`；
+  `SITE.version`、`SITE.download` 降级为**兜底值**，拉不到就沿用 HTML 里写死的值，页面照常可用。
+- `index.html`：体积与字节数套上 `data-size-mib`（5 处）/ `data-size-bytes`（3 处）。
+- 复制按钮事件改成幂等（`btn.dataset.bound`），清单回来后 `initSha` 会再跑一次而不重复绑定。
+- OSS 桶 `macdock-dl` 配了 CORS（`AllowedOrigin https://macdock.meinb.com`，GET/HEAD），否则浏览器 fetch 被拦。
+- 验证方式：临时测试页把静态值故意写成 `9.9.9` / `9.99 MiB` / `1,234` / 64 个 0，浏览器渲染后显示
+  `1.0.3` / `10.50 MiB` / `11,012,722 字节` / `5285FF05…C2A8D3`，下载链接指向 `MacDock-Setup-1.0.3.exe`；
+  测试页验完即删（404）。**以后发版只更新 OSS 清单，官网自动跟着变。**
+
+### 发布记录（1.0.3）
+- OSS `update.json`：version `1.0.3`、size `11,012,722`、sha256 `5285ff05…c2a8d3`（无 BOM）；下载包复算逐字符一致。
+- 官网：首页 4 处 exe 链接 + 7 处 `data-version`、`assets/site.js` 的 `version`、`join.html` 2 处全部 1.0.3，
+  `sha256Value` 同步；robots / sitemap 200。
+- 自包含包 `MacDock-Setup-1.0.3-full.exe`：364,789,409 字节（347.9 MB），payload 246,793,289 字节 / 255 文件，
+  含 `coreclr.dll`、`hostfxr.dll`、`clrjit.dll`、`PresentationFramework.dll`、`wpfgfx_cor3.dll`，
+  `runtimeconfig.json` 为 `includedFrameworks` 8.0.28。本机启动验证通过；**安装测试未做**（体积大，用户放弃）。
+
 ## 2026-12-10d（回退机制修复 + 本地打包版本与发布版本分离）
 
 ### 修复：回退机制形同虚设

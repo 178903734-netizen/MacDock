@@ -289,6 +289,15 @@ public partial class App : Application
             return;
         }
 
+        // 自检：通知中心按时间排序（--notif-sort-test）
+        // 纯逻辑：合成乱序通知过一遍 NotificationService.SortByTime，核对组内 / 组间顺序。
+        // 不碰系统通知、不需要包身份和授权。结果写 fly.log，退出码 0 = 全过。
+        if (e.Args.Length >= 1 && e.Args[0] == "--notif-sort-test")
+        {
+            Shutdown(RunNotifSortSelfTest() ? 0 : 1);
+            return;
+        }
+
         // 自检：屏蔽 Windows 横幅（--banner-suppress-test）
         // 真实注册表上：记快照 → 开启 → 校验被管理项都为 0 → 关闭 → 与快照逐项比对；
         // 再测一遍"开启后进程被杀，由守护按磁盘记录还原"。结果写 fly.log，退出码 0 = 全过。
@@ -2641,6 +2650,39 @@ public partial class App : Application
 
             Shutdown(0);
         }), DispatcherPriority.ApplicationIdle);
+    }
+
+    /// <summary>
+    /// 自检：通知中心的排序（纯逻辑，不读系统通知）。
+    /// 合成一组乱序通知 → 过一遍 <see cref="NotificationService.SortByTime"/> → 核对三件事：
+    ///   ① 组内新的在前；② 组按各自最新一条排（最新来通知的应用在最上面）；③ 时间相同按 Id 大的在前。
+    /// </summary>
+    private static bool RunNotifSortSelfTest()
+    {
+        var t0 = new DateTime(2026, 12, 10, 9, 0, 0);
+        NotifItem Item(uint id, int minutes) => new() { Id = id, CreatedAt = t0.AddMinutes(minutes) };
+        NotifGroup Group(string app, params NotifItem[] items)
+        {
+            var g = new NotifGroup { App = app };
+            g.Items.AddRange(items);
+            return g;
+        }
+
+        // 故意乱序：模拟 GetNotificationsAsync 的原始返回顺序（组按先出现排，组内也是乱的）
+        var groups = new List<NotifGroup>
+        {
+            Group("A", Item(1, 50), Item(2, 10), Item(3, 30)),
+            Group("B", Item(4, 5), Item(5, 70), Item(6, 20)),
+            Group("C", Item(7, 40), Item(8, 40)),      // 两条同时间，靠 Id 兜底
+        };
+
+        NotificationService.SortByTime(groups);
+
+        var got = string.Join(" ", groups.Select(g => g.App + "[" + string.Join(",", g.Items.Select(i => i.Id)) + "]"));
+        const string want = "B[5,6,4] A[1,3,2] C[8,7]";
+        var ok = got == want;
+        RunLog.AppendFly($"notif-sort-test: {(ok ? "OK" : "FAIL")} want={want} got={got}");
+        return ok;
     }
 
     /// <summary>从写盘日志里找最近一次 NotificationChanged 的 id，找不到就回退到最大值扫描。</summary>

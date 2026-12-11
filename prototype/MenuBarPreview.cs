@@ -487,22 +487,47 @@ internal sealed class MenuBarWindow : Window
             // 虚拟桌面：别的桌面上开着的应用不该出现在当前顶栏的"后台应用"面板里
             if (!VirtualDesktop.IsWindowOnCurrentDesktop(h)) return true;
             Native.GetWindowThreadProcessId(h, out var pid);
-            if (pid == self) return true;
+            if (pid == self || pid == 0) return true;
+
+            // 进程名 + 可执行文件路径：逐项降级取，任何一项读不到都不许把窗口整条丢掉。
+            // 提权进程（UAC 之后的安装向导、任务管理器、管理员 PowerShell）读 MainModule 必抛
+            // AccessDenied（它要 PROCESS_VM_READ），以前 catch 之后直接 return —— 于是"安装程序
+            // 弹出来后顶栏后台应用里没有它，只能切回系统任务栏点"，这就是本 bug 的根因。
+            var name = "";
+            var exe = "";
             try
             {
-                var p = Process.GetProcessById((int)pid);
-                if (skip.Contains(p.ProcessName)) return true;
-                var exe = p.MainModule?.FileName;
-                if (string.IsNullOrEmpty(exe) || !seen.Add(exe)) return true;
-                fresh.Add((p.ProcessName, exe, h));
+                using var p = Process.GetProcessById((int)pid);
+                try { name = p.ProcessName; } catch { /* 受保护进程连名字都读不到 */ }
+                try { exe = p.MainModule?.FileName ?? ""; } catch { /* 提权进程：MainModule 必抛 */ }
             }
-            catch { /* 受保护进程读不到 MainModule，跳过 */ }
+            catch { /* 进程刚好退出 */ }
+            // 提权进程也能读到 exe 路径：OpenProcess(QUERY_LIMITED_INFORMATION) 跨完整性级别可用
+            // （QuitHelper / 托盘枚举走的就是这条同名方法，本机已实测对提权进程有效）。
+            if (exe.Length == 0) exe = Native.GetProcessPath((uint)pid) ?? "";
+            if (name.Length == 0 && exe.Length > 0) name = System.IO.Path.GetFileNameWithoutExtension(exe);
+            if (name.Length > 0 && skip.Contains(name)) return true;
+
+            // 去重键：有 exe 按 exe（同一程序多个窗口只留一个）；连 exe 都读不到（系统保护进程）就按
+            // 进程去重 —— 不能都落到空字符串上，否则几个读不到 exe 的提权窗口会互相顶掉只剩一个。
+            if (!seen.Add(exe.Length > 0 ? "exe:" + exe : "pid:" + pid)) return true;
+            fresh.Add((name, exe, h));
+            if (exe.Length == 0) LogNoExeApp(pid, name);
             return true;
         }, IntPtr.Zero);
 
         // 重新枚举时整体换掉（这个方法现在每 5 秒会被调一次，开关程序要能跟上）
         _apps.Clear();
         _apps.AddRange(fresh);
+    }
+
+    /// <summary>连 exe 路径都读不到的窗口（系统保护进程）：每个进程只记一次日志，不刷屏。</summary>
+    readonly HashSet<uint> _noExeAppLogged = new();
+
+    void LogNoExeApp(uint pid, string name)
+    {
+        if (!_noExeAppLogged.Add(pid)) return;
+        RunLog.AppendFly($"menubar: apps window without exe name={name} pid={pid}（图标退化成首字母块，点击仍能切过去）");
     }
 
     // ================= 菜单栏 =================
@@ -1426,8 +1451,10 @@ internal sealed class MenuBarWindow : Window
         var panelOpen = _panel != null && _panelKind == PanelKind.Notification;
 
         // 横幅：只有面板没开着时才弹（正看着通知中心就别糊一脸），一次最多两条
+        // groups 已经按时间排成新的在前，fresh 顺着遍历就是新的在前；这里先按时间正序排回来，
+        // TakeLast(2) 才是「最新的两条、先弹旧的后弹新的」，否则会弹成最旧的两条。
         if (!panelOpen)
-            foreach (var (g, it) in fresh.TakeLast(2))
+            foreach (var (g, it) in fresh.OrderBy(f => f.Item.CreatedAt).TakeLast(2))
                 ShowBannerFor(g, it);
 
         // 系统通知也让 Dock 图标跳一下（用户要求：和"来新消息"一样）；同一应用来多条只跳一轮
@@ -5692,6 +5719,8 @@ internal sealed class NotifItem
     public string Title = "";
     public string Body = "";
     public string Time = "";
+    /// <summary>通知的原始创建时间（本地时间）：排序靠它，Time 只是给人看的相对时间文案。</summary>
+    public DateTime CreatedAt;
 }
 
 /// <summary>按应用分组的一组通知。</summary>
