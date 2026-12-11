@@ -6119,7 +6119,11 @@ public partial class DockWindow : Window
         // 现在：只有窗口确实还可见（少数情况事件抢在系统最小化之前）才补拍，其余一律不存，
         // 还原侧用"最后可见矩形 + 图标"的 fallback 动画兜底。
         var iconic = Native.IsIconic(hwnd);
-        RunLog.AppendFly($"fly: skip event-path minimize hwnd={hwnd} iconic={iconic} (system animation only)");
+        // 12-11d：带上类名。以前只记 hwnd，事后分不清最小化的是应用窗口还是 UAC/consent
+        // 那种系统提示窗 —— 装包提权失败时恰好就是 consent 的窗口在这一行出现。
+        var mcls = new System.Text.StringBuilder(256);
+        Native.GetClassName(hwnd, mcls, 256);
+        RunLog.AppendFly($"fly: skip event-path minimize hwnd={hwnd} cls={mcls} iconic={iconic} (system animation only)");
         if (iconic)
         {
             // 这条路径以前什么都不存，之后点图标还原就"没有画面"，只能播占位块（= 闪一下）。

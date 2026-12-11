@@ -124,6 +124,24 @@ internal sealed class StageManager : IDisposable
     private readonly Dictionary<IntPtr, WRect> _adoptFrom = new();
     /// <summary>搬不动（UIPI 丢弃 / 窗口不接受移动）的窗口只记一次日志，别每次交接都刷。</summary>
     private readonly HashSet<IntPtr> _parkFailLogged = new();
+
+    // ---------------- 提权让位（12-11d）----------------
+    //
+    // 12-11 两次装包提权（12:59 / 14:38）都死在同一个模式上：
+    //   stage: drop hidden window hwnd=…Setup.exe      ← 台前调度刚动完安装器的窗口
+    //   winEvent evt=0x16 hwnd=<consent 的窗口>        ← 0.4 秒后 UAC 提示窗收到"开始最小化"
+    // 之后 consent.exe 一直挂在后台不退出（几小时后还在），提示却再没上过屏。
+    // 无法证明是我们最小化的它，但也不需要证明：UAC 是系统里最脆的一条流程，
+    // 提权期间台前调度一概不搬窗口，这条路径上就再没有我们的手。
+    /// <summary>让位窗口期截止时刻（_clock 毫秒）。0 = 当前没在让位。</summary>
+    private long _elevationHoldUntil;
+    /// <summary>本段让位的起始时刻，只用来算日志里的时长。</summary>
+    private long _elevationSeenAt;
+    private bool _elevationHoldLogged;
+    /// <summary>已经触发过让位的 consent.exe pid。只认新 pid，免得僵尸进程反复重新计时。</summary>
+    private readonly HashSet<int> _elevationSeenPids = new();
+    /// <summary>consent.exe 出现后让位多久（毫秒）。不能只要它在就一直让位 —— 实测它会挂几个小时不退。</summary>
+    private const long ElevationHoldMs = 20000;
     private int _nextGroupId = 1;
     private int _nextTex = 1000;
     private int _nextQuadId = 1;
@@ -3393,6 +3411,15 @@ internal sealed class StageManager : IDisposable
         // 12-11 实测：安装包（NSIS）在解压和 UAC 前后会把自己的窗口藏起来，被我们搬到 x=3900 之后
         // 再显示就没人看得见 —— 用户侧表现是"界面根本看不到，点卡片也回不来"。
         if (!Native.IsWindowVisible(w.Hwnd)) return;
+        // 过渡提示小窗（NSIS 提权前后那个 257x74 的半透明 layered 对话框）也不搬：
+        // 12-11c 只挡住了"已隐藏"的窗口，这类小窗当时是可见的，照样被停到了 x=3900。
+        // 它不是应用主界面，搬走没有任何视觉收益，却正好在提权流程中间。
+        if (IsTransientPopup(w.Hwnd))
+        {
+            if (_parkFailLogged.Add(w.Hwnd))
+                RunLog.AppendFly($"stage: skip transient popup hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}（过渡提示小窗不搬）");
+            return;
+        }
         var v = _layout.Virtual;
         if (Native.IsZoomed(w.Hwnd))
         {
@@ -3541,11 +3568,82 @@ internal sealed class StageManager : IDisposable
         _tick.Start();
     }
 
+    /// <summary>
+    /// UAC 提权正在进行：这段时间台前调度一概不搬窗口、不发现、不交接。
+    /// <para>
+    /// 判据两条，任一成立即让位：
+    /// ① 输入桌面已经不是用户桌面（安全桌面正在显示 UAC 提示 / 锁屏）—— 这条最准，
+    ///    安全桌面是独立桌面，普通进程只能靠 OpenInputDesktop 判断；
+    /// ② consent.exe 在跑（提权请求已发出）—— 覆盖"提示还没上屏"的那几百毫秒。
+    /// ② 有上限 <see cref="ElevationHoldMs"/>：实测 consent 会挂几个小时不退，不能一直让位。
+    /// </para>
+    /// </summary>
+    private bool ElevationHold(long now)
+    {
+        // 安全桌面正在占用：无条件让位，也不计时（它一消失就恢复）
+        if (!Native.IsUserInputDesktop())
+        {
+            if (_elevationHoldUntil == 0)
+                RunLog.AppendFly("stage: UAC 安全桌面已占用 -> 台前调度让位（不搬窗口）");
+            _elevationSeenAt = now;
+            _elevationHoldUntil = long.MaxValue;
+            return true;
+        }
+        if (_elevationHoldUntil == long.MaxValue)
+        {
+            _elevationHoldUntil = 0;
+            _elevationHoldLogged = false;
+            RunLog.AppendFly("stage: 离开 UAC 安全桌面 -> 台前调度恢复");
+        }
+
+        // ---- ② consent.exe：只认"没见过的那个 pid" ----
+        //
+        // 不能写"只要 consent.exe 在跑就让位"：实测它会挂几个小时不退（12:59、14:38 各留一个），
+        // 那样到期后会重新计时，台前调度就永久瘫痪了。所以记下已经让位过的 pid，
+        // 只有出现新 pid（= 新的提权请求）才起一段新的让位窗口。
+        var pids = Native.ConsentProcessIds();
+        var fresh = pids.FirstOrDefault(p => !_elevationSeenPids.Contains(p));
+        if (fresh != 0 && _elevationSeenPids.Add(fresh))
+        {
+            _elevationSeenAt = now;
+            _elevationHoldUntil = now + ElevationHoldMs;
+            _elevationHoldLogged = false;
+        }
+        // 僵尸都退了就清账，下次提权能正常识别（pid 会被复用，不能一直记着）
+        if (pids.Length == 0 && _elevationSeenPids.Count > 0) _elevationSeenPids.Clear();
+
+        if (now < _elevationHoldUntil)
+        {
+            if (!_elevationHoldLogged)
+            {
+                _elevationHoldLogged = true;
+                RunLog.AppendFly($"stage: 提权请求 consent pid={fresh} -> 让位 {ElevationHoldMs}ms，不搬任何窗口" +
+                                 $"（其它 consent: [{string.Join(",", pids)}]）");
+            }
+            return true;
+        }
+
+        if (_elevationHoldUntil != 0)
+        {
+            _elevationHoldUntil = 0;
+            _elevationHoldLogged = false;
+            RunLog.AppendFly($"stage: 让位结束（{now - _elevationSeenAt}ms）-> 台前调度恢复");
+        }
+        return false;
+    }
+
     private void Tick()
     {
         if (!_enabled || _layer == null) return;
         // z 序重申：别的窗口被插到背景层下面时才需要重锚，平时 2 秒一次就够
         var now = _clock.ElapsedMilliseconds;
+
+        // UAC 提权期间只做最保守的事：不碰任何别人的窗口。
+        // 12-11 两次装包都死在"台前调度刚动完安装器窗口、UAC 提示就再也不出现"上。
+        // 注意别在这里清 _busy：那是"谁持有谁归还"的，别的异步流程还攥着它。
+        // 让位期间只保留看门狗，避免 _busy 烂在手里导致提权结束后台前调度再也起不来。
+        if (ElevationHold(now)) { ReapStaleBusy(now); return; }
+
         if (now - _anchorAt > 2000) { _anchorAt = now; _layer.AnchorBack(); }
 
         // 缩略图列上有没有别的应用界面压着（窗口挪过来 / 最大化 / 全屏）：
@@ -3743,6 +3841,30 @@ internal sealed class StageManager : IDisposable
     /// （12-08 用户反馈"缩略图还显示但桌面上显示两个界面"）。必须补进 toStack 让它被挪走。
     /// </summary>
     private static bool StackWinStillOnScreen(Win w) => !w.Parked && !Native.IsIconic(w.Hwnd);
+
+    /// <summary>
+    /// 过渡提示小窗：安装器/提权流程中间弹的那种半透明小对话框，不该被台前调度搬走。
+    /// <para>
+    /// 12-11 实测：NSIS 安装器在请求 UAC 前后会显示一个 <c>#32770</c>、257x74、
+    /// 带 <c>WS_EX_LAYERED|WS_EX_TRANSPARENT</c> 的小窗（hwnd=2494308）。它不是应用主界面，
+    /// 当时是可见的，所以 12-11c 的"不搬隐藏窗口"挡不住它 —— 它照样被停到物理 x=3900，
+    /// 正好卡在提权流程中间。判据取"分层/透明 + 尺寸明显小于正常应用窗口"。
+    /// </para>
+    /// </summary>
+    private static bool IsTransientPopup(IntPtr hwnd)
+    {
+        try
+        {
+            var ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+            var layered = (ex & Native.WS_EX_LAYERED) != 0;
+            var transparent = (ex & Native.WS_EX_TRANSPARENT) != 0;
+            if (!layered && !transparent) return false;
+            if (!Native.GetWindowRect(hwnd, out var r)) return false;
+            // 半透明提示窗都做得很小；正常应用窗口（哪怕带 layered）不会小于这个尺寸
+            return r.Width <= 640 && r.Height <= 300;
+        }
+        catch { return false; }
+    }
 
     /// <summary>
     /// 把一扇已经退出跟踪的窗口搬回屏幕内（撤销台前调度自己的停车）。

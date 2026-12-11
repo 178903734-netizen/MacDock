@@ -1,5 +1,40 @@
 # Changelog
 
+## 2026-12-11d（提权期间台前调度完全让位；不搬过渡小窗）
+
+### 修复：台前调度模式下装包，UAC 提示不出现
+12-11 两次实测（12:59 / 14:38，均开启台前调度）都留下同一个现象：
+```
+stage: drop hidden window hwnd=14945310 exe=…赚客吧-1.0.7-安装版-Setup.exe
+winEvent evt=0x16 hwnd=462660          ← 0.4 秒后，consent 的窗口收到"开始最小化"
+```
+之后 `consent.exe` 一直挂在后台（几小时后仍在，pid 28316 / 25864），
+提示框再没上过屏；用户侧看到的是"点了安装没反应、UAC 弹不出来"。
+
+**已核实的现场**（不靠猜）：
+- `consent.exe` 的窗口类是 `$$Secure UAP Dummy Window Class For Interim Dialog`，标题
+  「…正在请求你的许可」，被最小化在 `-32000,-32000` —— 提权请求确实发出去了，但提示没显示。
+- 事故期间 `OpenInputDesktop` 一直是 Default（不是安全桌面），说明安全桌面切换根本没发生。
+- 全量 fly.log（47 万行）里 `device removed` / `Present failed` / `0x887A…` **0 条** ——
+  与 GPU/渲染层无关；此前一版分析的"设备丢失导致白屏"是另一个问题。
+- 本地三次对照提权（父窗口在屏外 / 已隐藏 / 普通）**都能正常弹 UAC**，
+  所以"父窗口停在屏外"本身不是充分原因。
+
+**改动**（不确定是谁最小化的那个窗口，也不需要确定 —— 提权期间让这条路径上再没有我们的手）：
+- `StageManager.ElevationHold`（新增）：提权期间台前调度一概不搬窗口、不发现、不交接。
+  判据两条：① `Native.IsUserInputDesktop()` 为 false（安全桌面正在占用，最准）；
+  ② 出现**新的** `consent.exe` pid（提权请求已发出，覆盖"提示还没上屏"的几百毫秒）。
+  ② 有 20 秒上限，且只认没见过的 pid —— 实测 consent 会挂几小时不退，
+  写成"只要它在就让位"会到期后重新计时，把台前调度永久挡住。
+- `StageManager.Park`：**过渡提示小窗不搬**。NSIS 在请求 UAC 前后会产生一个
+  `#32770`、257x74、带 `WS_EX_LAYERED|WS_EX_TRANSPARENT` 的小窗（12-11 实测 hwnd=2494308），
+  它当时是**可见**的，所以 12-11c 的"不搬隐藏窗口"挡不住它，照样被停到物理 x=3900。
+  新增 `IsTransientPopup`：分层/透明 + 尺寸 ≤640x300 一律不接管搬运。
+- `Native`：新增 `OpenInputDesktop`/`CloseDesktop`/`IsUserInputDesktop`/`ConsentProcessIds`。
+- 诊断：`fly: skip event-path minimize` 那行补上窗口类名（以前只有 hwnd，
+  事后分不清最小化的是应用窗口还是系统提示窗）；让位开始/结束各记一行。
+- 自检：`dotnet build -c Release` 通过（0 error）；让位判据与让位结束需在实机上装包复看 fly.log。
+
 ## 2026-12-11c（安装包/UAC 窗口被停到屏幕外后就再也看不到）
 
 ### 修复：台前调度把"隐藏中的窗口"挪到屏幕外，窗口再显示时停在屏外

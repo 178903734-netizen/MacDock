@@ -292,6 +292,60 @@ internal static class Native
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint affinity);
 
+    // ---------------- 输入桌面 / UAC 提权 ----------------
+    //
+    // OpenInputDesktop 拿不到句柄 = 当前输入桌面不是用户桌面（UAC 安全桌面正在显示、或者锁屏）。
+    // 12-11 实测：UAC 提示显示期间返回 0（GetLastError=5 拒绝访问）；普通桌面返回有效句柄。
+    // 这条比"猜前台窗口是谁"可靠 —— 安全桌面是另一个桌面，普通进程只能靠它判断。
+    public const uint DESKTOP_READOBJECTS = 0x0001;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    /// <summary>当前输入桌面是不是普通用户桌面。false = 安全桌面（UAC 提示 / 锁屏）正在占用。</summary>
+    public static bool IsUserInputDesktop()
+    {
+        var h = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (h == IntPtr.Zero) return false;
+        CloseDesktop(h);
+        return true;
+    }
+
+    private static long _consentCheckedAt;
+    private static int[] _consentPids = Array.Empty<int>();
+
+    /// <summary>
+    /// 当前在跑的 consent.exe（UAC 提权请求）进程 id 列表，1 秒缓存。
+    /// <para>
+    /// 返回 id 而不是 bool：调用方必须能区分"新的提权请求"和"挂了几小时不退的僵尸"。
+    /// 实测 consent.exe 会一直留着不退出（12:59、14:38 各留一个，几小时后还在），
+    /// 只判断"存在"会让让位逻辑在到期后重新计时，永久挡住调用方。
+    /// </para>
+    /// </summary>
+    public static int[] ConsentProcessIds()
+    {
+        var now = Environment.TickCount64;
+        if (now - _consentCheckedAt < 1000) return _consentPids;
+        _consentCheckedAt = now;
+        try
+        {
+            // 注意不能写 using var list = Process.GetProcessesByName(...)：返回 Process[]，不是 IDisposable
+            var list = System.Diagnostics.Process.GetProcessesByName("consent");
+            var ids = new int[list.Length];
+            for (var i = 0; i < list.Length; i++)
+            {
+                ids[i] = list[i].Id;
+                list[i].Dispose();
+            }
+            _consentPids = ids;
+        }
+        catch { _consentPids = Array.Empty<int>(); }
+        return _consentPids;
+    }
+
     /// <summary>z 序相邻窗口（cmd: 2 = GW_HWNDNEXT，即本窗口正下方那一个）。</summary>
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
