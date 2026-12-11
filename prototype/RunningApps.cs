@@ -88,6 +88,77 @@ internal static class RunningApps
             || path.Contains(@"\Rime\", StringComparison.OrdinalIgnoreCase);
     }
 
+    // ---------------- 不是"应用窗口"的顶层窗（统一入口，所有 EnumWindows 都得过这一关） ----------------
+    //
+    // 12-11 用户反馈：在群发管理（WinForms + WebView2 套壳）里点开"发送给"下拉菜单，
+    // Dock 里立刻多出一个叫 msedgewebview2 的图标，点它直接跳到缩略图、点不开。
+    // 探针实测（.probe-webview-popup）：下拉菜单是 msedgewebview2.exe 进程里的一个顶层窗
+    //   cls=Chrome_WidgetWin_1 title="" owner=<群发管理主窗 hwnd> rect=131x111
+    //   style=0x96000000(WS_POPUP|WS_VISIBLE) ex=0x08200000(WS_EX_NOACTIVATE…)
+    // 也就是说：它是**宿主应用主窗口的 owned popup**，但 exe 路径跟宿主不同，
+    // 于是被当成"另一个应用"成组进 Dock（名字直接取进程名），点它激活的是一扇不可激活的
+    // popup —— 表现就是"跳缩略图、点不开"。
+    //
+    // 两条规则，缺一不可：
+    //   ① 整进程不收 WebView2 浏览器进程：它自己的顶层窗全是宿主网页里的弹出层（<select> 下拉、
+    //      右键菜单、日期选择器、提示气泡），从不是"应用"；宿主应用的窗口在宿主进程里
+    //      （群发管理.exe 的 WinForms 主窗），所以整进程过滤不会把套壳应用本身弄丢。
+    //   ② 任何进程的 owned + NOACTIVATE + WS_POPUP 顶层窗都不算窗口：菜单/下拉/气泡的通用特征。
+    //      真窗口和真对话框不会是 NOACTIVATE（那样用户没法点进去操作），所以不会误伤；
+    //      Electron / Chromium 的应用主窗是普通顶层窗（不 owned、可激活），照旧收。
+
+    /// <summary>WebView2 的浏览器/渲染进程名（不区分大小写比较，不含 .exe）。</summary>
+    private static readonly HashSet<string> WebViewHostProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedgewebview2",
+    };
+
+    /// <summary>这个进程的顶层窗一律不算应用窗口（WebView2 浏览器进程）。</summary>
+    public static bool IsNonAppProcess(string exePath)
+    {
+        if (string.IsNullOrEmpty(exePath)) return false;
+        return WebViewHostProcesses.Contains(Path.GetFileNameWithoutExtension(exePath));
+    }
+
+    /// <summary>
+    /// 被某个窗口 own 的、不可激活的 popup 顶层窗 = 菜单/下拉/气泡，不是应用窗口。
+    /// 见上面 12-11 的实测（WebView2 的 &lt;select&gt; 下拉就是这个形状）。
+    /// </summary>
+    public static bool IsOwnedPopup(IntPtr hwnd)
+    {
+        try
+        {
+            if (Native.GetWindow(hwnd, Native.GW_OWNER) == IntPtr.Zero) return false;
+            var ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+            if ((ex & Native.WS_EX_NOACTIVATE) == 0) return false;
+            var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
+            return (style & Native.WS_POPUP) != 0;
+        }
+        catch
+        {
+            return false;   // 读不到样式就按"真窗口"处理，宁可多留一个条目也不要少东西
+        }
+    }
+
+    /// <summary>
+    /// 统一判定：这扇顶层窗是不是"根本不是应用窗口"（菜单/下拉/气泡 + WebView2 浏览器进程）。
+    /// 所有 EnumWindows 的调用方都要过这一关，否则只修 Dock 会在顶栏/台前调度里留一半同样的 bug。
+    /// </summary>
+    public static bool IsNonAppWindow(IntPtr hwnd, string exePath) =>
+        IsNonAppProcess(exePath) || IsOwnedPopup(hwnd);
+
+    /// <summary>窗口类名（过滤/留痕用；取不到返回 "?"）。</summary>
+    public static string ClassNameOf(IntPtr hwnd)
+    {
+        try
+        {
+            var sb = new StringBuilder(256);
+            Native.GetClassName(hwnd, sb, 256);
+            return sb.ToString();
+        }
+        catch { return "?"; }
+    }
+
     /// <summary>上一次 Enumerate 里有多少窗口因为"不在当前虚拟桌面"被过滤掉（诊断用）。</summary>
     public static int LastDesktopSkipped;
 
@@ -115,6 +186,9 @@ internal static class RunningApps
                     if (string.IsNullOrEmpty(path)) return true;
                     if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
                     if (IsInputMethodProcess(path)) return true;
+                    // 菜单/下拉/气泡、WebView2 浏览器进程：不是应用（见 IsNonAppWindow）
+                    if (IsNonAppProcess(path)) { LogNonAppWindow(h, path, ClassNameOf(h), "webview-host"); return true; }
+                    if (IsOwnedPopup(h)) { LogNonAppWindow(h, path, ClassNameOf(h), "owned-popup"); return true; }
                     if (seen.Add(path)) result.Add(path);
                 }
                 catch
@@ -191,6 +265,10 @@ internal static class RunningApps
                 if (string.IsNullOrEmpty(path)) return true;
                 if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
                 if (IsInputMethodProcess(path)) return true;
+                // 菜单/下拉/气泡 + WebView2 浏览器进程：不是应用窗口，见 IsNonAppWindow 的实测说明。
+                // 放在尺寸/最小化判定之前：最小化的 popup 这类畸形状态也不会漏进 Dock。
+                if (IsNonAppProcess(path)) { LogNonAppWindow(h, path, clsName, "webview-host"); return true; }
+                if (IsOwnedPopup(h)) { LogNonAppWindow(h, path, clsName, "owned-popup"); return true; }
                 // explorer 的窗口按类名白名单收（提示气泡/菜单等 shell 辅助窗不算应用，见 IsShellAppWindow）
                 if (!IsShellAppWindow(path, clsName)) return true;
 
@@ -280,6 +358,32 @@ internal static class RunningApps
         }
     }
 
+    /// <summary>
+    /// 被"不是应用窗口"规则（菜单/下拉/气泡、WebView2 浏览器进程）滤掉的窗口留痕。
+    /// 探针 + 这条日志能直接看出"下拉菜单是不是就在这儿被挡住的"，节流 30 秒/窗口。
+    /// </summary>
+    private static void LogNonAppWindow(IntPtr hwnd, string path, string clsName, string reason)
+    {
+        try
+        {
+            var key = "napp:" + reason + ":" + hwnd.ToInt64();
+            var now = Environment.TickCount64;
+            lock (FilteredLock)
+            {
+                if (FilteredLog.TryGetValue(key, out var at) && now - at < 30_000) return;
+                FilteredLog[key] = now;
+                if (FilteredLog.Count > 200) FilteredLog.Clear();
+            }
+            var size = WindowRectPx(hwnd);
+            var dims = size == null ? "?" : $"{size.Value.Width:0}x{size.Value.Height:0}";
+            RunLog.AppendFly($"apps: skip {reason} exe={Path.GetFileName(path)} cls={clsName} size={dims} hwnd={hwnd.ToInt64()}");
+        }
+        catch
+        {
+            // 留痕失败不影响枚举
+        }
+    }
+
     private static readonly Dictionary<string, long> FilteredLog = new();
     private static readonly object FilteredLock = new();
 
@@ -316,6 +420,8 @@ internal static class RunningApps
                     if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
                         clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
                     if (IsInputMethodProcess(path)) return true;
+                    // 菜单/下拉/气泡、WebView2 浏览器进程：不是应用窗口（见 IsNonAppWindow）
+                    if (IsNonAppProcess(path) || IsOwnedPopup(h)) return true;
                     // explorer 只认真文件窗口（白名单见 IsShellAppWindow），提示气泡/菜单窗不算
                     if (!IsShellAppWindow(path, clsName)) return true;
 

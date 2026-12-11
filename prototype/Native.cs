@@ -350,6 +350,9 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
 
+    /// <summary>GetWindow 的 cmd：拥有者窗口（菜单/下拉这类 popup 靠它挂到宿主窗口上）。</summary>
+    public const uint GW_OWNER = 4;
+
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 

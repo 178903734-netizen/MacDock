@@ -1514,6 +1514,9 @@ internal sealed class StageManager : IDisposable
                 if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
                 Native.GetWindowThreadProcessId(h, out var pid);
                 if (pid == 0 || pid == self) return true;          // 自己的图层 / Dock / 顶栏不算
+                // 菜单/下拉（owned popup，如 WebView2 的 <select> 下拉）不是"界面压在列上"：
+                // 它一关就没，按它避让会让整列跟着闪一下（统一规则见 RunningApps.IsOwnedPopup）
+                if (RunningApps.IsOwnedPopup(h)) return true;
                 var ex = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
                 if ((ex & Native.WS_EX_TOOLWINDOW) != 0) return true;
                 var cls = new System.Text.StringBuilder(64);
@@ -1654,6 +1657,9 @@ internal sealed class StageManager : IDisposable
         if (w.Minimized) return false;
         try
         {
+            // 菜单/下拉这类 owned popup（WebView2 的 <select> 下拉就是一个）也不能上台：
+            // 激活它屏幕上什么都不会变，用户看到的是"点了根本没反应"。统一规则见 RunningApps.IsOwnedPopup。
+            if (RunningApps.IsNonAppWindow(w.Hwnd, w.ExePath)) return true;
             // 窄或矮的窗口一律不接管（悬浮球/状态条/细长悬浮侧条）。有标题也拦：
             // 细长侧条通常带标题（实测 84x536 的 "Dock"），只看"无标题"会漏过去。
             var size = RunningApps.WindowRectPx(w.Hwnd);
@@ -3433,10 +3439,13 @@ internal sealed class StageManager : IDisposable
             DisableTransitions(w.Hwnd);
             Native.ShowWindow(w.Hwnd, Native.SW_RESTORE);
         }
+        // 只挪位置，尺寸一个字都不碰（SWP_NOSIZE）：SizePx 来自 VisibleRectPx 的可见边界，
+        // 与 GetWindowRect 差一圈边框/阴影，带着尺寸搬会让窗口每次台前调度开合都缩一点
+        // （2026-12-11 用户反馈：有些窗口经常被缩成很小）。
         Native.SetWindowPos(w.Hwnd, IntPtr.Zero,
             (int)(v.Right + 60), (int)w.RectPx.Top,
-            (int)w.SizePx.Width, (int)w.SizePx.Height,
-            0x0004 | 0x0010);           // SWP_NOZORDER | SWP_NOACTIVATE
+            0, 0,
+            0x0001 | 0x0004 | 0x0010);   // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
         // 回读确认真挪走了：提权窗口会被 UIPI 静默丢弃，某些自绘/全屏窗口也不接受移动。
         // 以前不看结果就标 Parked=true —— 之后交接以为它已经在屏幕外，实际用户屏幕上它还杵在原地，
         // 表现就是"窗口不该在的时候还在 / 该出现的时候什么都没有"。

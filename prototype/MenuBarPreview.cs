@@ -507,6 +507,11 @@ internal sealed class MenuBarWindow : Window
             if (exe.Length == 0) exe = Native.GetProcessPath((uint)pid) ?? "";
             if (name.Length == 0 && exe.Length > 0) name = System.IO.Path.GetFileNameWithoutExtension(exe);
             if (name.Length > 0 && skip.Contains(name)) return true;
+            // 菜单/下拉/气泡这类 owned popup、WebView2 浏览器进程都不是"应用"（实测见
+            // RunningApps.IsNonAppWindow）：否则顶栏后台应用面板里也能看到 msedgewebview2。
+            if ((name.Length > 0 && RunningApps.IsNonAppProcess(name + ".exe")) ||
+                (exe.Length > 0 && RunningApps.IsNonAppProcess(exe)) ||
+                RunningApps.IsOwnedPopup(h)) return true;
 
             // 去重键：有 exe 按 exe（同一程序多个窗口只留一个）；连 exe 都读不到（系统保护进程）就按
             // 进程去重 —— 不能都落到空字符串上，否则几个读不到 exe 的提权窗口会互相顶掉只剩一个。
@@ -2853,6 +2858,8 @@ internal sealed class MenuBarWindow : Window
         Native.EnumWindows((h, _) =>
         {
             if (!Native.IsWindowVisible(h)) return true;
+            // 菜单/下拉这个 owned popup 也可能带着应用名当标题，点它激活不了 → 直接跳过
+            if (RunningApps.IsOwnedPopup(h)) return true;
             var len = Native.GetWindowTextLength(h);
             if (len <= 0) return true;
             var sb = new StringBuilder(len + 1);
@@ -4116,6 +4123,8 @@ internal sealed class MenuBarWindow : Window
         Native.EnumWindows((h, _) =>
         {
             if (!Native.IsWindowVisible(h) || Native.GetWindowTextLength(h) == 0) return true;
+            // 同进程的菜单/下拉（owned popup）不是"第二个窗口"，别让它混进右键切换列表
+            if (RunningApps.IsOwnedPopup(h)) return true;
             Native.GetWindowThreadProcessId(h, out var p);
             if (p == pid) list.Add(h);
             return true;
@@ -5297,7 +5306,9 @@ internal sealed class MenuBarWindow : Window
             Native.GetWindowThreadProcessId(h, out var pid);
             if (pid == selfPid) return true;
             if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
-            // 别的虚拟桌面 / 被系统隐藏的窗口 IsWindowVisible 仍是 true，但用户看不见，不能算
+            // 菜单/下拉这类 owned popup 不算"应用界面压在顶栏上"：它一关就没了，
+            // 按它避让会让顶栏跟着一闪（统一规则见 RunningApps.IsOwnedPopup）
+            if (RunningApps.IsOwnedPopup(h)) return true;
             if (Native.DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
                 return true;
             var cls = new StringBuilder(64);
