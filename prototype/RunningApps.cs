@@ -505,6 +505,7 @@ internal static class RunningApps
             var vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
             var self = Environment.ProcessPath;
             var targets = new List<(IntPtr H, Rect R, string Proc)>();
+            var elevated = new List<(IntPtr H, Rect R, string Proc)>();
 
             Native.EnumWindows((h, _) =>
             {
@@ -532,7 +533,13 @@ internal static class RunningApps
                                   rr.Left >= vx + vw - 8 || rr.Top >= vy + vh - 8;
                     // 抵达区（-32000 的最小化停靠区）另算：那是系统行为，不 rescue
                     if (outside && !IsParkedRect(rr))
-                        targets.Add((h, rr, proc));
+                    {
+                        // 提权窗口（管理员终端 / 提权安装器）：UIPI 会把 SetWindowPos 静默丢弃，搬也是白搬。
+                        // 以前这里照搬、照记 "rescue: moved"，日志里看着救回来了，屏幕上其实一直在屏外 —— 记成遗弃清单，
+                        // 交给用户从系统任务栏点开（那条通道不受 UIPI 限制）。
+                        if (Native.IsWindowHigherIntegrity(h)) elevated.Add((h, rr, proc));
+                        else targets.Add((h, rr, proc));
+                    }
                 }
                 catch { /* 单个窗口失败不影响扫描 */ }
                 return true;
@@ -547,6 +554,18 @@ internal static class RunningApps
                     var y = vy + 160 + (i % 6) * 70;
                     Native.SetWindowPos(h, IntPtr.Zero, x, y, (int)r.Width, (int)r.Height,
                         0x0004 | 0x0010);          // SWP_NOZORDER | SWP_NOACTIVATE
+                    // 搬完必须回读一次：窗口不接受这次移动时（无响应、自绘全屏、被别的规则锁住），
+                    // 不校验就会打出 "rescue: moved" 骗人，用户那边窗口其实还停在屏幕外。
+                    var after = WindowRectPx(h);
+                    if (after == null || IsParkedRect(after.Value) ||
+                        after.Value.Right <= vx + 8 || after.Value.Left >= vx + vw - 8 ||
+                        after.Value.Bottom <= vy + 8 || after.Value.Top >= vy + vh - 8)
+                    {
+                        RunLog.AppendFly($"rescue: move failed {proc} hwnd={h} at " +
+                                         $"{(after == null ? "?" : $"{RunLog.F(after.Value.Left)},{RunLog.F(after.Value.Top)}")}（仍未回到屏幕上）");
+                        i++;
+                        continue;
+                    }
                     RememberVisibleRect(h, new Rect(x, y, r.Width, r.Height));
                     RunLog.AppendFly($"rescue: moved {proc} hwnd={h} from {RunLog.F(r.Left)},{RunLog.F(r.Top)} to {x},{y}");
                     moved++;
@@ -554,6 +573,9 @@ internal static class RunningApps
                 catch { /* 搬不动就算了，别影响其它 */ }
                 i++;
             }
+            foreach (var (h, r, proc) in elevated)
+                RunLog.AppendFly($"rescue: skip elevated {proc} hwnd={h} at {RunLog.F(r.Left)},{RunLog.F(r.Top)}" +
+                                 "（UIPI 搬不动，需从系统任务栏点开）");
             if (moved > 0) RunLog.AppendFly($"rescue: total {moved} orphan window(s) brought back");
         }
         catch (Exception ex)

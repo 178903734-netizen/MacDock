@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-11b（台前调度不再接管「看不见」的窗口：安装包点开只剩一张卡片）
+
+### 修复：点 Dock 图标后窗口不出现，屏幕上一片空白只剩卡片
+安装包这类两段式程序（NSIS 壳，`asInvoker` 起窗口、之后自己 UAC 重启）在解压阶段窗口是**隐藏**的，
+台前调度把"这个 exe 的 1 个窗口"当正常窗口接管并切过去 —— 屏幕上什么都不会出现；同一段时间
+Dock/顶栏按 `IsWindowVisible` 采集，也拿不到图标。表现就是"点了没反应、界面根本看不到、只剩下一个卡片"。
+- `StageManager.TryHandleDockClick`：组里没有**能看到的窗口**时交回 Dock（新增 `IsOnScreen`：进程还活着、
+  `IsWindowVisible`、非最小化、未被 DWM 遮蔽、矩形落在虚拟屏内），日志新增 `onScreen=N` 便于下次核对。
+- `StageManager.Park`：搬完**回读矩形**确认真的挪到屏幕外；搬不动（提权窗口被 UIPI 丢弃、自绘/全屏窗拒绝移动）
+  就不再标 `Parked=true`，每个窗口记一次 `stage: park failed …（窗口没挪走，按未停靠处理）`。
+  以前不看结果就记账，之后交接以为它已经在屏幕外，用户屏幕上却还杵在原地。
+- `RunningApps.RescueOffscreenWindows`：提权窗口不再假装搬回来（`rescue: skip elevated …`，交回系统任务栏那条
+  不受 UIPI 限制的通道）；普通窗口搬完回读校验，失败记 `rescue: move failed …` 且不计入 moved。
+- 依据（12-11 fly.log）：`12:00:42 stage: dock click '…赚客吧-1.0.7-安装版-Setup.exe' -> group 12 wins=1 … iconic=0`
+  之后没有任何 restore；`12:20:16 stage: drop hidden window hwnd=3804782 exe=UJem2…Setup.exe`，同一窗口
+  `12:20:33` 才变可见（503x362，标题「赚客吧 安装」）；`12:01:09 rescue: total 9 orphan window(s) brought back`
+  —— 有 9 个窗口被停在屏幕外 x=3900。
+
 ## 2026-12-11a（顶栏后台应用：UAC 提权窗口也能看见、能切换）
 
 ### 修复：安装向导等提权窗口在顶栏「后台应用」里消失

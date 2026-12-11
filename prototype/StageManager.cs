@@ -122,6 +122,8 @@ internal sealed class StageManager : IDisposable
     private const long ClosedWinGraceMs = 1500;
     /// <summary>AdoptWindow 记下的"还原动画出发点"（按 hwnd 记账，DiscoverAsync 建 Win 时取走）。</summary>
     private readonly Dictionary<IntPtr, WRect> _adoptFrom = new();
+    /// <summary>搬不动（UIPI 丢弃 / 窗口不接受移动）的窗口只记一次日志，别每次交接都刷。</summary>
+    private readonly HashSet<IntPtr> _parkFailLogged = new();
     private int _nextGroupId = 1;
     private int _nextTex = 1000;
     private int _nextQuadId = 1;
@@ -1541,9 +1543,20 @@ internal sealed class StageManager : IDisposable
         }
         if (g != null && g.Wins.Count > 0)
         {
+            // 组里全是"看不见"的窗口（被 DWM 遮蔽 / 停在屏幕外 / 隐藏了）时不能接管：
+            // 切过去屏幕上什么都不会出现，用户看到的就是"点了没反应，只剩一张卡片"。
+            // 12-11 实测：安装包这类窗口在解压阶段是隐藏的（stage: drop hidden window），
+            // 点 Dock 图标时组里恰好只有这一扇，接管过去屏幕上就是空的。
+            var onScreen = g.Wins.Count(w => IsOnScreen(w.Hwnd));
+            if (onScreen == 0)
+            {
+                RunLog.AppendFly($"stage: dock click '{exePath}' -> group {g.Id} has no on-screen window " +
+                                 $"(wins={g.Wins.Count}), hand back to dock");
+                return false;
+            }
             // 12-06l 诊断日志：认领了但要防"组里全是睡着的窗口"被静默吞掉（见 ActivateTop）
             RunLog.AppendFly($"stage: dock click '{exePath}' -> group {g.Id} wins={g.Wins.Count} " +
-                             $"busy={_busy} mode={_mode} iconic={g.Wins.Count(x => Native.IsIconic(x.Hwnd))}");
+                             $"onScreen={onScreen} busy={_busy} mode={_mode} iconic={g.Wins.Count(x => Native.IsIconic(x.Hwnd))}");
             if (_busy || _mode != Mode.Idle) { _pendingGroupId = g.Id; return true; }
             _ = SwitchToGroupAsync(g.Id);
             return true;
@@ -1588,6 +1601,23 @@ internal sealed class StageManager : IDisposable
                          $"rejected={found.Count - onDock.Count - others.Count}");
         AdoptWindow(target.Hwnd);
         return true;
+    }
+
+    /// <summary>
+    /// 窗口此刻是否真的能在屏幕上看到：还活着、没最小化、没被 DWM 遮蔽（别的桌面/UWP 挂起），
+    /// 并且矩形落在虚拟屏内。台前调度接管/切组前必须过这一关 —— 接管一扇看不见的窗口，
+    /// 用户看到的就是"点了没反应，只剩一张卡片"。
+    /// </summary>
+    private static bool IsOnScreen(IntPtr hwnd)
+    {
+        try
+        {
+            if (!Native.IsWindow(hwnd) || !Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+            if (VirtualDesktop.IsCloaked(hwnd)) return false;
+            var r = RunningApps.VisibleRectPx(hwnd);
+            return r != null && RunningApps.IsUsableRect(r.Value);
+        }
+        catch { return false; }
     }
 
     /// <summary>
@@ -3369,6 +3399,17 @@ internal sealed class StageManager : IDisposable
             (int)(v.Right + 60), (int)w.RectPx.Top,
             (int)w.SizePx.Width, (int)w.SizePx.Height,
             0x0004 | 0x0010);           // SWP_NOZORDER | SWP_NOACTIVATE
+        // 回读确认真挪走了：提权窗口会被 UIPI 静默丢弃，某些自绘/全屏窗口也不接受移动。
+        // 以前不看结果就标 Parked=true —— 之后交接以为它已经在屏幕外，实际用户屏幕上它还杵在原地，
+        // 表现就是"窗口不该在的时候还在 / 该出现的时候什么都没有"。
+        var after = RunningApps.WindowRectPx(w.Hwnd);
+        if (after == null || Math.Abs(after.Value.Left - (v.Right + 60)) > 8)
+        {
+            if (_parkFailLogged.Add(w.Hwnd))
+                RunLog.AppendFly($"stage: park failed hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)} " +
+                                 $"elevated={Native.IsWindowHigherIntegrity(w.Hwnd)}（窗口没挪走，按未停靠处理）");
+            return;
+        }
         w.Parked = true;
         w.MovedByUs = true;
     }
