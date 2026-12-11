@@ -915,8 +915,12 @@ float4 PSMain(VSOut i) : SV_Target
         List<(int, WRect)>? closes = null;
         foreach (var rt in _rts.Values)
         {
-            if (!rt.HitTest || rt.Above || rt.Alpha <= 0.01) continue;
-            (list ??= new List<(int, WRect)>()).Add((rt.Id, DisplayRect(rt)));
+            // 命中只用卡片本体：DisplayRect 含悬停展开（Expand）和推挤位移，鼠标离开后
+            // Expand 回落的这段时间里命中区仍比看得见的卡片大，会挡住旁边的窗口
+            // （12-11 用户反馈：台前调度开着时，浏览器返回按钮点不动）。
+            // 淡出中的卡片同样不挡：Alpha 掉到 0.35 以下就视为"看不见"。
+            if (!rt.HitTest || rt.Above || rt.Alpha <= 0.35) continue;
+            (list ??= new List<(int, WRect)>()).Add((rt.Id, new WRect(rt.X, rt.Y, rt.W, rt.H)));
             // ✕ 淡入过半才可点：鼠标扫过角落那一下不该把窗口关掉
             if (rt.CloseTexKey == 0 || rt.CloseAlpha < 0.55 || rt.ClosePx < 6) continue;
             var b = rt.ClosePx;

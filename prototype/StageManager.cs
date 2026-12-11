@@ -1969,6 +1969,13 @@ internal sealed class StageManager : IDisposable
         if (_closedWins.ContainsKey(a.Hwnd)) return null;            // 用户点了 ✕，应用还没真销毁窗口
         if (a.Minimized) return null;
         if (Native.IsWindowHigherIntegrity(a.Hwnd)) return null;    // 提权窗口不接管（也搬不动）
+        // 安装程序不接管：NSIS 安装器在提权前后会反复隐藏/重建自己的窗口，
+        // 接管后缩略图是空白卡片、点击只能闪一下（12-11 用户实测：装包时缩略图出现又消失、UAC 不弹）。
+        // 判据用 exe 名：setup / install —— 安装包几乎都这么命名。
+        var exeName = System.IO.Path.GetFileNameWithoutExtension(a.ExePath) ?? "";
+        if (exeName.Contains("setup", StringComparison.OrdinalIgnoreCase) ||
+            exeName.Contains("install", StringComparison.OrdinalIgnoreCase))
+            return null;
         // 别的桌面上没有被 cloak 的窗口（自绘/透明工具窗等）不能混进当前桌面
         if (filterForeignDesktop && targetDesk != Guid.Empty &&
             VirtualDesktop.TryGetWindowDesktopId(a.Hwnd, out var wDesk) && wDesk != targetDesk)
