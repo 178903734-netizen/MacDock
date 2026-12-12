@@ -157,7 +157,76 @@ internal static class RunningApps
     /// 所有 EnumWindows 的调用方都要过这一关，否则只修 Dock 会在顶栏/台前调度里留一半同样的 bug。
     /// </summary>
     public static bool IsNonAppWindow(IntPtr hwnd, string exePath) =>
-        IsNonAppProcess(exePath) || IsOwnedPopup(hwnd);
+        IsNonAppProcess(exePath) || IsOwnedPopup(hwnd) || IsOverlayWindow(hwnd);
+
+    /// <summary>
+    /// 浮层/HUD 判定：贴着屏幕显示的小界面（听写浮窗、录屏浮条、屏显 OSD、截图取景框），
+    /// 它不是一个"可以切过去用的应用界面"，台前调度接管它只会得到一张黑卡、还可能把它挪出屏幕。
+    /// <para>
+    /// 实测依据（12-12）：VoiceDock（Electron）的听写浮窗 hwnd=0x80D28，364x190、
+    /// <c>ex=0x08000008 [TOPMOST|NOACTIVATE]</c>、owner=0、标题"声舟 · 即时听写"。
+    /// 它过了旧判据的全部关卡：有标题（所以"无标题才算辅助窗"挡不住）、
+    /// 364x190（所以"宽<200 或高<120"挡不住）、owner=0（所以 IsOwnedPopup 挡不住），
+    /// 于是被当正式应用接管 —— 抓图拿到全黑（mean=5.7 white=0.0%），缩略图列里多一张点不开的卡。
+    /// </para>
+    /// <para>
+    /// 判据顺序（从强到弱，顺序本身是判据的一部分）：
+    /// <list type="number">
+    /// <item><c>WS_EX_APPWINDOW</c> 最优先 —— 应用明确要求"我要出现在任务栏"，即使有 owner 也成立。
+    /// 把它排在 owner 后面会把这类真应用误判成弹窗。</item>
+    /// <item>有 owner 且 owner 可见、同 exe —— 真对话框（"另存为"/"查找"），跟着父窗走。
+    /// 要求 owner 可见：老 Delphi 程序的主窗体常挂在一个隐藏的 owner 窗口下，
+    /// 只看"有 owner"会把整个主界面丢掉。</item>
+    /// <item><c>WS_EX_NOACTIVATE</c> 且无 <c>WS_EX_APPWINDOW</c> —— 点了不抢焦点的窗。
+    /// 它仍能用鼠标交互，算不上"绝对不可用"，但当不了"你正在用的那个界面"，所以不占舞台。</item>
+    /// </list>
+    /// </para>
+    /// <para>
+    /// 刻意**不**把 <c>WS_EX_TOOLWINDOW</c> 当判据：RunningApps.EnumerateCore 的注释记着
+    /// Mini-Code Pro 的主窗曾带这个标记（1295x729），硬排会把它从 Dock 和台前调度里一起丢掉。
+    /// 工具窗的过滤继续由既有的"无标题"和尺寸规则负责，这里不重复也不加码。
+    /// </para>
+    /// <para>
+    /// 兜底局限（已知，不指望它 100% 覆盖）：只设了 <c>skipTaskbar</c> 又能被激活的浮窗，
+    /// 样式里不留任何痕迹，这套规则拦不住 —— 那类窗口靠"抓图全空不成卡"和用户排除名单兜底。
+    /// </para>
+    /// </summary>
+    public static bool IsOverlayWindow(IntPtr hwnd)
+    {
+        try
+        {
+            var ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+            // ① 应用自己声明了"我是正式应用窗口" —— 压过下面所有判据
+            if ((ex & Native.WS_EX_APPWINDOW) != 0) return false;
+
+            // ② 真对话框：owner 可见、且和自己是同一个 exe（跨进程 owner 基本只出现在宿主/插件场景）
+            var owner = Native.GetWindow(hwnd, Native.GW_OWNER);
+            if (owner != IntPtr.Zero && owner != hwnd &&
+                Native.IsWindowVisible(owner) && SameProcess(hwnd, owner))
+                return true;
+
+            // ③ 不可激活窗：贴在屏幕上的 HUD/浮条（VoiceDock 的听写浮窗就是这条命中的）
+            if ((ex & Native.WS_EX_NOACTIVATE) != 0) return true;
+
+            return false;
+        }
+        catch
+        {
+            return false;   // 读不到样式按"真窗口"处理：宁可多留一个条目，也不要少东西
+        }
+    }
+
+    /// <summary>两扇窗口是否属于同一个进程（拿不到时按"不是"处理，让调用方走保守分支）。</summary>
+    private static bool SameProcess(IntPtr a, IntPtr b)
+    {
+        try
+        {
+            Native.GetWindowThreadProcessId(a, out var pa);
+            Native.GetWindowThreadProcessId(b, out var pb);
+            return pa != 0 && pa == pb;
+        }
+        catch { return false; }
+    }
 
     /// <summary>窗口类名（过滤/留痕用；取不到返回 "?"）。</summary>
     public static string ClassNameOf(IntPtr hwnd)
@@ -201,6 +270,7 @@ internal static class RunningApps
                     // 菜单/下拉/气泡、WebView2 浏览器进程：不是应用（见 IsNonAppWindow）
                     if (IsNonAppProcess(path)) { LogNonAppWindow(h, path, ClassNameOf(h), "webview-host"); return true; }
                     if (IsOwnedPopup(h)) { LogNonAppWindow(h, path, ClassNameOf(h), "owned-popup"); return true; }
+                    if (IsOverlayWindow(h)) { LogNonAppWindow(h, path, ClassNameOf(h), "overlay-hud"); return true; }
                     if (seen.Add(path)) result.Add(path);
                 }
                 catch
@@ -281,6 +351,9 @@ internal static class RunningApps
                 // 放在尺寸/最小化判定之前：最小化的 popup 这类畸形状态也不会漏进 Dock。
                 if (IsNonAppProcess(path)) { LogNonAppWindow(h, path, clsName, "webview-host"); return true; }
                 if (IsOwnedPopup(h)) { LogNonAppWindow(h, path, clsName, "owned-popup"); return true; }
+                // 浮层/HUD（听写浮窗、录屏浮条、屏显 OSD）：不是"可以切过去用的应用界面"。
+                // 放在尺寸判定之前 —— 判据靠样式而不是尺寸，364x190 这种"够大"的 HUD 也拦得住。
+                if (IsOverlayWindow(h)) { LogNonAppWindow(h, path, clsName, "overlay-hud"); return true; }
                 // explorer 的窗口按类名白名单收（提示气泡/菜单等 shell 辅助窗不算应用，见 IsShellAppWindow）
                 if (!IsShellAppWindow(path, clsName)) return true;
 
@@ -442,8 +515,8 @@ internal static class RunningApps
                     if (clsName.Contains("IME", StringComparison.OrdinalIgnoreCase) ||
                         clsName.Contains("InputMethod", StringComparison.OrdinalIgnoreCase)) return true;
                     if (IsInputMethodProcess(path)) return true;
-                    // 菜单/下拉/气泡、WebView2 浏览器进程：不是应用窗口（见 IsNonAppWindow）
-                    if (IsNonAppProcess(path) || IsOwnedPopup(h)) return true;
+                    // 菜单/下拉/气泡、WebView2 浏览器进程、浮层 HUD：不是应用窗口（见 IsNonAppWindow）
+                    if (IsNonAppProcess(path) || IsOwnedPopup(h) || IsOverlayWindow(h)) return true;
                     // explorer 只认真文件窗口（白名单见 IsShellAppWindow），提示气泡/菜单窗不算
                     if (!IsShellAppWindow(path, clsName)) return true;
 

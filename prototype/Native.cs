@@ -10,6 +10,16 @@ internal static class Native
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
+    /// <summary>
+    /// 即使有 owner 也要出现在任务栏/Alt+Tab。它盖过 owner 的"从属"语义，
+    /// 所以判"这扇窗算不算应用界面"时必须排在 owner 之前 —— 顺序错了会把真应用当成弹窗丢掉。
+    /// </summary>
+    public const int WS_EX_APPWINDOW = 0x00040000;
+    /// <summary>
+    /// 置顶窗（听写 HUD、录屏浮条这类）。台前调度绝不能把它挪到屏幕外：
+    /// 它本来就是"贴着屏幕给用户看"的，挪走等于让它凭空消失。
+    /// </summary>
+    public const int WS_EX_TOPMOST = 0x00000008;
     /// <summary>点它不会抢焦点：窗口预览卡片靠它做到"点卡片 = 直接激活目标窗口"。</summary>
     public const int WS_EX_NOACTIVATE = 0x08000000;
 

@@ -2280,13 +2280,25 @@ internal sealed class StageManager : IDisposable
                 {
                     try
                     {
-                        if (w.TexKey == 0) w.TexKey = _nextTex++;
                         var (mean, sd, white) = ShotStats(shot);
                         // 屏幕外的窗口有时只被 DWM 合成出一张白底（微信这类自绘边框窗口实测 stdev 9.1 / 白 99.8%），
                         // 拿它顶掉卡片原来那张有内容的图，就是"缩略图先有内容、约 1 秒后变白"。保留旧纹理。
                         var blank = w.Parked && (sd < 15 || white > 99);
-                        DiagCapture(w, shot, hiRes, tag, mean, sd, white, blank ? " BLANK-KEEP-OLD" : "");
-                        if (blank) continue;
+                        // 全空/纯色的图：多半是抓不到内容的窗口（浮层、透明窗、防截屏窗）—— 但**不能只靠它**做判据。
+                        // 实测反例：哔哩哔哩播放器的黑色界面 mean=3.1 stdev=13.4 white=0.0%，
+                        // 和 VoiceDock 听写浮窗（mean=2.5 stdev=8.6 white=0.0%）几乎分不开。
+                        // 深色主题的真实界面和纯色空图在亮度统计上就是重叠的，按图猜必然误杀真窗口。
+                        // 所以这里只处理"已知该拦"的窗口：命中浮层判据、或本来就没抓到过纹理的。
+                        // 普通窗口抓出黑图时保持原行为（照常上传），交给浮层判据去识别。
+                        var knownOverlay = RunningApps.IsOverlayWindow(w.Hwnd);
+                        var empty = knownOverlay && mean < 20 && white < 1;
+                        DiagCapture(w, shot, hiRes, tag, mean, sd, white,
+                            blank ? " BLANK-KEEP-OLD" : empty ? " OVERLAY-NO-CARD" : "");
+                        // 关键：空图不分配 TexKey。TexKey 仍是 0 的话，DiscoverAsync 会把它归进
+                        // "抓不到图的窗口不接管"那一批直接丢掉 —— 连卡片都不会建。
+                        // 若先分配再跳过上传，卡片会建出来但没有纹理，仍然是一张黑卡。
+                        if (blank || empty) continue;
+                        if (w.TexKey == 0) w.TexKey = _nextTex++;
                         layer.UploadTexture(w.TexKey, shot);
                     }
                     catch { /* 单张上传失败：这张卡没纹理，不影响其它 */ }
@@ -3608,6 +3620,16 @@ internal sealed class StageManager : IDisposable
                 RunLog.AppendFly($"stage: skip transient popup hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}（过渡提示小窗不搬）");
             return;
         }
+        // 置顶/不可激活的浮层（听写 HUD、录屏浮条、屏显）一律不搬。
+        // 它们是"贴着屏幕给用户看"的，搬走等于让它凭空消失；而且它们本来就不该进卡片列，
+        // 走到这里说明前面的浮层过滤漏了（新软件、判据没覆盖到），这里兜住最后一关 ——
+        // 宁可让它在屏幕上多待一会儿，也不要挪到屏幕外让用户找不回来。
+        if (IsPinnedOverlay(w.Hwnd))
+        {
+            if (_parkFailLogged.Add(w.Hwnd))
+                RunLog.AppendFly($"stage: skip pinned overlay hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}（置顶/不可激活浮层不搬）");
+            return;
+        }
         var v = _layout.Virtual;
         if (Native.IsZoomed(w.Hwnd))
         {
@@ -4052,6 +4074,24 @@ internal sealed class StageManager : IDisposable
             if (!Native.GetWindowRect(hwnd, out var r)) return false;
             // 半透明提示窗都做得很小；正常应用窗口（哪怕带 layered）不会小于这个尺寸
             return r.Width <= 640 && r.Height <= 300;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 置顶或不可激活的浮层：台前调度绝不能搬它。
+    /// <para>
+    /// 和 <see cref="IsTransientPopup"/> 的区别：那个看"半透明 + 小"（安装器的过渡提示框），
+    /// 这个看"置顶 / 点了不抢焦点"（听写 HUD、录屏浮条）。两者都是从"这扇窗口能不能被搬"出发，
+    /// 而不是从"它算不算应用"出发 —— 判断错了顶多是它多留在屏幕上，用户还能自己关掉。
+    /// </para>
+    /// </summary>
+    private static bool IsPinnedOverlay(IntPtr hwnd)
+    {
+        try
+        {
+            var ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+            return (ex & Native.WS_EX_TOPMOST) != 0 || (ex & Native.WS_EX_NOACTIVATE) != 0;
         }
         catch { return false; }
     }

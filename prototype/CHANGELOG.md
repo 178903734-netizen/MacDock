@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-12（浮层/HUD 不再被台前调度当成应用界面）
+
+### 修复：听写浮窗在台前调度里变成一张点不开的黑卡
+用户反馈：用 VoiceDock（Electron，双击文本框即时听写）时，识别浮窗被台前调度当成一个
+独立应用界面缩进缩略图列，它应该跟主界面算同一个应用。
+
+**实测的窗口身份**（`hwnd=0x80D28`，由 `main.cjs:198` 的 `makeDock()` 创建）：
+```
+cls=Chrome_WidgetWin_1  size=364x190  owner=0x0
+ex=0x08000008 [TOPMOST|NOACTIVATE]  title='声舟 · 即时听写'
+```
+它漏过旧判据的三道关卡：有标题（所以"无标题才算辅助窗"拦不住）、364x190
+（"宽<200 或高<120"拦不住）、owner=0（`IsOwnedPopup` 拦不住）。
+被接管后抓图是全黑（`mean=5.7` / `white=0.0%`），于是缩略图列里多一张点不开的黑卡。
+
+**改动**：
+- `RunningApps.IsOverlayWindow`（新增）：按 Windows shell 判定任务栏按钮的同一套语义识别浮层，
+  判据顺序即判据本身 —— ① `WS_EX_APPWINDOW` 最优先（它压过 owner，排后面会把真应用误判成弹窗）；
+  ② owner 可见且同进程 = 真对话框；③ `WS_EX_NOACTIVATE` = 贴着屏幕的 HUD。
+  刻意**不**拿 `WS_EX_TOOLWINDOW` 当判据：Mini-Code Pro 主窗曾带这个标记，硬排会把它一起丢掉。
+- `RunningApps.EnumerateCore` / `AllWindowExes` / `FindWindowsByExe`：三处枚举都接上该判据
+  （真正的接管路径是 `Enumerate` → `TryAdoptDiscoveredWin`，只改 `LooksLikeHelper` 修不了这个 bug）。
+- `StageManager.Park`：`TOPMOST` 或 `NOACTIVATE` 的浮层一律不搬 —— 挪到屏幕外等于让它凭空消失。
+  这是对"判据没覆盖到的新软件"的兜底。
+- `CaptureAsync`：命中浮层且抓图全空时**不分配 TexKey**，让 `DiscoverAsync` 按
+  "抓不到图的窗口不接管"直接丢掉，连卡片都不建。
+  注意不能用"图太黑"当通用判据：哔哩哔哩播放器实测 `mean=3.1 stdev=13.4 white=0.0%`，
+  和浮窗（`mean=2.5 stdev=8.6 white=0.0%`）分不开，按图猜必然误杀深色主题应用。
+- 日志：浮层会在 fly.log 留 `apps: skip overlay-hud exe=… cls=… size=…`，一眼看出判在哪条。
+
+### 验证
+- `probe/OverlayRuleTest.cs`（新增）：6 项判据回归测试，含"APPWINDOW + 有 owner 必须算应用"
+  这个顺序问题的核心回归点，当前 6/6 通过。
+- `probe/RuleProbe.cs`：把判据跑遍本机全部可见顶层窗口，确认无误伤真实第三方应用窗口
+  （只有 MacDock 自己的舞台层、自己的 WPF 宿主窗、Progman 命中，三者都已被既有规则排除）。
+- 编译：`dotnet build -c Release` 0 错误。
+- **运行时实测**（重启新版本后，VoiceDock 浮窗处于可见状态时）：
+  ```
+  22:12:24.520 apps: skip overlay-hud exe=VoiceDock.exe cls=Chrome_WidgetWin_1 size=637x333 hwnd=527656
+  ```
+  hwnd=527656 即 0x80D28 那扇听写浮窗 —— 被新判据拦住。同一 hwnd 在新实例日志里
+  **没有任何** `diag-capture` / `close card` / `park` 记录，即不再抓图、不再建卡、不再被挪走。
+- 非回归：VoiceDock 主窗（hwnd=3408278）仍照常接管（`inStack=True`、正常参与舞台分配）。
+  其抓图 `white=99.9%` 的白底现象在改动前的日志里就存在（旧记录 `white=99.5% stdev=8.2`），
+  与本次改动无关。
+
 ## 2026-12-11d（提权期间台前调度完全让位；不搬过渡小窗）
 
 ### 修复：台前调度模式下装包，UAC 提示不出现
