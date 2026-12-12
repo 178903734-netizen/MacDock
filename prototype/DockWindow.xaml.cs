@@ -183,8 +183,12 @@ public partial class DockWindow : Window
     private sealed class DockEntry
     {
         public string Name = "";
+        /// <summary>应用身份：普通应用 = 进程 exe；python 脚本应用 = 脚本文件的绝对路径（见 RunningApps.AppWindow）。</summary>
         public string? ExePath;
         public string? LaunchTarget;
+        /// <summary>启动参数。只有 python 脚本应用才有：它的 LaunchTarget 是解释器，脚本在参数里。</summary>
+        public string? LaunchArgs;
+        public string? WorkDir;                     // 脚本应用启动时的工作目录
         public ImageSource? Icon;
         public List<AppWindow> Windows = new();
         public bool Dynamic;
@@ -197,6 +201,12 @@ public partial class DockWindow : Window
         /// <summary>"第一次没看到窗口"的时刻（ms，0=当前看得到）：按时间判退出，不按刷新次数。</summary>
         public long MissingSinceMs;
         public bool Running => Windows.Count > 0;
+        /// <summary>python 脚本应用：按脚本文件认（ExePath 不是 exe），启动、退出都要单独处理，见 ScriptHost。</summary>
+        public bool IsScriptApp => !string.IsNullOrEmpty(LaunchArgs);
+        /// <summary>进程真正的 exe。只有 python 脚本应用才要填（ExePath 是脚本文件）；普通应用留空。</summary>
+        public string? HostExe;
+        /// <summary>进程真正的 exe：脚本应用是解释器，其它就是 ExePath。顶栏 / 通知 / 退出都按它认应用。</summary>
+        public string? ProcessExe => HostExe ?? ExePath;
     }
 
     private sealed class IconVisual
@@ -1415,6 +1425,46 @@ public partial class DockWindow : Window
         return Shortcuts.IconForPathCached(path);
     }
 
+    /// <summary>
+    /// 把"同一个应用的窗口"变成运行中的条目。python 脚本应用（窗口带 Script）按脚本认：
+    /// 名字取脚本名，启动用"解释器 + 参数"，图标用解释器的（IconFor 里面会换算）。
+    /// <paramref name="icon"/> 由调用方决定：启动时要同步取，刷新时只拿缓存里现成的。
+    /// </summary>
+    private DockEntry CreateDynamicEntry(IGrouping<string, AppWindow> g, ImageSource? icon)
+    {
+        var first = g.First();
+        var script = first.Script;
+        var entry = new DockEntry
+        {
+            Name = script != null
+                ? ScriptHost.DisplayName(first.ExePath,
+                    g.Select(w => w.Title).FirstOrDefault(t => !string.IsNullOrWhiteSpace(t)))
+                : Path.GetFileNameWithoutExtension(first.ExePath),
+            ExePath = first.ExePath,
+            LaunchTarget = script?.Exe ?? first.ExePath,
+            LaunchArgs = script?.Args,
+            WorkDir = script?.WorkDir,
+            HostExe = script?.Exe,
+            Icon = icon,
+            Dynamic = true,
+            Order = OrderFor(first.ExePath)
+        };
+        entry.Windows.AddRange(g);
+        return entry;
+    }
+
+    /// <summary>
+    /// 脚本叫 app.py / main.py 时名字取窗口标题。窗口刚出现那一下可能还没标题（先建窗、再设标题），
+    /// 所以条目刚建出来那几轮刷新都补一次；一旦有了正经名字就不再跟着标题变（标题会随时变，名字不能跟着跳）。
+    /// </summary>
+    private static void RefreshScriptName(DockEntry e)
+    {
+        var stem = Path.GetFileNameWithoutExtension(e.ExePath);
+        if (!ScriptHost.IsGenericName(stem) || !string.Equals(e.Name, stem, StringComparison.OrdinalIgnoreCase)) return;
+        var title = e.Windows.Select(w => w.Title.Trim()).FirstOrDefault(t => t.Length > 0);
+        if (title != null) e.Name = ScriptHost.DisplayName(e.ExePath!, title);
+    }
+
     private void BuildFromScratch()
     {
         _entries.Clear();
@@ -1436,6 +1486,9 @@ public partial class DockWindow : Window
                 Name = p.Name,
                 ExePath = p.TargetExe,
                 LaunchTarget = p.ShortcutPath,
+                LaunchArgs = p.Args,
+                WorkDir = p.WorkDir,
+                HostExe = p.ProcessExe,
                 Icon = p.Icon,
                 Pinned = true
             };
@@ -1455,21 +1508,11 @@ public partial class DockWindow : Window
                      .GroupBy(w => w.ExePath, StringComparer.OrdinalIgnoreCase))
         {
             if (!MakeRoom()) break;
-            var first = g.First();
-            var entry = new DockEntry
-            {
-                Name = Path.GetFileNameWithoutExtension(first.ExePath),
-                ExePath = first.ExePath,
-                LaunchTarget = first.ExePath,
-                Icon = IconFor(first.ExePath),
-                Dynamic = true,
-                Order = OrderFor(first.ExePath)
-            };
-            entry.Windows.AddRange(g);
+            var entry = CreateDynamicEntry(g, IconFor(g.First().ExePath));
             _entries.Add(entry);
 
             // 从启动台拉起的新应用：等 Dock 把图标行重建出来再弹一下
-            if (_launchPending.Remove(first.ExePath))
+            if (_launchPending.Remove(g.First().ExePath))
             {
                 var added = entry;
                 var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
@@ -1633,6 +1676,7 @@ public partial class DockWindow : Window
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
                     : windows.Where(w => string.Equals(w.ExePath, e.ExePath, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (e.IsScriptApp) RefreshScriptName(e);
                 if (e.Running != wasRunning) runningChanged = true;
                 // 去抖：窗口枚举本身有抖动（标题暂时为空、窗口正在改尺寸、应用切到托盘），
                 // 漏一次就删条目会让图标"闪一下消失、再出现在别的位置"。
@@ -1704,17 +1748,8 @@ public partial class DockWindow : Window
                 foreach (var g in newGroups)
                 {
                     if (_entries.Count >= MaxEntries && !MakeRoom()) break;
-                    var first = g.First();
-                    var entry = new DockEntry
-                    {
-                        Name = Path.GetFileNameWithoutExtension(first.ExePath),
-                        ExePath = first.ExePath,
-                        LaunchTarget = first.ExePath,
-                        Icon = Shortcuts.TryGetCachedIcon(first.ExePath, out var icon) ? icon : null,
-                        Dynamic = true,
-                        Order = OrderFor(first.ExePath)
-                    };
-                    entry.Windows.AddRange(g);
+                    var entry = CreateDynamicEntry(g,
+                        Shortcuts.TryGetCachedIcon(g.First().ExePath, out var icon) ? icon : null);
                     // 按"第一次出现"的序号插到固定区之后：应用回来还是原来的槽位，不会一直往右挪
                     InsertDynamic(entry);
                     added.Add(entry);
@@ -3481,14 +3516,13 @@ public partial class DockWindow : Window
         return items;
     }
 
-    /// <summary>这个 hwnd 现在的属主进程是不是还是这个 exe（挡住 HWND 被系统回收复用）。</summary>
+    /// <summary>这个 hwnd 现在的属主进程是不是还是这个应用（挡住 HWND 被系统回收复用）。</summary>
     private static bool OwnedByExe(IntPtr hwnd, string exe)
     {
         try
         {
-            Native.GetWindowThreadProcessId(hwnd, out var pid);
-            if (pid == 0) return false;
-            var path = Native.GetProcessPath(pid);
+            // 按身份比（普通应用 = 进程 exe，和以前一样；python 脚本应用 = 脚本路径）
+            var path = RunningApps.IdentityPathOfHwnd(hwnd);
             return !string.IsNullOrEmpty(path) && string.Equals(path, exe, StringComparison.OrdinalIgnoreCase);
         }
         catch
@@ -3895,7 +3929,8 @@ public partial class DockWindow : Window
         try
         {
             ClearAppBadge(entry);
-            AppOpenedByUser?.Invoke(entry.ExePath, win.Hwnd);
+            // ProcessExe：python 脚本应用给的是解释器路径 —— 顶栏那边是按进程 exe 认应用的
+            AppOpenedByUser?.Invoke(entry.ProcessExe, win.Hwnd);
         }
         catch
         {
@@ -4129,7 +4164,9 @@ public partial class DockWindow : Window
                 {
                     Path = e.LaunchTarget ?? e.ExePath ?? "",
                     Name = e.Name,
-                    Exe = e.ExePath
+                    Exe = e.ExePath,
+                    Args = e.LaunchArgs,             // python 脚本应用：没有它启动的就只是光秃秃的解释器
+                    WorkDir = e.WorkDir
                 }).ToList()
             };
             cfg.Save();
@@ -4337,6 +4374,14 @@ public partial class DockWindow : Window
             if (ext != ".lnk" && ext != ".exe") continue;
             var exe = ext == ".exe" ? f : Shortcuts.ResolveTarget(f);
             if (string.IsNullOrEmpty(exe)) continue;
+            // 快捷方式指向 Python 解释器（目标 pythonw.exe、参数里带脚本）：按它启动的脚本认，
+            // 和"固定运行中的应用"是同一套身份，运行起来的窗口才对得上这个图标。普通快捷方式不进这个分支。
+            var shortcutScript = RunningApps.IsScriptHost(exe) ? Shortcuts.ScriptOfShortcut(f) : null;
+            if (shortcutScript != null)
+            {
+                RunningApps.RegisterScript(shortcutScript);
+                exe = shortcutScript.Path;
+            }
             if (_entries.Any(x => string.Equals(x.ExePath, exe, StringComparison.OrdinalIgnoreCase)))
             {
                 // 已在 Dock：拖入只是把它移到插入点
@@ -4355,6 +4400,7 @@ public partial class DockWindow : Window
                 Name = name,
                 ExePath = exe,
                 LaunchTarget = f,
+                HostExe = shortcutScript?.Exe,
                 Icon = Shortcuts.IconForPath(exe),
                 Pinned = true,
                 Dynamic = false
@@ -4399,8 +4445,26 @@ public partial class DockWindow : Window
 
         var exePath = entry.ExePath;
 
+        // python 脚本应用：进程名就是解释器名（pythonw），下面"按名字找 / 按名字杀"会把别的脚本一起伤到 ——
+        // 多个 Python 应用同时开着时，退出一个不能把其它的也杀了。只认这个条目窗口的进程号。
+        // （拖进来的"指向解释器的快捷方式"没有 LaunchArgs，所以这里按进程 exe 判，不按 IsScriptApp。）
+        var scriptPids = RunningApps.IsScriptHost(entry.ProcessExe ?? "") ? PidsOfWindows(entry.Windows) : null;
+
         // 2) 提权进程：普通权限怎么发都没用（Kill 也会 AccessDenied），立刻弹一次 UAC，
         //    在提权脚本里先礼貌关闭、超时再强杀。用户点"否"就什么都不做，图标原样不动。
+        if (denied && scriptPids is { Count: > 0 })
+        {
+            var pid = scriptPids[0];
+            RunLog.AppendFly($"quit: wm_close denied (提权进程) {Path.GetFileName(entry.ProcessExe)} pid={pid}");
+            var e = entry;
+            _ = Task.Run(() =>
+            {
+                if (QuitHelper.RequestQuit((int)pid, Path.GetFileNameWithoutExtension(entry.ProcessExe) ?? "",
+                        "wm_close denied=5"))
+                    Dispatcher.BeginInvoke(new Action(() => PlayQuitPulse(e)));
+            });
+            return;
+        }
         if (denied && !string.IsNullOrEmpty(exePath))
         {
             var target = FindRunningProcess(exePath);
@@ -4419,6 +4483,19 @@ public partial class DockWindow : Window
         }
 
         PlayQuitPulse(entry);
+
+        if (scriptPids != null)
+        {
+            // 3) 3 秒还赖着就强杀：脚本应用只杀上面记下的那几个进程号
+            var scriptTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            scriptTimer.Tick += (_, _) =>
+            {
+                scriptTimer.Stop();
+                foreach (var pid in scriptPids) KillScriptProcess(pid, entry);
+            };
+            scriptTimer.Start();
+            return;
+        }
 
         if (string.IsNullOrEmpty(exePath)) return;
 
@@ -4482,6 +4559,88 @@ public partial class DockWindow : Window
         return null;
     }
 
+    /// <summary>这些窗口现在各属于哪些进程（去重；窗口已经没了的收不进来）。</summary>
+    private static List<uint> PidsOfWindows(List<AppWindow> windows)
+    {
+        var pids = new List<uint>();
+        foreach (var w in windows)
+        {
+            try
+            {
+                Native.GetWindowThreadProcessId(w.Hwnd, out var pid);
+                if (pid != 0 && !pids.Contains(pid)) pids.Add(pid);
+            }
+            catch
+            {
+                // 单个窗口读不到不影响其它
+            }
+        }
+        return pids;
+    }
+
+    /// <summary>
+    /// 强杀脚本应用的一个进程。先核对它现在跑的还是这个脚本 —— 进程退了以后 PID 会被系统复用，
+    /// 不核对就可能杀掉刚拿到这个号的别的程序。
+    /// </summary>
+    private static void KillScriptProcess(uint pid, DockEntry entry)
+    {
+        var image = Path.GetFileNameWithoutExtension(entry.ProcessExe ?? "");
+        try
+        {
+            if (!string.Equals(RunningApps.IdentityPathOfProcess(pid), entry.ExePath, StringComparison.OrdinalIgnoreCase))
+                return;
+            using var proc = Process.GetProcessById((int)pid);
+            proc.Kill();
+            RunLog.AppendFly($"quit: killed {proc.ProcessName}({pid})");
+        }
+        catch (ArgumentException)
+        {
+            // 进程已经退了：本来就是要它退
+        }
+        catch (Exception killEx) when (killEx is System.ComponentModel.Win32Exception w && w.NativeErrorCode == 5)
+        {
+            // AccessDenied 单独当分支：这是"权限不够"，不是"出错了"，可以转提权关闭
+            RunLog.AppendFly($"quit: kill denied {image}({pid}) AccessDenied：需要管理员权限");
+            _ = Task.Run(() => QuitHelper.RequestQuit((int)pid, image, "kill denied=5"));
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"quit: kill failed {image}({pid}) {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 启动 python 脚本应用：解释器 + 脚本参数，工作目录用当初那个。
+    /// 不能把脚本文件丢给 Shell 靠文件关联打开 —— 这台机器 .py 的打开方式是记事本，打开的是源码。
+    /// </summary>
+    private void LaunchScriptApp(DockEntry entry)
+    {
+        // 脚本文件不在了（版本目录改名 / 删除）就直接说清楚：pythonw 报错是没有窗口的，用户只会看到"点了没反应"
+        if (string.IsNullOrEmpty(entry.ExePath) || !File.Exists(entry.ExePath))
+        {
+            RunLog.AppendFly($"dock: launch FAILED {entry.Name} script missing={entry.ExePath}");
+            return;
+        }
+        try
+        {
+            PreemptStageForNewLaunch();    // 12-06j：旧组先退，新窗口弹出前舞台已空
+            Process.Start(new ProcessStartInfo(entry.LaunchTarget!, entry.LaunchArgs!)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = entry.WorkDir ?? ""
+            });
+            RunLog.AppendFly($"dock: launch {entry.Name} -> {entry.LaunchTarget} {entry.LaunchArgs}");
+            // 和普通应用一样弹跳到窗口出现（RefreshRunning 检测到 Running 或 4 秒超时后停止）
+            StartLaunchBounce(entry);
+        }
+        catch (Exception ex)
+        {
+            var code = (ex as System.ComponentModel.Win32Exception)?.NativeErrorCode;
+            RunLog.AppendFly($"dock: launch FAILED {entry.Name} target={entry.LaunchTarget} {entry.LaunchArgs} " +
+                             $"err={code?.ToString() ?? ex.GetType().Name} {ex.Message}");
+        }
+    }
+
     /// <summary>退出效果：图标先微微放大，再缩小淡出；动画结束刷新列表（固定项由场景重建恢复原样）。</summary>
     private void PlayQuitPulse(DockEntry entry)
     {
@@ -4517,7 +4676,7 @@ public partial class DockWindow : Window
         // 点了就算看过了：这个应用在 Dock 上的未读角标整条清空（含被下面"排队重试"分支挡住的点击）
         ClearAppBadge(entry);
         // 通知中心那边也要把这个应用的通知算作已读，否则下一次轮询又把角标点亮
-        AppOpenedByUser?.Invoke(entry.ExePath, entry.Windows.FirstOrDefault()?.Hwnd ?? IntPtr.Zero);
+        AppOpenedByUser?.Invoke(entry.ProcessExe, entry.Windows.FirstOrDefault()?.Hwnd ?? IntPtr.Zero);
         if (entry.IsLaunchpad)
         {
             ToggleLaunchpad();
@@ -4567,6 +4726,17 @@ public partial class DockWindow : Window
 
         if (!string.IsNullOrEmpty(entry.LaunchTarget))
         {
+            // python 脚本应用：启动的是"解释器 + 脚本参数"，不走下面的 MSIX 判定
+            // （商店版 Python 的解释器也在 WindowsApps 下，会被那条判定当成商店应用去激活，脚本不会跑），也不靠文件关联。
+            if (entry.IsScriptApp)
+            {
+                LaunchScriptApp(entry);
+                return;
+            }
+            // 旧版固定的"光杆解释器"（只有 pythonw.exe、没有脚本参数）：启动起来也只是立刻退出。
+            // 记一行让 fly.log 说得清 —— 这种条目要移除后重新固定。
+            if (RunningApps.IsScriptHost(entry.LaunchTarget))
+                RunLog.AppendFly($"dock: launch note {entry.Name} 是不带脚本参数的解释器固定项（旧版固定的，需移除后重新固定）");
             // MSIX 包内的 exe（C:\Program Files\WindowsApps\...）不能直接 Start，
             // AppContainer 会拒绝启动，用户看到的就是"点了没反应"。换成 AUMID 激活。
             var packagedAumid = AppsFolder.AumidForExePath(entry.ExePath ?? entry.LaunchTarget);
@@ -4714,6 +4884,11 @@ public partial class DockWindow : Window
             return true;
         }
 
+        // 3) python 脚本应用，Dock 上没有它的条目：身份是脚本文件，不能当文件丢给 Shell
+        //    （.py 的打开方式是记事本，那样打开的是源码）。还在跑就还原窗口，没在跑就按"解释器 + 参数"启动。
+        if (RunningApps.TryGetScript(exe ?? path, out var script))
+            return LaunchScriptFromLaunchpad(name, script);
+
         // 4) Dock 上没有条目，但这个 exe 其实已经有窗口在跑（含最小化/在别的桌面）：
         //    单实例应用（夸克/豆包这类 Electron 壳）再 Process.Start 只是把"打开"信号
         //    发给旧进程然后自己退出，最小化的主窗口原样不动 —— 用户看到的就是"点了没反应"，
@@ -4782,6 +4957,41 @@ public partial class DockWindow : Window
 
         RunLog.AppendFly($"launchpad: launch FAILED {name} exe={exe ?? "null"} path={path}");
         return false;
+    }
+
+    /// <summary>启动台点 python 脚本应用（Dock 上没有它的条目时）：还在跑就还原窗口，没在跑就按"解释器 + 参数"启动。</summary>
+    private bool LaunchScriptFromLaunchpad(string name, ScriptLaunch script)
+    {
+        var alive = RunningApps.FindWindowsByExe(script.Path);
+        if (alive.Count > 0)
+        {
+            VirtualDesktop.EnsureOnCurrentDesktop(alive[0].Hwnd, "launchpad");
+            RunningApps.Activate(alive[0].Hwnd);
+            RunLog.AppendFly($"launchpad: revive script {name} hwnd={alive[0].Hwnd}");
+            return true;
+        }
+        // 脚本文件不在了：解释器起来就退、没有窗口，直接当"没起来"（启动台保持打开，不会让人以为点到了却没反应）
+        if (!File.Exists(script.Path))
+        {
+            RunLog.AppendFly($"launchpad: script missing {name} {script.Path}");
+            return false;
+        }
+        try
+        {
+            PreemptStageForNewLaunch();       // 12-06j：旧组先退进缩略图列，新窗口落在空舞台上
+            Process.Start(new ProcessStartInfo(script.Exe, script.Args)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = script.WorkDir ?? ""
+            });
+            RunLog.AppendFly($"launchpad: start script {name} -> {script.Exe} {script.Args}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"launchpad: start script failed {name} {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>
@@ -4914,7 +5124,10 @@ public partial class DockWindow : Window
         {
             foreach (var w in RunningApps.Enumerate(_hwnd))
             {
-                var name = Path.GetFileNameWithoutExtension(w.ExePath);
+                // python 脚本应用叫脚本名（app.py 这种太泛的用窗口标题），别再几个脚本都叫 pythonw
+                var name = w.Script != null
+                    ? ScriptHost.DisplayName(w.ExePath, w.Title)
+                    : Path.GetFileNameWithoutExtension(w.ExePath);
                 if (!seen.Add(w.ExePath)) continue;
                 // 同名只留一个：ChatGPT/Claude 这类既是 MSIX 又在运行时，
                 // 不挡的话启动台里会出现两个同名图标（一个 AUMID 版、一个 exe 版）。
@@ -5721,7 +5934,8 @@ public partial class DockWindow : Window
     internal void ClearAppBadgeByExe(string? exe)
     {
         if (string.IsNullOrEmpty(exe)) return;
-        foreach (var e in _entries.Where(x => string.Equals(x.ExePath, exe, StringComparison.OrdinalIgnoreCase)).ToList())
+        // 脚本应用在 Dock 上的身份是脚本路径，顶栏传进来的却是进程 exe（pythonw.exe）：按它的解释器比
+        foreach (var e in _entries.Where(x => string.Equals(x.ProcessExe, exe, StringComparison.OrdinalIgnoreCase)).ToList())
             ClearAppBadge(e);
     }
 
@@ -6834,8 +7048,8 @@ public partial class DockWindow : Window
             // 否则这类窗口点最小化按钮直接漏给系统（"有时候没有动画"的一个来源）
             try
             {
-                Native.GetWindowThreadProcessId(root, out var pid);
-                var path = Native.GetProcessPath(pid);
+                // 按身份比（普通应用 = 进程 exe，和以前一样；python 脚本应用 = 脚本路径）
+                var path = RunningApps.IdentityPathOfHwnd(root);
                 if (!string.IsNullOrEmpty(path))
                     entry = _entries.FirstOrDefault(e =>
                         string.Equals(e.ExePath, path, StringComparison.OrdinalIgnoreCase));

@@ -692,6 +692,114 @@ internal static class Native
             CloseHandle(h);
         }
     }
+
+    // ---- 进程命令行 / 工作目录（认 python 脚本应用用，见 ScriptHost）----
+    private const int PROCESS_QUERY_INFORMATION = 0x0400;
+    private const int PROCESS_VM_READ = 0x0010;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr baseAddress, [Out] byte[] buffer, int size, out IntPtr read);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool IsWow64Process(IntPtr hProcess, [MarshalAs(UnmanagedType.Bool)] out bool wow64);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr hProcess, int infoClass, IntPtr buffer, int length, out int returnLength);
+
+    /// <summary>
+    /// 进程的完整命令行（含开头的 exe）。读不到（进程已退出 / 没权限）返回 null。
+    /// 只要 QUERY_LIMITED_INFORMATION —— 和 <see cref="GetProcessPath"/> 同一个权限，提权进程也读得到
+    /// （12-12 实测：和 WMI 的 CommandLine 一致，单次约 0.02ms）。
+    /// </summary>
+    public static string? GetProcessCommandLine(uint pid)
+    {
+        var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            // ProcessCommandLineInformation = 60：返回一个 UNICODE_STRING，字符串本体就在同一块缓冲里
+            const int ProcessCommandLineInformation = 60;
+            NtQueryInformationProcess(h, ProcessCommandLineInformation, IntPtr.Zero, 0, out var len);
+            if (len <= 0) return null;
+            var buf = Marshal.AllocHGlobal(len);
+            try
+            {
+                if (NtQueryInformationProcess(h, ProcessCommandLineInformation, buf, len, out _) != 0) return null;
+                // UNICODE_STRING { USHORT Length; USHORT MaximumLength; (补齐) PVOID Buffer; } —— 本程序是 win-x64，Buffer 在偏移 8
+                var length = Marshal.ReadInt16(buf);
+                var chars = Marshal.ReadIntPtr(buf, IntPtr.Size);
+                if (length <= 0 || chars == IntPtr.Zero) return null;
+                return Marshal.PtrToStringUni(chars, length / 2);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        finally
+        {
+            CloseHandle(h);
+        }
+    }
+
+    /// <summary>
+    /// 进程的当前工作目录（不带末尾的反斜杠）。读不到返回 null —— 提权进程、32 位进程（本程序是 win-x64，
+    /// 这里只认 64 位 PEB 布局）、进程已退出都会走到这里，调用方退回"脚本所在目录"即可。
+    /// </summary>
+    public static string? GetProcessWorkingDirectory(uint pid)
+    {
+        var h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            if (!IsWow64Process(h, out var wow64) || wow64) return null;
+            // ProcessBasicInformation = 0：缓冲不够时它**不回报**需要的长度（12-12 实测拿到 0），
+            // 所以不问大小，直接按 x64 的 48 字节给。
+            const int ProcessBasicInformation = 0;
+            const int BasicInfoSize = 48;
+            var info = Marshal.AllocHGlobal(BasicInfoSize);
+            IntPtr peb;
+            try
+            {
+                if (NtQueryInformationProcess(h, ProcessBasicInformation, info, BasicInfoSize, out _) != 0) return null;
+                peb = Marshal.ReadIntPtr(info, IntPtr.Size);       // PROCESS_BASIC_INFORMATION.PebBaseAddress
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(info);
+            }
+
+            // PEB.ProcessParameters → RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath（x64 偏移；12-12 探针实测）
+            if (!ReadPointer(h, peb + 0x20, out var parameters)) return null;
+            var head = new byte[16];                               // UNICODE_STRING
+            if (!ReadProcessMemory(h, parameters + 0x38, head, head.Length, out var read) ||
+                read.ToInt64() < head.Length) return null;
+            var length = BitConverter.ToUInt16(head, 0);
+            var chars = new IntPtr(BitConverter.ToInt64(head, 8));
+            if (length <= 0 || length > 32766 || chars == IntPtr.Zero) return null;
+            var text = new byte[length];
+            if (!ReadProcessMemory(h, chars, text, length, out read) || read.ToInt64() < length) return null;
+            return System.IO.Path.TrimEndingDirectorySeparator(Encoding.Unicode.GetString(text));
+        }
+        catch
+        {
+            return null;        // 进程中途退出（读到一半没了）之类：当读不到
+        }
+        finally
+        {
+            CloseHandle(h);
+        }
+    }
+
+    private static bool ReadPointer(IntPtr h, IntPtr address, out IntPtr value)
+    {
+        var b = new byte[IntPtr.Size];
+        value = IntPtr.Zero;
+        if (!ReadProcessMemory(h, address, b, b.Length, out var read) || read.ToInt64() < b.Length) return false;
+        value = new IntPtr(BitConverter.ToInt64(b, 0));
+        return true;
+    }
+
     public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

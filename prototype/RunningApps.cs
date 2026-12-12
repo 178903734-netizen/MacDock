@@ -8,7 +8,19 @@ using System.Windows.Media.Imaging;
 
 namespace MacDockPrototype;
 
-internal sealed record AppWindow(IntPtr Hwnd, string ExePath, string Title, bool Minimized);
+/// <summary>
+/// python 脚本应用的身份 + 启动方式（怎么认出来的见 ScriptHost）。几个脚本共用一个 pythonw.exe，
+/// 所以这类应用按脚本文件认：<see cref="AppWindow.ExePath"/> 是脚本路径而不是 exe，真正的启动命令在这里。
+/// </summary>
+internal sealed record ScriptLaunch(string Path, string Exe, string Args, string? WorkDir);
+
+/// <summary>
+/// 一个应用窗口。<see cref="ExePath"/> 是这个应用的**身份路径**：普通应用就是进程 exe；
+/// python 脚本应用是脚本文件的绝对路径（此时 <paramref name="Script"/> 非 null）。
+/// Dock 里所有"这个窗口属于哪个条目"的比较都拿它比，所以脚本应用天然各是各的条目。
+/// </summary>
+/// <param name="Script">非 null = python 脚本应用。</param>
+internal sealed record AppWindow(IntPtr Hwnd, string ExePath, string Title, bool Minimized, ScriptLaunch? Script = null);
 
 /// <summary>枚举"任务栏里会出现"的顶层窗口，按可执行文件归组，并负责激活/还原/抓图。</summary>
 internal static class RunningApps
@@ -303,7 +315,10 @@ internal static class RunningApps
                     score = area + (tool ? 0 : 300_000) + (title.Length > 0 ? 150_000 : 0);
                 }
 
-                candidates.Add((new AppWindow(h, path!, title.ToString(), iconic), score, area, tool, title.Length));
+                // python 脚本应用按脚本文件认（几个脚本共用一个 pythonw.exe）。认不出来就还是 pythonw.exe，和以前一样。
+                // 上面的过滤都用真实 exe 判过了，到这里才换成脚本身份。
+                var script = IsScriptHost(path) ? ResolveScript(path, pid) : null;
+                candidates.Add((new AppWindow(h, script?.Path ?? path!, title.ToString(), iconic, script), score, area, tool, title.Length));
             }
             catch
             {
@@ -411,7 +426,14 @@ internal static class RunningApps
                     var path = Native.GetProcessPath(pid);
                     if (string.IsNullOrEmpty(path)) return true;
                     if (self != null && string.Equals(path, self, StringComparison.OrdinalIgnoreCase)) return true;
-                    if (!string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase)) return true;
+                    ScriptLaunch? script = null;
+                    if (!string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 普通应用比 exe 就定了；python 脚本应用的身份是脚本路径，再按脚本比一次
+                        if (!IsScriptHost(path)) return true;
+                        script = ResolveScript(path, pid);
+                        if (script == null || !string.Equals(script.Path, exePath, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
 
                     var cls = new StringBuilder(256);
                     Native.GetClassName(h, cls, 256);
@@ -430,7 +452,7 @@ internal static class RunningApps
                     var iconic = Native.IsIconic(h);
                     var onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(h);
                     var rank = (onCurrent ? 2 : 0) + (iconic ? 0 : 1);
-                    found.Add((new AppWindow(h, path, title.ToString(), iconic), rank));
+                    found.Add((new AppWindow(h, script?.Path ?? path, title.ToString(), iconic, script), rank));
                 }
                 catch
                 {
@@ -444,6 +466,87 @@ internal static class RunningApps
             // 枚举失败 = 当作没找到，调用方走正常启动
         }
         return found.OrderByDescending(x => x.Rank).Select(x => x.Win).ToList();
+    }
+
+    // ---------------- python 脚本应用（按脚本文件认，见 ScriptHost）----------------
+
+    /// <summary>已经认出来的脚本应用：脚本路径（= 身份）→ 启动命令。按身份取图标、启动台点击启动都查这里。</summary>
+    private static readonly Dictionary<string, ScriptLaunch> Scripts = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object ScriptsLock = new();
+
+    /// <summary>这个进程是不是 Python 解释器（python / pythonw / py …）。</summary>
+    public static bool IsScriptHost(string processPath) => ScriptHost.IsHost(processPath);
+
+    /// <summary>
+    /// 读进程命令行，认出它跑的是哪个脚本。认不出来（-c / -m / 脚本文件不在了 / 读不到命令行）返回 null，
+    /// 调用方就按普通进程（只认 pythonw.exe）处理，和改动以前一样。
+    /// </summary>
+    public static ScriptLaunch? ResolveScript(string hostExe, uint pid)
+    {
+        try
+        {
+            var commandLine = Native.GetProcessCommandLine(pid);
+            if (string.IsNullOrWhiteSpace(commandLine)) return null;
+            var cwd = Native.GetProcessWorkingDirectory(pid);
+            var found = ScriptHost.Resolve(commandLine, cwd);
+            if (found == null) return null;
+            // 工作目录读不到（提权进程 / 32 位解释器）就用脚本所在目录：和双击脚本时一样
+            var launch = new ScriptLaunch(found.Value.Script, hostExe, found.Value.Args,
+                cwd ?? Path.GetDirectoryName(found.Value.Script));
+            lock (ScriptsLock) Scripts[launch.Path] = launch;
+            return launch;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>固定项从 dock.json 读回来时登记：应用没在跑的时候，图标和启动台点击也认得它。</summary>
+    public static void RegisterScript(ScriptLaunch launch)
+    {
+        lock (ScriptsLock) Scripts[launch.Path] = launch;
+    }
+
+    public static bool TryGetScript(string identity, out ScriptLaunch launch)
+    {
+        lock (ScriptsLock) return Scripts.TryGetValue(identity, out launch!);
+    }
+
+    /// <summary>
+    /// 取图标该用的路径：脚本应用用解释器的 —— .py 自己的图标由文件关联决定（这台机器关联的是记事本，
+    /// 没配图标时就是一张白纸），其他应用就是它自己。
+    /// </summary>
+    public static string IconPathFor(string identityPath)
+    {
+        // 普通应用：绝大多数调用到这儿就返回
+        if (identityPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return identityPath;
+        lock (ScriptsLock) return Scripts.TryGetValue(identityPath, out var script) ? script.Exe : identityPath;
+    }
+
+    /// <summary>进程现在的身份路径（exe，或 python 脚本应用的脚本路径）；进程没了返回 null。</summary>
+    public static string? IdentityPathOfProcess(uint pid)
+    {
+        var path = Native.GetProcessPath(pid);
+        if (string.IsNullOrEmpty(path)) return null;
+        return IsScriptHost(path) ? ResolveScript(path, pid)?.Path ?? path : path;
+    }
+
+    /// <summary>
+    /// 这个窗口现在属于哪个应用（身份路径）；窗口没了返回 null。
+    /// 给"HWND 会被系统回收复用"的防呆检查用：只看 IsWindow 会把已经关掉的窗口当成活的。
+    /// </summary>
+    public static string? IdentityPathOfHwnd(IntPtr hwnd)
+    {
+        try
+        {
+            Native.GetWindowThreadProcessId(hwnd, out var pid);
+            return pid == 0 ? null : IdentityPathOfProcess(pid);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>还原并置前；SetForegroundWindow 受前台锁限制时用 AttachThreadInput 绕过。</summary>

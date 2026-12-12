@@ -12,9 +12,15 @@ internal sealed class DockConfig
 {
     public sealed class PinnedItem
     {
-        public string Path { get; set; } = "";      // .lnk 或 .exe
+        public string Path { get; set; } = "";      // .lnk 或 .exe；python 脚本应用是解释器（pythonw.exe）
         public string Name { get; set; } = "";
-        public string? Exe { get; set; }            // 解析出的目标 exe
+        public string? Exe { get; set; }            // 解析出的目标 exe；python 脚本应用是脚本文件（= 身份）
+        /// <summary>
+        /// python 脚本应用才有：解释器后面的启动参数（脚本路径在里面）。
+        /// 没有 Args 的固定项一律按老办法启动 —— 旧版存下的条目读进来也一样，不受影响。
+        /// </summary>
+        public string? Args { get; set; }
+        public string? WorkDir { get; set; }        // 启动时的工作目录（脚本应用才有）
     }
 
     public List<PinnedItem> Pinned { get; set; } = new();

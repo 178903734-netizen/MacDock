@@ -13,6 +13,11 @@ internal sealed class PinnedApp
     public required string ShortcutPath { get; init; }
     public required string Name { get; init; }
     public string? TargetExe { get; init; }
+    /// <summary>python 脚本应用才有：ShortcutPath 是解释器，TargetExe 是脚本文件，启动要带上这两项。</summary>
+    public string? Args { get; init; }
+    public string? WorkDir { get; init; }
+    /// <summary>进程真正的 exe。只有 python 脚本应用才和 TargetExe 不同（TargetExe 是脚本文件）；其它应用为空。</summary>
+    public string? ProcessExe { get; init; }
     public ImageSource? Icon { get; init; }
 }
 
@@ -43,12 +48,32 @@ internal static class Shortcuts
                 var target = string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Path)
                     ? ResolveTarget(item.Path)
                     : item.Exe;
+                // 进程真正的 exe：普通应用就是 target 本身。下面两种 python 的情况里 target 是脚本文件，不是 exe。
+                var processExe = target;
+                if (!string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Args))
+                {
+                    // 运行中固定下来的脚本应用：Path 是解释器，Exe 是脚本。先登记"身份 → 启动命令"，
+                    // 下面取图标（和应用没在跑时启动台点击）才认得它
+                    processExe = item.Path;
+                    RunningApps.RegisterScript(new ScriptLaunch(item.Exe, item.Path, item.Args, item.WorkDir));
+                }
+                else if (IsInterpreterShortcut(item.Path, target, out var viaShortcut))
+                {
+                    // 快捷方式直接指向解释器（pythonw.exe "…\app.py"，开始菜单里的 IDLE 这类）：按它启动的脚本认，
+                    // 运行起来的窗口才知道该归到这个固定项上
+                    processExe = viaShortcut!.Exe;
+                    target = viaShortcut.Path;
+                    RunningApps.RegisterScript(viaShortcut);
+                }
                 list.Add(new PinnedApp
                 {
                     ShortcutPath = item.Path,
                     Name = item.Name,
                     TargetExe = target,
-                    Icon = IconForPath(target ?? item.Path)
+                    ProcessExe = processExe,
+                    Args = item.Args,
+                    WorkDir = item.WorkDir,
+                    Icon = IconForPath(target ?? item.Path)      // 脚本应用在 IconForPath 里换成解释器的图标
                 });
             }
             return list;
@@ -214,6 +239,51 @@ internal static class Shortcuts
         }
     }
 
+    /// <summary>
+    /// 这个固定项是不是"直接指向 Python 解释器的快捷方式"。是的话顺便认出它启动的脚本（<paramref name="script"/>）。
+    /// 普通快捷方式（目标是普通 exe）头一个判断就返回 false，不做任何额外的事。
+    /// </summary>
+    private static bool IsInterpreterShortcut(string shortcutPath, string? target, out ScriptLaunch? script)
+    {
+        script = null;
+        if (!shortcutPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(target)) return false;
+        // 目标是解释器；或者目标已经是脚本文件（重新保存过的固定项，Exe 里存的就是脚本路径）
+        if (!RunningApps.IsScriptHost(target) && target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+        script = ScriptOfShortcut(shortcutPath);
+        return script != null;
+    }
+
+    /// <summary>
+    /// 快捷方式指向 Python 解释器时（目标 pythonw.exe，参数里带脚本），认出它启动的是哪个脚本。
+    /// 认不出来返回 null：普通快捷方式、-m / -c 启动的、脚本文件不在了。
+    /// </summary>
+    public static ScriptLaunch? ScriptOfShortcut(string shortcutPath)
+    {
+        try
+        {
+            var link = (IShellLinkW)new ShellLink();
+            ((IPersistFile)link).Load(shortcutPath, 0);
+            var exe = new StringBuilder(1024);
+            link.GetPath(exe, exe.Capacity, IntPtr.Zero, 0);
+            if (string.IsNullOrWhiteSpace(exe.ToString()) || !RunningApps.IsScriptHost(exe.ToString())) return null;
+            var args = new StringBuilder(1024);
+            link.GetArguments(args, args.Capacity);
+            var dir = new StringBuilder(1024);
+            link.GetWorkingDirectory(dir, dir.Capacity);
+            // 拼成一条完整命令行交给同一套识别逻辑（脚本路径相对工作目录的也认得出）
+            var commandLine = (exe.ToString()!.Contains(' ') ? "\"" + exe + "\"" : exe.ToString()) +
+                              (args.Length > 0 ? " " + args : "");
+            var found = ScriptHost.Resolve(commandLine, dir.Length > 0 ? dir.ToString() : null);
+            if (found == null) return null;
+            return new ScriptLaunch(found.Value.Script, exe.ToString()!, found.Value.Args,
+                dir.Length > 0 ? dir.ToString() : Path.GetDirectoryName(found.Value.Script));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     // ---------- 图标 ----------
 
     // 共享图标缓存：Dock / 启动台 / 顶栏面板原先各自存一份 256px 图标（三个 Dictionary，永不清理），
@@ -258,6 +328,8 @@ internal static class Shortcuts
 
     public static ImageSource? IconForPath(string path)
     {
+        // python 脚本应用是按脚本文件认的，图标要用解释器的；其他路径原样返回（一次后缀判断就出去了）
+        path = RunningApps.IconPathFor(path);
         // UWP/MSIX 的 AUMID 不是文件路径，SHGetFileInfo 认不出来，走 Shell 项图片工厂
         if (AppsFolder.IsAumidPath(path))
             return AppsFolder.IconForAumid(AppsFolder.AumidOf(path));
@@ -426,12 +498,24 @@ internal static class Shortcuts
     {
     }
 
+    /// <summary>
+    /// IShellLink 的方法在接口里是有固定顺序的（vtable 顺序），中间用不到的也必须占着位，
+    /// 否则 GetArguments 调到的就是别的方法。
+    /// </summary>
     [ComImport]
     [Guid("000214F9-0000-0000-C000-000000000046")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IShellLinkW
     {
         void GetPath([MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int maxPath, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr idList);
+        void SetIDList(IntPtr idList);
+        void GetDescription([MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int maxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int maxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+        void GetArguments([MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int maxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
     }
 
     [ComImport]
