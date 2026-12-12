@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Media;
@@ -260,6 +261,76 @@ internal sealed class StageManager : IDisposable
     public bool Busy => _busy;
     /// <summary>缩略图列当前贴哪一侧。</summary>
     public bool StackRight => _wantRight;
+
+    /// <summary>
+    /// 台前调度开着时，缩略图列那一侧要从工作区里让出来的宽度（物理像素）：列 + 外边距，也就是舞台的起始边。
+    /// Dock 侧拿它注册 AppBar，最大化窗口就从列右边开始，不会横跨到列上。没开 = 0。
+    /// </summary>
+    public double StackReservePx
+    {
+        get
+        {
+            if (!_enabled || _layout == null) return 0;
+            var v = _layout.Virtual;
+            return _layout.Right ? v.Right - _layout.Stage.Right : _layout.Stage.Left - v.Left;
+        }
+    }
+
+    /// <summary>台前调度开了/关了、或者列换边之后触发：Dock 侧按 <see cref="StackReservePx"/> 重新登记工作区让位。</summary>
+    public event Action? StackReserveChanged;
+
+    /// <summary>工作区变了（Dock 注册/注销 AppBar）之后：图层窗口要是被 shell 挪了，摆回原位。</summary>
+    public void ReassertLayerBounds() => _layer?.ReassertBounds();
+
+    /// <summary>
+    /// 工作区变过之后（Dock 重新登记缩略图列的 AppBar：列换边、Explorer 重启）调用。
+    /// 停在屏幕外的窗口可能被挪回了屏幕里（12-12 实测 WorkBuddy：工作区一变就被对到屏幕右边缘），
+    /// 卡片列里的窗口就那样亮在舞台上。把"该在列里、却回到了屏幕上"的再停回去。
+    /// 交接进行中不动：那时窗口本来就在路上。
+    /// </summary>
+    public void ReparkStrays()
+    {
+        if (!_enabled || _busy || _mode != Mode.Idle) return;
+        try
+        {
+            var parkLeft = _layout.Virtual.Right + 60;
+            foreach (var w in _wins.Values.ToList())
+            {
+                if (!w.InStack || Native.IsIconic(w.Hwnd)) continue;
+                var now = RunningApps.WindowRectPx(w.Hwnd);
+                if (now == null || now.Value.Left >= parkLeft - 8) continue;
+                RunLog.AppendFly($"stage: stacked window is back on screen -> park again " +
+                                 $"hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)} at={now.Value.Left:0},{now.Value.Top:0}");
+                Park(w);
+            }
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage: repark strays failed " + ex.Message);
+        }
+    }
+
+    /// <summary>开启台前调度收尾之后延迟一会儿再巡一遍（这时忙标记已经放开）；正忙着就隔一秒再看，最多三轮。</summary>
+    private async Task ReparkStraysLaterAsync(int epoch)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try { await Task.Delay(1200); } catch { return; }
+            if (epoch != _epoch) return;                       // 中途关了 / 重新开了：这一轮作废
+            if (!_enabled || _busy || _mode != Mode.Idle) continue;
+            try { ReparkStrays(); } catch { /* 巡不到就等下一次工作区变化 */ }
+            return;
+        }
+    }
+
+    /// <summary>左键按下那一刻指针底下是哪扇顶层窗口、它当时在哪：用来判断"这次按下是不是在挪窗口"。</summary>
+    private IntPtr _pressWin;
+    private Native.RECT _pressRect;
+    private bool _pressKnown;
+
+    /// <summary>这一次按下确实在挪窗口（系统的移动循环开着，或者那扇窗口挪了）。钩子线程写、渲染线程读。</summary>
+    private volatile bool _windowDrag;
+
     /// <summary>这扇窗口是否被台前调度跟踪（Dock 侧用来决定拦不拦最小化、认不认领）。</summary>
     public bool Handles(IntPtr hwnd) => _enabled && _wins.ContainsKey(hwnd);
 
@@ -429,6 +500,10 @@ internal sealed class StageManager : IDisposable
             _desktopStash.Clear();
             _hiddenForSwitch = false;
             _layout = StageLayout.Compute(_dpi, _wantRight);
+            // 先让工作区把缩略图列那一条让出来，再去挪窗口。工作区一变，系统（或应用自己）会把一些窗口
+            // 挪回屏幕里 —— 12-12 实测：列的 AppBar 一登记，停在屏幕外的 WorkBuddy 窗口被对到屏幕右边缘。
+            // 等它们挪完我们再收，窗口就不会在收进卡片列之后又被拉回舞台上。
+            RaiseStackReserveChanged();
             if (_layer == null)
             {
                 var l = new StageLayer();
@@ -441,6 +516,7 @@ internal sealed class StageManager : IDisposable
                 l.HoverChanged += OnCardHover;
                 l.DodgeEnded += OnDodgeEnded;
                 l.CloseRequested += OnCardCloseRequested;
+                l.SetDragDetector(() => _windowDrag);   // "按着左键"要确实在挪窗口才算拖拽，见 TrackWindowDrag
                 _layer = l;
             }
             _layer.UpdateSide(_layout);
@@ -499,6 +575,9 @@ internal sealed class StageManager : IDisposable
             RunLog.AppendFly($"stage: enabled groups={_groups.Count} wins={_wins.Count} " +
                              $"staged={_wins.Values.Count(w => !w.InStack)}");
             _onChanged?.Invoke();
+            // 开启前工作区先让出了缩略图列那一条：有的应用反应慢，窗口被我们收走之后才把自己挪回屏幕里。
+            // 稍后再巡一遍，别让它亮在舞台上。
+            _ = ReparkStraysLaterAsync(epoch);
         }
         catch (Exception ex)
         {
@@ -509,6 +588,8 @@ internal sealed class StageManager : IDisposable
             // 无条件归还：以前是 `if (epoch == _epoch) _busy = false;`，被 Disable/Suspend 打断
             // （它们会 _epoch++）时 _busy 永远没人清，台前调度就此瘫痪。
             LeaveBusy();
+            // 开成了（或者没开成）都让 Dock 按现在的状态登记/撤销工作区让位
+            RaiseStackReserveChanged();
         }
     }
 
@@ -520,6 +601,7 @@ internal sealed class StageManager : IDisposable
         _epoch++;
         _tick?.Stop();
         StopCover();
+        RaiseStackReserveChanged();     // 列不在了，工作区让位也该还回去
         _pendingGroupId = 0;
         _hoverWin = null;
         _discoverSoon = false;
@@ -1456,6 +1538,7 @@ internal sealed class StageManager : IDisposable
         if (right == _wantRight) return;
         _wantRight = right;
         _layout = StageLayout.Compute(_dpi, right);
+        RaiseStackReserveChanged();     // 列换到另一边了，工作区让位也跟着换边
         if (!_enabled || _layer == null) return;
         if (_busy || _mode != Mode.Idle)
         {
@@ -1479,38 +1562,102 @@ internal sealed class StageManager : IDisposable
         if (_layout == null) return;
         try
         {
-            var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+            // 这次按下是不是在挪窗口（以前只看左键：在列附近点旁边窗口的东西，整列也会滑出去再滑回来）
+            TrackWindowDrag(x, y);
             // 指针在卡片上按左键 = 点卡片，不是拖窗口（见 StageLayer 的避让判定）
-            if (dragging && _layout.PointerNearStack(x, y) && _layer.HitCardId(x, y) == 0)
+            if (_windowDrag && _layout.PointerNearStack(x, y) && _layer.HitCardId(x, y) == 0)
                 _layer.BeginDodge();                     // 拖着窗口靠近缩略图列：整列提前让开
             // 拖动中窗口矩形一直在变：节流重算"有没有界面压在列上"，让位判定跟得上（钩子线程，只发信号）
             var now = _clock.ElapsedMilliseconds;
             if (now - _coverAt > 80)
             {
                 _coverAt = now;
-                _ = Task.Run(() => { try { _layer?.SetStackCovered(IsStackCovered()); } catch { } });
+                PushStackCovered();
             }
         }
         catch { /* 钩子线程上的异常不能往外抛 */ }
     }
 
     /// <summary>
+    /// 记录"这次左键按下是不是在挪窗口"。渲染层判避让时来问（<see cref="StageLayer.SetDragDetector"/>）。
+    ///
+    /// 以前避让只看左键：指针在"列附近"（含舞台最左边那 28px）只要按着左键又不在卡片上，整列就先滑出去、
+    /// 松手再滑回来 —— 用户点旁边窗口贴着左边的按钮，缩略图闪一下（12-12）。
+    /// 两种情况算真在挪窗口：前台线程进了系统的移动/缩放循环（拖标题栏、拖边框），或者按下之后
+    /// 指针底下那扇窗口的位置变了（自己处理拖动的窗口）。只点不动不算。
+    /// </summary>
+    private void TrackWindowDrag(int x, int y)
+    {
+        var down = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+        if (!down)
+        {
+            _pressKnown = false;
+            _windowDrag = false;
+            return;
+        }
+        if (_windowDrag) return;
+        if (InMoveSizeLoop()) { _windowDrag = true; return; }
+        if (!_pressKnown)
+        {
+            // 按下后的第一次移动：记下指针底下是哪扇窗口、它当时在哪
+            _pressKnown = true;
+            _pressWin = IntPtr.Zero;
+            var h = Native.WindowFromPoint(new Native.POINT { X = x, Y = y });
+            var root = h == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(h, Native.GA_ROOT);
+            if (root != IntPtr.Zero && Native.GetWindowRect(root, out _pressRect)) _pressWin = root;
+            return;
+        }
+        if (_pressWin == IntPtr.Zero || !Native.GetWindowRect(_pressWin, out var now)) return;
+        if (Math.Abs(now.Left - _pressRect.Left) > 2 || Math.Abs(now.Top - _pressRect.Top) > 2 ||
+            Math.Abs(now.Right - _pressRect.Right) > 2 || Math.Abs(now.Bottom - _pressRect.Bottom) > 2)
+            _windowDrag = true;
+    }
+
+    /// <summary>前台线程是不是正在系统的移动/缩放循环里（拖标题栏、拖边框一按下就会进）。</summary>
+    private static bool InMoveSizeLoop()
+    {
+        var info = new Native.GUITHREADINFO { cbSize = Marshal.SizeOf<Native.GUITHREADINFO>() };
+        return Native.GetGUIThreadInfo(0, ref info) && (info.flags & Native.GUI_INMOVESIZE) != 0;
+    }
+
+    /// <summary>后台线程上重算"列有没有被压住"并推给图层（枚举窗口不占调用线程）。</summary>
+    private void PushStackCovered()
+    {
+        var layer = _layer;
+        if (layer == null) return;
+        _ = Task.Run(() =>
+        {
+            try { var (covered, fullscreen) = IsStackCovered(); layer.SetStackCovered(covered, fullscreen); }
+            catch { /* 枚举失败就等下一次 */ }
+        });
+    }
+
+    private void RaiseStackReserveChanged()
+    {
+        try { StackReserveChanged?.Invoke(); }
+        catch (Exception ex) { RunLog.AppendFly("stage: stack reserve notify failed " + ex.Message); }
+    }
+
+    /// <summary>
     /// 有没有别的应用界面压在缩略图列上（窗口被挪到列上 / 最大化 / 全屏）。
     /// 压着就让整列让开，鼠标移到列上再弹回来（见 StageLayer 的避让判定）。
+    /// Fullscreen = 压着的是铺满整个显示器的无边框窗口，这种不弹回来（见 <see cref="IsBorderlessFullMonitor"/>）。
     /// </summary>
-    private bool IsStackCovered()
+    private (bool Covered, bool Fullscreen) IsStackCovered()
     {
         var l = _layout;
-        if (l == null) return false;
+        if (l == null) return (false, false);
         var self = (uint)Environment.ProcessId;
         var minOverlap = 12 * _dpi;      // 擦边不算：至少压进来这么多才算"界面在列上"
         var covered = false;
+        var fullscreen = false;
 
         Native.EnumWindows((h, _) =>
         {
             try
             {
-                if (covered) return false;
+                // 只找到普通窗口压着还不够：后面可能还有整屏的，找到才算齐
+                if (covered && fullscreen) return false;
                 if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
                 Native.GetWindowThreadProcessId(h, out var pid);
                 if (pid == 0 || pid == self) return true;          // 自己的图层 / Dock / 顶栏不算
@@ -1529,12 +1676,33 @@ internal sealed class StageManager : IDisposable
                 var v = r.Value;
                 var ox = Math.Min(v.Right, l.CardLeft + l.CardWidth) - Math.Max(v.Left, l.CardLeft);
                 var oy = Math.Min(v.Bottom, l.ColumnBottom) - Math.Max(v.Top, l.ColumnTop);
-                if (ox > minOverlap && oy > minOverlap) covered = true;
+                if (ox > minOverlap && oy > minOverlap)
+                {
+                    covered = true;
+                    if (!fullscreen && IsBorderlessFullMonitor(h, v)) fullscreen = true;
+                }
             }
             catch { /* 单个窗口取不到矩形不影响其它 */ }
             return true;
         }, IntPtr.Zero);
-        return covered;
+        return (covered, fullscreen);
+    }
+
+    /// <summary>
+    /// 没有标题栏、正好铺满所在显示器的窗口：全屏视频、自己铺满的界面、截图工具的遮罩。
+    /// 它盖着列的时候缩略图不该在鼠标靠近时弹回来 —— 弹回来就盖住人家贴着边的按钮。
+    /// 有标题栏的不算：那是最大化，最大化窗口归工作区让位（Dock 的缩略图列 AppBar）管。
+    /// </summary>
+    private static bool IsBorderlessFullMonitor(IntPtr h, WRect v)
+    {
+        var style = Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64();
+        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
+        var mon = Native.MonitorFromWindow(h, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
+        var m = info.rcMonitor;
+        return Math.Abs(v.Left - m.Left) <= 2 && Math.Abs(v.Top - m.Top) <= 2 &&
+               Math.Abs(v.Right - m.Right) <= 2 && Math.Abs(v.Bottom - m.Bottom) <= 2;
     }
 
     private void OnDodgeEnded()
@@ -3664,8 +3832,7 @@ internal sealed class StageManager : IDisposable
 
         // 缩略图列上有没有别的应用界面压着（窗口挪过来 / 最大化 / 全屏）：
         // 压着就让位，鼠标移到列上再弹回来。枚举窗口放后台线程，别占 UI 线程。
-        var layer = _layer;
-        _ = Task.Run(() => { try { layer.SetStackCovered(IsStackCovered()); } catch { } });
+        PushStackCovered();
 
         // 忙标记自愈：某个早已放弃的流程把 _busy 攥在手里不放（历史上真出过），收回来
         ReapStaleBusy(now);

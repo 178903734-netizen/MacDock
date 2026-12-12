@@ -356,14 +356,53 @@ float4 PSMain(VSOut i) : SV_Target
     private volatile bool _topRaised;
     /// <summary>有别的应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）。由调度器推过来。</summary>
     private volatile bool _covered;
+    /// <summary>
+    /// 压着列的是铺满整个显示器的无边框窗口（全屏视频 / 自己铺满的界面 / 截图工具的遮罩）。
+    /// 这种时候鼠标靠近也不弹回来：弹回来就是缩略图盖在人家贴边的按钮上（12-12 用户反馈"边缘按钮点不动"）。
+    /// </summary>
+    private volatile bool _fullscreenCovered;
 
-    /// <summary>告诉渲染层"缩略图列现在被应用界面压着"。可以在后台线程调用。</summary>
-    public void SetStackCovered(bool covered)
+    /// <summary>
+    /// 告诉渲染层"缩略图列现在被应用界面压着"。可以在后台线程调用。
+    /// <paramref name="fullscreenCovered"/> = 压着的是整屏无边框窗口，鼠标靠近也不弹回来。
+    /// </summary>
+    public void SetStackCovered(bool covered, bool fullscreenCovered = false)
     {
-        if (covered == _covered) return;
+        fullscreenCovered &= covered;
+        if (covered == _covered && fullscreenCovered == _fullscreenCovered) return;
         _covered = covered;
+        _fullscreenCovered = fullscreenCovered;
         _wake.Set();
-        RunLog.AppendFly($"stage: stack covered={covered}");
+        RunLog.AppendFly($"stage: stack covered={covered}{(fullscreenCovered ? " (fullscreen)" : "")}");
+    }
+
+    /// <summary>
+    /// "左键按着、而且确实在挪窗口"的判定，调度器提供；渲染线程每次判避让时调它。
+    /// 不设置 = 只看左键状态。
+    /// </summary>
+    private Func<bool>? _isDrag;
+
+    public void SetDragDetector(Func<bool>? isDrag) => _isDrag = isDrag;
+
+    /// <summary>
+    /// 工作区变了（Dock 注册/注销 AppBar）之后调用：shell 会把一些伸出工作区的窗口对到工作区边上
+    /// （Dock 条就被这么挪过），图层窗口也可能被挪。按我们自己记的位置摆回去（没被挪就什么都不做）。
+    /// 只挪位置不改大小：swapchain 尺寸是定死的，resize 会卡 86~133ms。
+    /// </summary>
+    public void ReassertBounds()
+    {
+        try
+        {
+            if (_back.Hwnd != IntPtr.Zero && Native.GetWindowRect(_back.Hwnd, out var b) &&
+                (b.Left != _back.X || b.Top != _back.Y))
+                Native.SetWindowPos(_back.Hwnd, IntPtr.Zero, _back.X, _back.Y, 0, 0,
+                    0x0001 | 0x0004 | 0x0010);   // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            if (_fly.Hwnd != IntPtr.Zero && Native.GetWindowRect(_fly.Hwnd, out var f) &&
+                (f.Left != _fly.X || f.Top != _fly.Y))
+                Native.SetWindowPos(_fly.Hwnd, IntPtr.Zero, _fly.X, _fly.Y, 0, 0,
+                    0x0001 | 0x0004 | 0x0010);
+        }
+        catch { /* 摆不回去也不影响下一帧渲染 */ }
     }
 
     /// <summary>背景层左上角的 X（物理像素）。左列时角标悬在卡片左缘外侧，右列时悬在右缘外侧。</summary>
@@ -748,6 +787,13 @@ float4 PSMain(VSOut i) : SV_Target
         Native.SetWindowPos(_back.Hwnd, IntPtr.Zero, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
     }
 
+    /// <summary>避让位移（屏幕像素，带方向）：整列沿"远离舞台"的方向滑出屏幕。显示矩形和命中区共用这一份。</summary>
+    private double DodgeOffsetX(QuadRt rt)
+    {
+        var od = rt.Dg * (_vw * 0.55 + Math.Max(rt.W, rt.H));
+        return _right ? od : -od;
+    }
+
     /// <summary>卡片当帧的显示矩形：悬停展开 + 邻卡推挤 + 拖拽避让位移都在里面。</summary>
     private WRect DisplayRect(QuadRt rt)
     {
@@ -755,9 +801,7 @@ float4 PSMain(VSOut i) : SV_Target
         var cy = rt.Y + rt.H / 2;
         var w = rt.W * rt.Expand;
         var h = rt.H * rt.Expand;
-        // 避让：沿"远离舞台"的方向滑出屏幕
-        var od = rt.Dg * (_vw * 0.55 + Math.Max(rt.W, rt.H));
-        var ox = _right ? od : -od;
+        var ox = DodgeOffsetX(rt);
         return new WRect(cx - w / 2 + ox, cy - h / 2 + rt.PushY, w, h);
     }
 
@@ -919,8 +963,11 @@ float4 PSMain(VSOut i) : SV_Target
             // Expand 回落的这段时间里命中区仍比看得见的卡片大，会挡住旁边的窗口
             // （12-11 用户反馈：台前调度开着时，浏览器返回按钮点不动）。
             // 淡出中的卡片同样不挡：Alpha 掉到 0.35 以下就视为"看不见"。
+            // 避让位移要跟上（12-12）：整列滑出屏幕以后卡片已经看不见，命中区却还留在原位，
+            // 点那块"空白"会被一张看不见的卡片吃掉。位移要么是 0 要么把卡片整个送出屏幕，
+            // 和上面说的"展开回落"不是一回事。
             if (!rt.HitTest || rt.Above || rt.Alpha <= 0.35) continue;
-            (list ??= new List<(int, WRect)>()).Add((rt.Id, new WRect(rt.X, rt.Y, rt.W, rt.H)));
+            (list ??= new List<(int, WRect)>()).Add((rt.Id, new WRect(rt.X + DodgeOffsetX(rt), rt.Y, rt.W, rt.H)));
             // ✕ 淡入过半才可点：鼠标扫过角落那一下不该把窗口关掉
             if (rt.CloseTexKey == 0 || rt.CloseAlpha < 0.55 || rt.ClosePx < 6) continue;
             var b = rt.ClosePx;
@@ -1482,6 +1529,7 @@ float4 PSMain(VSOut i) : SV_Target
         //   · 有应用界面压在缩略图列上（窗口挪过来 / 最大化 / 全屏）→ 整列让开；
         //   · 拖着窗口靠近列 → 提前让开；
         //   · 鼠标停在列上（没在拖东西）→ 整列弹回来，压在窗口上面并且点得到；
+        //   · 压着列的是整屏无边框窗口（全屏视频之类）→ 不弹回来，等它不压列了再恢复；
         //   · 鼠标移走、界面挪开不压列了 → 恢复原位。
         try
         {
@@ -1490,9 +1538,14 @@ float4 PSMain(VSOut i) : SV_Target
             // 以前只看左键状态：点一下卡片，按下的那几十毫秒整列被判定成"拖窗口靠近列"，
             // 滑出屏幕再滑回来（ω22 的弹簧按 100ms 就滑出约 1500px）—— 用户看到的"缩略图消失一下"。
             var overCard = _havePt && HitCard(_lastPt.X, _lastPt.Y) != 0;
+            // "左键按着"还得确实在挪窗口才算拖拽（12-12）：以前只看左键，在列附近点旁边窗口的东西
+            // （舞台最左边那一条也在"列附近"里）整列照样滑出去、松手再滑回来。
+            // 是不是真在挪窗口由调度器判（系统的移动循环开着，或者按下之后指针底下那扇窗口挪了）。
             var dragging = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0 &&
-                           !overCard && ms >= _dodgeHoldUntil;
-            var hover = near && !dragging;
+                           !overCard && ms >= _dodgeHoldUntil &&
+                           (_isDrag == null || _isDrag());
+            // 被整屏无边框窗口盖着时鼠标靠近也不弹回来：弹回来就盖住人家贴着边的按钮
+            var hover = near && !dragging && !_fullscreenCovered;
             var wantDodge = (_covered || (dragging && near)) && !hover;
             if (wantDodge != _stackDodged) ApplyDodge(wantDodge);
         }

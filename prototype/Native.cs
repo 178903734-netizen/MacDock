@@ -907,6 +907,27 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
 
+    /// <summary>GUI thread info 的 flags：这个线程正在系统的移动/缩放循环里（拖标题栏、拖边框）。</summary>
+    public const uint GUI_INMOVESIZE = 0x0002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GUITHREADINFO
+    {
+        public int cbSize;
+        public uint flags;
+        public IntPtr hwndActive;
+        public IntPtr hwndFocus;
+        public IntPtr hwndCapture;
+        public IntPtr hwndMenuOwner;
+        public IntPtr hwndMoveSize;
+        public IntPtr hwndCaret;
+        public RECT rcCaret;
+    }
+
+    /// <summary>idThread = 0 表示前台线程。用来问"现在是不是正在拖窗口"（flags 带 GUI_INMOVESIZE）。</summary>
+    [DllImport("user32.dll")]
+    public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
     public const uint SPI_SETWORKAREA = 0x002F;
     public const uint SPIF_SENDCHANGE = 0x0002;
 

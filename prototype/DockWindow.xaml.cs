@@ -364,8 +364,10 @@ public partial class DockWindow : Window
             {
                 appBarStale = false;
                 _appBarRegistered = false;      // 新 shell 里旧注册已经丢了，标志必须先清
+                _stackBarRegistered = false;    // 缩略图列那一条的注册也一样
             }
             RegisterAppBar();
+            UpdateStackAppBar();
         });
         StartFullScreenWatch();
         StartWaveWatchdog();
@@ -434,6 +436,7 @@ public partial class DockWindow : Window
         _waveWatchdog?.Stop();
         _uiPump?.Stop();
         _fullScreenTimer?.Stop();
+        _boundsCheckTimer?.Stop();
         if (_stageHook != IntPtr.Zero) Native.UnhookWinEvent(_stageHook);
         try { _tipWindow?.Close(); } catch { }
         try { _preview?.Close(); } catch { }
@@ -447,6 +450,8 @@ public partial class DockWindow : Window
         _hookDispatcher?.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Normal);
         UnregisterAppBar();
         DestroyAppBarHost();
+        UnregisterStackAppBar();
+        DestroyStackAppBarHost();
         Taskbar.EnsureVisible();
         AppSettings.Changed -= OnSettingsChanged;
         RunSafely(() => _mirror?.Dispose());
@@ -952,12 +957,19 @@ public partial class DockWindow : Window
         AppSettings.Current.Apply();
         if (on)
         {
-            _stage ??= new StageManager(Dispatcher, VisualTreeHelper.GetDpi(this).DpiScaleX, RefreshRunning);
+            if (_stage == null)
+            {
+                _stage = new StageManager(Dispatcher, VisualTreeHelper.GetDpi(this).DpiScaleX, RefreshRunning);
+                // 开关、列换边之后按缩略图列的实际宽度登记工作区让位（最大化窗口不再压在列上）
+                _stage.StackReserveChanged += OnStackReserveChanged;
+            }
             _stage.SetEnabled(true);
         }
         else _stage?.SetEnabled(false);
         RunLog.AppendFly($"stage: toggle on={on}");
     }
+
+    private void OnStackReserveChanged() => UpdateStackAppBar();
 
     /// <summary>
     /// 顶栏 / 控制中心「任务栏」开关：在「Dock 栏」和「原生任务栏」之间互斥切换。
@@ -1103,24 +1115,30 @@ public partial class DockWindow : Window
     private IntPtr EnsureAppBarHost()
     {
         if (_appBarHost != IntPtr.Zero) return _appBarHost;
+        _appBarHost = CreateAppBarHost("MacDockAppBarHost");
+        return _appBarHost;
+    }
+
+    /// <summary>建一个屏外 1x1 的 AppBar 宿主窗口（底部 Dock 条和缩略图列各用一个，见 EnsureAppBarHost 的说明）。</summary>
+    private static IntPtr CreateAppBarHost(string name)
+    {
         try
         {
             var hwnd = Native.CreateWindowExW(
-                Native.WS_EX_TOOLWINDOW, "STATIC", "MacDockAppBarHost",
+                Native.WS_EX_TOOLWINDOW, "STATIC", name,
                 unchecked((int)0x80000000) /*WS_POPUP*/, -100, -100, 1, 1,
                 IntPtr.Zero, IntPtr.Zero, Native.GetModuleHandleW(null), IntPtr.Zero);
             if (hwnd == IntPtr.Zero)
             {
-                RunLog.AppendFly("appbar: host create failed");
+                RunLog.AppendFly($"appbar: host create failed ({name})");
                 return IntPtr.Zero;
             }
             Native.ShowWindow(hwnd, Native.SW_SHOWNA);   // 可见（屏外）才被 shell 认
-            _appBarHost = hwnd;
             return hwnd;
         }
         catch (Exception ex)
         {
-            RunLog.AppendFly("appbar: host create exception " + ex.Message);
+            RunLog.AppendFly($"appbar: host create exception ({name}) " + ex.Message);
             return IntPtr.Zero;
         }
     }
@@ -1208,6 +1226,189 @@ public partial class DockWindow : Window
         if (_appBarHost == IntPtr.Zero) return;
         try { Native.DestroyWindow(_appBarHost); } catch { /* 忽略 */ }
         _appBarHost = IntPtr.Zero;
+    }
+
+    // ---------------- 缩略图列的 AppBar：台前调度开着时，列占的那一条也从工作区里扣掉 ----------------
+    //
+    // 以前只扣了底部 Dock 条：窗口一最大化就横跨整个屏幕宽度，缩略图列被压在下面。列只好躲到屏幕外，
+    // 鼠标一靠近左边缘再滑回来、置顶盖在窗口上 —— 窗口贴着左边的按钮（最大化浏览器的返回/刷新/主页）
+    // 就被缩略图挡住点不到（12-11、12-12 两次用户反馈"台前调度下边缘按钮点不动"）。
+    // 现在列那一条也算工作区外的：最大化窗口从列右边开始，正好铺满舞台，和缩略图不再重叠。
+
+    private bool _stackBarRegistered;
+    private bool _stackBarRight;
+    private int _stackBarWidth;
+    private Native.APPBARDATA _stackBarData;
+    private IntPtr _stackBarHost;
+    private DispatcherTimer? _boundsCheckTimer;
+    private int _boundsCheckRound;
+
+    /// <summary>按台前调度当前的状态登记/撤销缩略图列的工作区让位。幂等；列换边或宽度变了会重新登记。</summary>
+    internal void UpdateStackAppBar()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateStackAppBar));
+            return;
+        }
+        try
+        {
+            var stage = _stage;
+            var width = stage != null && !_exiting ? (int)Math.Ceiling(stage.StackReservePx) : 0;
+            if (width < 1)
+            {
+                UnregisterStackAppBar();
+                return;
+            }
+            var right = stage!.StackRight;
+            if (_stackBarRegistered && right == _stackBarRight && width == _stackBarWidth) return;
+            UnregisterStackAppBar();
+            RegisterStackAppBar(right, width);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stackbar: update failed " + ex.Message);
+        }
+    }
+
+    private void RegisterStackAppBar(bool right, int widthPx)
+    {
+        var host = _stackBarHost != IntPtr.Zero ? _stackBarHost : (_stackBarHost = CreateAppBarHost("MacDockAppBarStackHost"));
+        if (host == IntPtr.Zero) return;
+        var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+        var screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
+        var data = new Native.APPBARDATA
+        {
+            cbSize = Marshal.SizeOf<Native.APPBARDATA>(),
+            hWnd = host,
+            uCallbackMessage = 0x0400 + 0x0D0,
+            uEdge = right ? Native.ABE_RIGHT : Native.ABE_LEFT,
+        };
+        if (Native.SHAppBarMessage(Native.ABM_NEW, ref data) == IntPtr.Zero)
+        {
+            // 多半是上一回没注销干净（这个宿主窗口还登记着）：先摘掉，再登记一次
+            Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
+            if (Native.SHAppBarMessage(Native.ABM_NEW, ref data) == IntPtr.Zero)
+            {
+                RunLog.AppendFly("stackbar: ABM_NEW failed (最大化窗口仍会横跨到缩略图列上)");
+                return;
+            }
+        }
+
+        data.rc.Left = right ? screenW - widthPx : 0;
+        data.rc.Top = 0;
+        data.rc.Right = right ? screenW : widthPx;
+        data.rc.Bottom = screenH;
+        Native.SHAppBarMessage(Native.ABM_QUERYPOS, ref data);
+        // QUERYPOS 把矩形收紧到可用空间：上下让给别的 AppBar（底部 Dock 条），左右重新钉回屏幕边
+        data.rc.Left = right ? screenW - widthPx : 0;
+        data.rc.Right = right ? screenW : widthPx;
+        Native.SHAppBarMessage(Native.ABM_SETPOS, ref data);
+
+        _stackBarData = data;
+        _stackBarRegistered = true;
+        _stackBarRight = right;
+        _stackBarWidth = widthPx;
+        RunLog.AppendFly($"stackbar: registered {(right ? "right" : "left")} {widthPx}px " +
+                         $"(workarea gives way to thumbnail column) " +
+                         $"rc={data.rc.Left},{data.rc.Top}-{data.rc.Right},{data.rc.Bottom}");
+        ScheduleBoundsCheck();
+    }
+
+    private void UnregisterStackAppBar()
+    {
+        if (!_stackBarRegistered) return;
+        _stackBarRegistered = false;
+        try
+        {
+            var data = _stackBarData;
+            data.cbSize = Marshal.SizeOf<Native.APPBARDATA>();
+            Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
+            RunLog.AppendFly("stackbar: removed, workarea restored");
+            ScheduleBoundsCheck();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stackbar: remove failed " + ex.Message);
+        }
+    }
+
+    /// <summary>销毁缩略图列的 AppBar 宿主窗口（退出时调用）。</summary>
+    private void DestroyStackAppBarHost()
+    {
+        if (_stackBarHost == IntPtr.Zero) return;
+        try { Native.DestroyWindow(_stackBarHost); } catch { /* 忽略 */ }
+        _stackBarHost = IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// 工作区刚变过（AppBar 注册/注销）：shell 会在几十毫秒内顺手把伸出工作区的窗口对到工作区边上
+    /// （见 EnsureDockAtScreenBottom）。分三拍回读（150ms / 再过 550ms / 再过 1300ms）：
+    /// 图层窗口和 Dock 条被挪了就摆回去，该停在屏幕外的窗口被挪回来了就再停回去，
+    /// 最后记一笔还有没有最大化窗口伸进缩略图列那一条。
+    /// </summary>
+    private void ScheduleBoundsCheck()
+    {
+        if (_boundsCheckTimer == null)
+        {
+            _boundsCheckTimer = new DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(150),
+            };
+            _boundsCheckTimer.Tick += (_, _) =>
+            {
+                _boundsCheckTimer.Stop();
+                try { _stage?.ReassertLayerBounds(); } catch { }
+                EnsureDockAtScreenBottom();
+                // 工作区一变，个别停在屏幕外的窗口会被挪回屏幕里：该在卡片列里的再停回去
+                try { _stage?.ReparkStrays(); } catch { }
+                // 第三拍隔得久一点：有的应用反应慢，要过一秒多才把窗口挪回屏幕里
+                if (_boundsCheckRound++ < 2)
+                {
+                    _boundsCheckTimer.Interval = TimeSpan.FromMilliseconds(_boundsCheckRound == 1 ? 550 : 1300);
+                    _boundsCheckTimer.Start();
+                    return;
+                }
+                _boundsCheckRound = 0;
+                LogMaximizedOverColumn();
+            };
+        }
+        _boundsCheckRound = 0;
+        _boundsCheckTimer.Interval = TimeSpan.FromMilliseconds(150);
+        _boundsCheckTimer.Start();
+    }
+
+    /// <summary>
+    /// 工作区变了以后，系统一般会自己把最大化窗口重新对到新工作区。没对上的（还伸进缩略图列那一条的）
+    /// 写进日志，方便查。
+    /// </summary>
+    private void LogMaximizedOverColumn()
+    {
+        if (!_stackBarRegistered) return;
+        try
+        {
+            var self = (uint)Environment.ProcessId;
+            var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
+            var edge = _stackBarWidth - 20;       // 最大化窗口比工作区多伸出一圈不可见的边框，留出这点余量
+            Native.EnumWindows((h, _) =>
+            {
+                try
+                {
+                    if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
+                    Native.GetWindowThreadProcessId(h, out var pid);
+                    if (pid == 0 || pid == self) return true;
+                    if ((Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64() & 0x01000000 /*WS_MAXIMIZE*/) == 0) return true;
+                    if (!Native.GetWindowRect(h, out var r) || r.Width < 200 || r.Height < 120) return true;
+                    var over = _stackBarRight ? r.Right > screenW - edge : r.Left < edge;
+                    if (over)
+                        RunLog.AppendFly($"stackbar: maximized window still over the column pid={pid} " +
+                                         $"rect={r.Left},{r.Top}-{r.Right},{r.Bottom}");
+                }
+                catch { /* 单个窗口读不出来不影响其它 */ }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { /* 只是诊断 */ }
     }
 
     /// <summary>
