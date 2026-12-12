@@ -1825,6 +1825,9 @@ internal sealed class StageManager : IDisposable
         if (w.Minimized) return false;
         try
         {
+            // 录制中的录屏浮窗不参与台前调度：用户录屏时它就贴在屏幕上，被收进右侧堆叠会连录制画面一起乱。
+            // 待机时这扇窗口照旧按老规则判断（ScreenRecorderBridge 只在真录的时候才认这个句柄）。
+            if (ScreenRecorderBridge.IsRecordingOverlay(w.Hwnd)) return true;
             // 菜单/下拉这类 owned popup（WebView2 的 <select> 下拉就是一个）也不能上台：
             // 激活它屏幕上什么都不会变，用户看到的是"点了根本没反应"。统一规则见 RunningApps.IsOwnedPopup。
             if (RunningApps.IsNonAppWindow(w.Hwnd, w.ExePath)) return true;
@@ -1934,6 +1937,10 @@ internal sealed class StageManager : IDisposable
             return;
         }
         _layer?.AnchorBack();
+        // 应用开子窗口（新窗口落在已经在舞台的那一组）：这不是切组，交给 Tick 的 fresh 就地叠在父窗口上。
+        // 不挡住的话下面会走 SwitchToGroupAsync —— 它的 toStage 只认 InStack 的窗口，也就是这扇新窗口自己，
+        // 父窗口和并排的另一组会被一起收进卡片列（12-12 实测：开"打开"对话框，并排直接退掉）。
+        if (w.Fresh && IsGroupOnStage(w.GroupId)) return;
         // 并排时前台切到第三个组（Alt+Tab / 点它的窗口）：收回其它组，恢复单组。
         // 前台属于已在舞台的组（两窗互点）不动，否则并排会被自己点散。
         if (StageGroupCount() > 1 && !IsGroupOnStage(w.GroupId))
@@ -4088,6 +4095,14 @@ internal sealed class StageManager : IDisposable
         if (fgWin == null && fg != IntPtr.Zero && _wins.TryGetValue(fg, out var f)) fgWin = f;
         var target = fgWin ?? fresh[0];
 
+        // 12-12 应用开子窗口（新窗口落在"已经在舞台上"的那一组）：不重排、不收回并排，
+        // 就地叠在父窗口当前位置上。见 StackFreshOnParentAsync。
+        if (IsGroupOnStage(target.GroupId))
+        {
+            await StackFreshOnParentAsync(fresh, target);
+            return;
+        }
+
         var toStage = _groups.FirstOrDefault(g => g.Id == target.GroupId)?.Wins.ToList() ?? new List<Win>();
         if (!toStage.Contains(target)) toStage.Add(target);
         // 同组里已经在舞台上的窗口保持原位（只是重新排版）；
@@ -4098,5 +4113,92 @@ internal sealed class StageManager : IDisposable
             .ToList();
 
         await TransitionAsync(toStack, toStage);
+    }
+
+    /// <summary>
+    /// 应用开子窗口：新窗口属于"已经在舞台上"的那一组（打开/另存为/查找这类 owned 对话框，
+    /// 或微信新开一个聊天窗口）。macOS 台前调度里这种新窗口就地叠在当前窗口上，其余窗口一概不动。
+    /// <para>
+    /// 12-12 用户反馈：并排（Shift+点缩略图）之后应用开子窗口，并排直接退掉了；应用不在正中时
+    /// 开子窗口还会"先移到正中再叠上去"。根因是这类新窗口以前走 SyncFreshAsync 的整组重排：
+    /// 整组按舞台矩形重新摆（父窗口从并排的一栏/原位被挪到舞台正中），并排的另一组被收进卡片列。
+    /// </para>
+    /// 这里只做三件事：子窗口摆到父窗口当前矩形的正中、其余窗口一个像素都不动、
+    /// 不在舞台上那一组的新窗口照旧收进卡片列（它们本来就是刚出现的，没有"演交接"的需求）。
+    /// </summary>
+    private async Task StackFreshOnParentAsync(List<Win> fresh, Win target)
+    {
+        var placed = new List<(Win W, WRect To)>();
+        var park = new List<Win>();
+        var v = _layout.Virtual;
+        foreach (var w in fresh)
+        {
+            if (!IsGroupOnStage(w.GroupId)) { park.Add(w); continue; }   // 别的组的新窗口：照旧进卡片列
+            var anchor = AnchorForFresh(w) ?? target;
+            var baseRect = CurrentRectOf(anchor);
+            // 子窗口用自己的尺寸（对话框按内容定好大小），父窗口只有一个位置给参考：两者中心对齐
+            var size = w.SizePx.Width > 8 && w.SizePx.Height > 8 ? w.SizePx : baseRect;
+            var x = baseRect.Left + (baseRect.Width - size.Width) / 2;
+            var y = baseRect.Top + (baseRect.Height - size.Height) / 2;
+            // 比屏幕还大时也别把它钳到屏幕外：对话框露出一半就点不到按钮了
+            x = Math.Clamp(x, v.Left, Math.Max(v.Left, v.Right - size.Width));
+            y = Math.Clamp(y, v.Top, Math.Max(v.Top, v.Bottom - size.Height));
+            placed.Add((w, new WRect(Math.Round(x), Math.Round(y),
+                Math.Round(size.Width), Math.Round(size.Height))));
+        }
+        // 先记账再搬：这扇窗口属于舞台（不在卡片列），下一次 Tick 看到它时不会再当成新窗口。
+        // Fresh 清掉是因为它已经落到位置上了，之后再切组/重排要按普通舞台窗口走。
+        foreach (var (w, to) in placed)
+        {
+            w.InStack = false;
+            w.Parked = false;
+            w.Fresh = false;
+            RunLog.AppendFly($"stage: child window stacked hwnd={w.Hwnd} " +
+                             $"exe={System.IO.Path.GetFileName(w.ExePath)} " +
+                             $"rect={RunLog.F(to.Left)},{RunLog.F(to.Top)} {RunLog.F(to.Width)}x{RunLog.F(to.Height)} " +
+                             $"stagedGroups={StageGroupCount()} (stage layout kept)");
+        }
+        foreach (var w in park) w.InStack = true;
+        // 挂起的"切组"是这扇子窗口自己触发的（OnForeground）：别让它待会儿把父窗口顶掉
+        if (_pendingGroupId == target.GroupId) _pendingGroupId = 0;
+        _stageGroupsSeen = StageGroupCount();
+        await RestoreWindowsAsync(placed);
+        if (park.Count > 0)
+            await Task.Run(() => Parallel.ForEach(park, new ParallelOptions { MaxDegreeOfParallelism = 4 },
+                w => { try { Park(w); } catch { /* 单扇失败不影响其它 */ } }));
+        PushScene(null);
+    }
+
+    /// <summary>
+    /// 子窗口该叠在哪扇窗口上：优先它的 owner（真对话框都有），拿不到就按这一组舞台窗口的 z 序最上面那扇。
+    /// </summary>
+    private Win? AnchorForFresh(Win child)
+    {
+        try
+        {
+            var owner = Native.GetWindow(child.Hwnd, Native.GW_OWNER);
+            if (owner != IntPtr.Zero && owner != child.Hwnd &&
+                _wins.TryGetValue(owner, out var ow) && !ow.InStack)
+                return ow;
+        }
+        catch { /* 拿不到 owner 就退回组内 z 序 */ }
+        var g = _groups.FirstOrDefault(x => x.Id == child.GroupId);
+        if (g == null) return null;
+        var onStage = g.Wins.Where(w => w != child && !w.InStack).ToList();
+        if (onStage.Count == 0) return null;
+        var live = onStage.Where(w => !w.Parked && !Native.IsIconic(w.Hwnd)).ToList();
+        return TopmostOf(live) ?? live.FirstOrDefault() ?? onStage[0];
+    }
+
+    /// <summary>窗口此刻在屏幕上的矩形（拿不到有效值就退回记账的 RectPx）。</summary>
+    private static WRect CurrentRectOf(Win w)
+    {
+        try
+        {
+            var cur = RunningApps.VisibleRectPx(w.Hwnd);
+            if (cur != null && RunningApps.IsUsableRect(cur.Value)) return cur.Value;
+        }
+        catch { /* 读不到就用记账值 */ }
+        return w.RectPx;
     }
 }

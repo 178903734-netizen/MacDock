@@ -55,6 +55,12 @@ internal sealed class StageLayout
     /// </summary>
     public double ShadowReserve => (34 + 26) * Dpi + CardWidth * 0.14;
 
+    /// <summary>
+    /// 卡片列到舞台边线的距离（物理像素，就是那一圈边距）。渲染层靠舞台的那一侧最多留到这里：
+    /// 这层窗口的空白处不传点击给别的进程（见 StageLayer.OnWndProc），再多留一像素都是吃点击的死区。
+    /// </summary>
+    public double StageMargin => MarginDip * Dpi;
+
     public static StageLayout Compute(double dpi, bool right = false)
     {
         if (dpi <= 0.1) dpi = 1;

@@ -70,6 +70,19 @@ internal sealed class MenuBarWindow : Window
     internal static readonly Brush W40 = Frozen(0x66, 0xFF, 0xFF, 0xFF);
     internal static readonly Brush W12 = Frozen(0x1F, 0xFF, 0xFF, 0xFF);
     internal static readonly Brush Accent = Frozen(0xFF, 0x0A, 0x84, 0xFF);
+    /// <summary>录制红点：#FF3B30（对深色顶栏底 ≥3:1，见 CHANGELOG 实测）。</summary>
+    internal static readonly Brush RecRed = Frozen(0xFF, 0xFF, 0x3B, 0x30);
+    /// <summary>录制收尾时的「保存中…」灰字：比正文暗一档，明确"已经在存了"。</summary>
+    internal static readonly Brush RecMuted = Frozen(0xFF, 0xA8, 0xAE, 0xB8);
+    /// <summary>顶栏计时要等宽，秒数跳动时整条顶栏不能抖（Consolas 系统自带，不装字体）。</summary>
+    internal static readonly FontFamily MonoFont = new("Consolas, Cascadia Mono, Courier New");
+    /// <summary>
+    /// 录制项的深色小底片。顶栏默认是「无背景」模式（Plain，直接压在壁纸上），
+    /// 只靠投影的白字/红点在亮壁纸上会糊（实测红点对亮蓝天壁纸只有 1.36:1），
+    /// 所以这一项自带一块 90% 黑底，任何壁纸下红点≥3:1、文字≥4.5:1。
+    /// </summary>
+    internal static readonly Brush RecChip = Frozen(0xE6, 0x0A, 0x0A, 0x0E);
+    internal static readonly Brush RecChipHover = Frozen(0xF2, 0x24, 0x24, 0x2C);
     internal static readonly FontFamily UiFont = new("Microsoft YaHei UI, Segoe UI");
 
     // ---------------- 状态 ----------------
@@ -226,6 +239,14 @@ internal sealed class MenuBarWindow : Window
     Border _clockItem = null!;
     readonly List<(string Key, Border Item)> _toggleItems = new();
 
+    // ---- 录制中的顶栏项（录屏软件通过命名管道推过来的，见 ScreenRecorderBridge）----
+    Border _recItem = null!;
+    Border _recDot = null!;
+    TextBlock _recTime = null!;
+    Storyboard? _recBreath;
+    /// <summary>上一次"该不该显示红点"，用来决定淡入还是淡出（重复事件不重播动画）。</summary>
+    bool _recShown;
+
     // ---------------- 图标几何（24×24，线性 1.5px，仿 SF Symbols） ----------------
     const string GBluetooth = "M7 7 L17 17 L12 21 L12 3 L17 7 L7 17";
     const string GSpeaker = "M4 9 L4 15 L7.5 15 L13 19 L13 5 L7.5 9 Z";
@@ -294,6 +315,11 @@ internal sealed class MenuBarWindow : Window
         // 设置中心改「顶栏显示哪些图标」时立刻生效（设置窗口和顶栏同进程，回调就在 UI 线程上）
         AppSettings.Changed += OnSettingsChanged;
         Closed += (_, _) => AppSettings.Changed -= OnSettingsChanged;
+
+        // 录屏软件推过来的录制状态（管道在 App 启动时就起好了，这里先补一次当前状态再订阅）
+        ApplyRecorderState();
+        ScreenRecorderBridge.Changed += OnScreenRecorderChanged;
+        Closed += (_, _) => ScreenRecorderBridge.Changed -= OnScreenRecorderChanged;
         RunLog.AppendFly($"menubar: volume={_volume} brightness={(_brightnessSupported ? _brightness.ToString("0") : "unsupported")} apps={_apps.Count} ime={_imes.Count} notifAllowed={_notifAllowed}");
         _ = SyncBluetoothAsync();
         _ = SyncWifiAsync();
@@ -621,6 +647,39 @@ internal sealed class MenuBarWindow : Window
         _ccItem = Item(ControlCenterIcon(), () => Toggle(PanelKind.ControlCenter), "控制中心");
         _right.Children.Add(_ccItem);
 
+        // 录制中：图标组最右、时钟分隔线左侧。只有真的在录时才出现（待机/选源/倒计时都没有），
+        // 点它就是"停止录制"——收尾交给录屏软件自己（它录完会弹编辑器）。
+        _recDot = new Border
+        {
+            Width = 8, Height = 8, CornerRadius = new CornerRadius(4),
+            Background = RecRed,
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+        };
+        // 计时用等宽字 + 固定宽度：秒数从 09:59 走到 10:00 时整条顶栏不会跟着抖
+        _recTime = new TextBlock
+        {
+            Text = "00:00",
+            FontFamily = MonoFont,
+            FontSize = 12,
+            Foreground = _barIconBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0),
+            MinWidth = 38,
+            TextAlignment = TextAlignment.Center,
+        };
+        var recBox = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        recBox.Children.Add(_recDot);
+        recBox.Children.Add(_recTime);
+        _recItem = Item(recBox, ClickRecItem, "停止录制", new Thickness(7, 0, 7, 0));
+        _recItem.Visibility = Visibility.Collapsed;
+        _recItem.Opacity = 0;
+        // 悬停仍然沿用现有项的样式（变亮的胶囊），只是基色是这块深色底
+        _recItem.Background = RecChip;
+        _recItem.MouseEnter += (_, _) => _recItem.Background = RecChipHover;
+        _recItem.MouseLeave += (_, _) => _recItem.Background = RecChip;
+        _right.Children.Add(_recItem);
+
         // 时间（macOS 新版：点时间开通知中心）
         _clock = new TextBlock
         {
@@ -657,6 +716,7 @@ internal sealed class MenuBarWindow : Window
         _toggleItems.Add(("taskbar", _taskbarItem));
         _toggleItems.Add(("stage", _stageItem));
         _toggleItems.Add(("cc", _ccItem));
+        _toggleItems.Add(("rec", _recItem));
         _toggleItems.Add(("clock", _clockItem));
         ApplyBarVisibility();
 
@@ -877,6 +937,104 @@ internal sealed class MenuBarWindow : Window
     /// 按设置把顶栏的项逐个显隐（设置页勾选后立刻生效，不需要重启）。
     /// 「任务栏开关」还多一个前提：只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在）。
     /// </summary>
+    // ---------------- 录制中的顶栏项 ----------------
+
+    /// <summary>点红点 = 停止录制。收尾和弹编辑器都由录屏软件自己做（它收到 stop 后走原有 finishRecording）。</summary>
+    void ClickRecItem()
+    {
+        var state = ScreenRecorderBridge.Last;
+        if (state == null || state.State != "recording") return; // 已经在保存中，别重复按
+        ScreenRecorderBridge.RequestStop();
+        // 立刻给反馈：红点先转成「保存中…」，等录屏软件把 stopping 推过来也是同一套
+        ShowRecTime("保存中…", true);
+    }
+
+    /// <summary>把桥接状态刷到顶栏（连接/断开/每秒 elapsed 都走这里）。</summary>
+    void ApplyRecorderState()
+    {
+        var state = ScreenRecorderBridge.Last;
+        var active = ScreenRecorderBridge.Connected && state != null
+                     && (state.State == "recording" || state.State == "stopping");
+        if (active)
+        {
+            if (state!.State == "stopping") ShowRecTime("保存中…", true);
+            else ShowRecTime(FormatElapsed(state.Elapsed), false);
+        }
+        var show = active && AppSettings.Current.BarShown("rec");
+        UpdateRecVisibility(show);
+    }
+
+    static string FormatElapsed(double seconds)
+    {
+        var total = (int)Math.Max(0, Math.Floor(seconds));
+        return $"{total / 60:00}:{total % 60:00}";
+    }
+
+    void ShowRecTime(string text, bool saving)
+    {
+        if (!string.Equals(_recTime.Text, text, StringComparison.Ordinal)) _recTime.Text = text;
+        // 保存中：静止的灰字；录制中：红点 + 白字，红点在呼吸
+        _recDot.Visibility = saving ? Visibility.Collapsed : Visibility.Visible;
+        _recTime.Foreground = saving ? RecMuted : _barIconBrush;
+        _recTime.Margin = saving ? new Thickness(0, 0, 0, 0) : new Thickness(6, 0, 0, 0);
+    }
+
+    /// <summary>出现/消失都走 150ms 淡入淡出；已经在目标状态就不重播（每秒刷 elapsed 时不会闪）。</summary>
+    void UpdateRecVisibility(bool show)
+    {
+        if (_recItem == null) return;
+        if (show == _recShown && (show ? _recItem.Visibility == Visibility.Visible : _recItem.Visibility != Visibility.Visible))
+            return;
+        _recShown = show;
+        var fade = new DoubleAnimation
+        {
+            To = show ? 1 : 0,
+            Duration = TimeSpan.FromMilliseconds(150),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        if (show)
+        {
+            _recItem.Visibility = Visibility.Visible;
+            StartRecBreath();
+        }
+        else
+        {
+            StopRecBreath();
+            fade.Completed += (_, _) =>
+            {
+                if (!_recShown) _recItem.Visibility = Visibility.Collapsed;
+            };
+        }
+        _recItem.BeginAnimation(OpacityProperty, fade);
+    }
+
+    /// <summary>红点呼吸：1.2 秒一个来回，最暗 0.6（再暗就看不出"红"了）。</summary>
+    void StartRecBreath()
+    {
+        if (_recBreath != null) return;
+        var breath = new DoubleAnimation
+        {
+            From = 1, To = 0.6,
+            Duration = TimeSpan.FromMilliseconds(600),
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+        };
+        _recBreath = new Storyboard();
+        _recBreath.Children.Add(breath);
+        Storyboard.SetTarget(breath, _recDot);
+        Storyboard.SetTargetProperty(breath, new PropertyPath(OpacityProperty));
+        _recBreath.Begin();
+    }
+
+    void StopRecBreath()
+    {
+        if (_recBreath == null) return;
+        _recBreath.Stop();
+        _recBreath = null;
+        _recDot.BeginAnimation(OpacityProperty, null);
+        _recDot.Opacity = 1;
+    }
+
     void ApplyBarVisibility()
     {
         if (_toggleItems.Count == 0) return;
@@ -885,6 +1043,8 @@ internal sealed class MenuBarWindow : Window
         foreach (var (key, item) in _toggleItems)
         {
             if (item == null) continue;
+            // 录制项自己管显隐（红点是"只在录制时出现"，而且要走淡入淡出），这里只把它重新算一遍
+            if (key == "rec") { ApplyRecorderState(); continue; }
             var show = cfg.BarShown(key);
             if (key == "taskbar" && !dockRunning) show = false;
             if (key == "stage" && !dockRunning) show = false;
@@ -901,6 +1061,16 @@ internal sealed class MenuBarWindow : Window
     }
 
     /// <summary>设置中心改了顶栏相关设置：重排一遍就行，别整条重建（会闪）。</summary>
+    /// <summary>录屏软件的状态变了（管道在后台线程触发）：切回 UI 线程刷红点。</summary>
+    void OnScreenRecorderChanged()
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try { ApplyRecorderState(); }
+            catch (Exception ex) { RunLog.AppendFly("menubar: apply recorder state failed " + ex.Message); }
+        }));
+    }
+
     void OnSettingsChanged()
     {
         try { ApplyBarVisibility(); }

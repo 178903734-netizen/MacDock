@@ -32,6 +32,9 @@ public partial class App : Application
         // 设置中心里的外观/开关：所有窗口（Dock / 顶栏 / 设置中心）都从这里读
         AppSettings.Load();
 
+        // 录屏软件的状态通道（顶栏红点）：先起服务端，顶栏一建好就能补到当前状态
+        ScreenRecorderBridge.Start();
+
         // .NET Core 默认不带 GB2312，启动台的拼音搜索要靠它
         try
         {

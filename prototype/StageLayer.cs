@@ -347,8 +347,11 @@ float4 PSMain(VSOut i) : SV_Target
     private int _vx, _vy, _vw, _vh;
     /// <summary>缩略图列在哪一侧（决定透视的"侧身"方向和角标挂哪一角）。</summary>
     private bool _right;
-    /// <summary>背景层四周的留白（阴影+展开）和角标外悬量：换边时用它重算背景层的 X。</summary>
-    private int _pad, _badge;
+    /// <summary>
+    /// 背景层的留白（物理像素）：_pad = 阴影 + 悬停展开（靠屏幕外那侧和上下），_badge = 角标外悬量，
+    /// _stagePad = 靠舞台那侧到舞台边线。换边时用它们重算背景层的 X。
+    /// </summary>
+    private int _pad, _badge, _stagePad;
     /// <summary>
     /// 避让会话期间背景层被抬到了 TOPMOST：缩略图滑回来时必须压在应用窗口上面，还得能点选。
     /// 会话结束（指针离开列附近 + 整列已滑回原位）才放回"所有应用窗口下面"。
@@ -405,9 +408,13 @@ float4 PSMain(VSOut i) : SV_Target
         catch { /* 摆不回去也不影响下一帧渲染 */ }
     }
 
-    /// <summary>背景层左上角的 X（物理像素）。左列时角标悬在卡片左缘外侧，右列时悬在右缘外侧。</summary>
-    private int BackX(StageLayout layout) =>
-        (int)Math.Floor(layout.Right ? layout.CardLeft - _pad : layout.CardLeft - _pad - _badge);
+    /// <summary>
+    /// 背景层左上角的 X（物理像素）。靠屏幕外那侧留 _pad + _badge（角标悬在卡片靠外那一边的外侧），
+    /// 靠舞台那侧留 _stagePad：左列时窗口右缘 = 卡片右缘 + _stagePad，右列时窗口左缘 = 卡片左缘 - _stagePad。
+    /// </summary>
+    private int BackX(StageLayout layout) => layout.Right
+        ? (int)Math.Floor(layout.CardLeft + layout.CardWidth) + _pad + _badge - _back.W
+        : (int)Math.Floor(layout.CardLeft - _pad - _badge);
 
     /// <summary>最新场景里"能吃点击的卡片矩形"（屏幕物理像素）+ 对应 id。渲染线程写、UI 线程读。</summary>
     private readonly object _hitLock = new();
@@ -489,13 +496,20 @@ float4 PSMain(VSOut i) : SV_Target
             // 过渡层盖整个虚拟屏（代理要飞到舞台上）。
             _fly.X = _vx; _fly.Y = _vy; _fly.W = _vw; _fly.H = _vh;
             // 背景层只盖缩略图列：卡片只占屏幕一条，4K 全屏 swapchain 每帧要合成 830 万像素，
-            // 缩到列宽之后只有 ~1/7。顺带的好处是它不再压在舞台/桌面上，命中判定范围也小了一圈。
+            // 缩到列宽之后只有 ~1/7。命中判定范围也跟着小一圈。
             //
-            // 尺寸对左右两边是同一个值（列宽、列高、阴影留白都跟贴哪一侧无关），只有 X 不同 ——
+            // 尺寸对左右两边是同一个值（列宽、列高、两侧留白都跟贴哪一侧无关），只有 X 不同 ——
             // 所以换边时整块平移窗口就行，swapchain 一次定死永不 resize（resize 会冻结 86~133ms）。
             _pad = (int)Math.Ceiling(layout.ShadowReserve);
             _badge = (int)Math.Ceiling(layout.BadgeSize * (StageLayout.BadgeOverhang + 0.1));
-            _back.W = (int)Math.Ceiling(layout.CardWidth) + _pad * 2 + _badge;
+            // 靠屏幕外的那一侧留 _pad + _badge（阴影、悬停展开、角标悬出）；靠舞台的那一侧只留到
+            // 舞台边线（12-12）。这层窗口里没画卡片的像素并不"穿透"：WM_NCHITTEST 回 HTTRANSPARENT
+            // 只会接着问本线程里压在下面的窗口，传不到别的进程 —— 窗口矩形盖住哪里，哪里的点击就被吃掉。
+            // 以前两侧各留 _pad，右缘到 x=483，压进舞台 114px：贴着列放的窗口，左缘的按钮（浏览器后退
+            // 之类）落在这一条里就点不动，挪远一点才点得到。卡片朝舞台那侧的阴影是 35px 渐隐，
+            // 截在边线（31px）处透明度只剩 ~1.6%，看不出切边。
+            _stagePad = (int)Math.Floor(layout.StageMargin);
+            _back.W = (int)Math.Ceiling(layout.CardWidth) + _pad + _badge + _stagePad;
             _back.H = (int)Math.Ceiling(layout.ColumnBottom - layout.ColumnTop) + _pad * 2;
             _back.X = BackX(layout);
             _back.Y = (int)Math.Floor(layout.ColumnTop) - _pad;
@@ -550,8 +564,8 @@ float4 PSMain(VSOut i) : SV_Target
         if (Native.RegisterClassExW(ref wc) == 0)
             RunLog.AppendFly($"stage: RegisterClassEx failed err={Marshal.GetLastWin32Error()}");
 
-        // 背景层：要收点击（点堆叠 = 切换，点空白 = 显示桌面），所以不能点穿透，也不能抢焦点。
-        // 12-06 起它只盖缩略图列（不再全屏）：舞台和桌面都不在它下面，命中判定范围也小了一圈。
+        // 背景层：要收点击（点堆叠 = 切换），所以不能点穿透，也不能抢焦点。
+        // 12-06 起它只盖缩略图列（不再全屏），12-12 起靠舞台一侧只留到舞台边线：舞台里的点击都归应用窗口。
         _back.Hwnd = Native.CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             className, "", WS_POPUP, _back.X, _back.Y, _back.W, _back.H,
@@ -588,10 +602,10 @@ float4 PSMain(VSOut i) : SV_Target
 
         if (msg == WM_MOUSEACTIVATE) return new IntPtr(3);         // 点了也别抢焦点
 
-        // 只有卡片本身吃鼠标，其余地方一律 HTTRANSPARENT（穿透给下面的窗口）。
-        //
-        // 背景层现在只盖缩略图列，但列里的空白同样要穿透 —— 否则用户点在卡片缝隙里
-        // 就被我们吃掉，表现成"在主应用里点东西，反而变成了切换应用"。
+        // 只有卡片本身吃鼠标，其余地方一律回 HTTRANSPARENT。注意它不是"穿透给下面的窗口"：
+        // 系统只接着问本线程里压在下面的窗口（这儿没有），传不到别的进程 —— 意思是"这一下不处理"。
+        // 点在卡片缝隙里不能当成点卡片，否则用户"在主应用里点东西，反而变成了切换应用"。
+        // 也正因为空白处是吃点击而不是穿透，窗口矩形本身不能压到舞台上（见 Initialize，12-12）。
         if (msg == WM_NCHITTEST)
         {
             // WM_NCHITTEST 的 lParam 是屏幕坐标（本窗口无边框，客户区起点就是 _back.X,_back.Y）
@@ -689,6 +703,12 @@ float4 PSMain(VSOut i) : SV_Target
     // ---------------- 拖拽避让（把窗口拖到缩略图列上，整列让开；鼠标移过来再滑回来） ----------------
 
     private volatile bool _stackDodged;
+    /// <summary>调度器最近一次 Show() 要不要背景层。渲染线程只会在这之上做"滑出屏幕停稳后临时藏起来"。</summary>
+    private volatile bool _backWanted;
+    /// <summary>整列已经滑出屏幕并停稳，背景层窗口先藏着（见 RenderFrameOnce 末尾）。</summary>
+    private volatile bool _hideDodged;
+    /// <summary>上一帧是不是也"整列已让开且没有动画"：躲开刚开始让开、避让目标还没交给弹簧的那一帧。</summary>
+    private bool _dodgeSettledPrev;
     /// <summary>这个时刻（_clock 毫秒）之前不把左键按下当成拖拽：刚点了卡片，整列正在重新落位。</summary>
     private long _dodgeHoldUntil;
     private Native.POINT _lastPt;
@@ -1294,7 +1314,8 @@ float4 PSMain(VSOut i) : SV_Target
     /// <summary>显示/隐藏两层。过渡层只在有"盖在真窗口上面的代理"时才显示。</summary>
     public void Show(bool back, bool fly)
     {
-        ShowLayer(_back, back);
+        _backWanted = back;
+        ShowLayer(_back, back && !_hideDodged);   // 整列滑出屏幕停稳期间不显示，见 RenderFrameOnce 末尾
         ShowLayer(_fly, fly || HoldFly);   // 盖子期间过渡层必须一直显示：别的流程收尾别把它关掉
         _wake.Set();          // 刚显示的层要立刻画一帧：渲染线程空闲时是无限等待，得叫醒它
     }
@@ -1559,6 +1580,20 @@ float4 PSMain(VSOut i) : SV_Target
 
         anyAnim = _back.Animating || _fly.Animating;
         IsAnimating = anyAnim;
+
+        // 整列已经滑出屏幕、停稳了：背景层窗口里什么都不画，可矩形还压在窗口上面，空白处的点击
+        // 传不到别的进程（见 OnWndProc）—— 被它盖住的那扇窗口贴着列那一条就点不动，整屏无边框
+        // 窗口（避让不弹回的那种）左缘的按钮同理。停稳后把背景层藏起来，要弹回来时再显示。
+        // 要连续两帧都"已让开且没有动画"才算停稳：刚开始让开的那一帧避让目标还没交给弹簧，
+        // 这时藏会把滑出的动画整个藏掉。过渡层（代理、切桌面盖子）是另一扇窗口，不受影响。
+        var settledDodged = _stackDodged && !anyAnim;
+        var hideBack = settledDodged && _dodgeSettledPrev;
+        _dodgeSettledPrev = settledDodged;
+        if (hideBack != _hideDodged)
+        {
+            _hideDodged = hideBack;
+            try { _ui?.BeginInvoke(new Action(() => { try { ShowLayer(_back, _backWanted && !_hideDodged); } catch { } })); } catch { }
+        }
 
         // 避让会话收尾：整列已经滑回原位、指针离开了列附近、列上也没有界面压着
         // → 把背景层放回"所有应用窗口下面"。
