@@ -43,9 +43,12 @@ $distDir   = Join-Path $scriptDir 'dist'
 $versionFile = Join-Path $protoDir 'version.txt'
 if (!(Test-Path $versionFile)) { throw "缺少版本号文件：$versionFile" }
 $localVersion = (Get-Content $versionFile -Raw).Trim()
-$version = if ($Version) { $Version } else { $localVersion }
+# 注意：PowerShell 变量名不区分大小写，$version 与 param 的 $Version 是同一个变量。
+# 一旦执行下面的赋值，"是否传了 -Version" 就再也判断不出来 —— 所以先记一个布尔。
+$isReleaseBuild = [bool]$Version
+$version = if ($isReleaseBuild) { $Version } else { $localVersion }
 if ($version -notmatch '^\d+\.\d+\.\d+') { throw "版本号不符合 x.y.z：'$version'" }
-if ($Version -and $version -ne $localVersion) {
+if ($isReleaseBuild) {
     Write-Host "版本号：$version（-Version 指定；本地 version.txt 仍为 $localVersion）"
 } else {
     Write-Host "版本号：$version（来自 version.txt）"
@@ -55,6 +58,10 @@ if ($Version -and $version -ne $localVersion) {
 # 没装 .NET 8 的机器就会在那一步打不开 —— 安装器打不开等于整包废掉。
 $scFlag    = if ($SelfContained) { 'true' } else { 'false' }
 $outSuffix = if ($SelfContained) { '-full' } else { '' }
+# 本地打包（没传 -Version）时文件名带时间戳，同一天打多次也不会互相覆盖：
+#   MacDock-Setup-1.0.0+20261213-1502.exe
+# 传 -Version（发布构建）时保持精确文件名 —— publish-update.ps1 按这个名字找包。
+$outStamp  = if ($isReleaseBuild) { '' } else { '+{0:yyyyMMdd-HHmm}' -f (Get-Date) }
 if ($SelfContained) {
     Write-Host '自包含模式：三个工程都带 .NET 8 运行时，体积大，目标机无需安装运行时' -ForegroundColor Yellow
 }
@@ -89,7 +96,7 @@ if ($LASTEXITCODE -ne 0) { throw '安装程序编译失败' }
 
 Write-Host '== 5/5 输出到 dist =='
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-$out = Join-Path $distDir ("MacDock-Setup-$version$outSuffix.exe")
+$out = Join-Path $distDir ("MacDock-Setup-$version$outStamp$outSuffix.exe")
 Copy-Item (Join-Path $setupDir 'MacDockSetup.exe') $out -Force
 $mb = [Math]::Round((Get-Item $out).Length / 1MB, 1)
 Write-Host "完成：$out （$mb MB）"

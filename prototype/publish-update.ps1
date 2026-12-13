@@ -19,6 +19,8 @@ param(
     # 发布版本号（如 1.0.1）。不传就用 version.txt 的本地打包版本：
     # 本地打包固定 1.0.0，上传版本从 1.0.1 起递增。
     [string]$Version = "",
+    # 发布号自动递增：读线上清单的 version，patch+1（1.0.4 → 1.0.5）。推荐用它，不用记数字。
+    [switch]$NextPatch,
     [switch]$SkipUpload,
     [string]$Osutil = "",
     [string]$Bucket = "macdock-dl",
@@ -35,12 +37,44 @@ $versionFile = Join-Path $protoDir 'version.txt'
 # ── 1. 版本号 ─────────────────────────────────────────────
 if (!(Test-Path $versionFile)) { throw "缺少 $versionFile" }
 $localVersion = (Get-Content $versionFile -Raw).Trim()
-$version = if ($Version) { $Version } else { $localVersion }
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号必须是 x.y.z，当前是 '$version'" }
-Write-Host "== 发布版本 $version ==" -ForegroundColor Cyan
-if ($Version -and $version -ne $localVersion) {
-    Write-Host "   本地 version.txt 是 $localVersion，本次构建按 -Version 出 $version" -ForegroundColor DarkGray
+
+if ($Version -and $NextPatch) { throw "-Version 和 -NextPatch 只能给一个" }
+if (!$Version -and !$NextPatch) {
+    throw @"
+发布必须显式指定版本号，二选一：
+  -NextPatch           线上版本 patch+1（推荐，不用记数字）
+  -Version 1.0.5       指定版本号（必须大于线上版本）
+
+version.txt 里的 $localVersion 只是本地打包版本，拿它发布会让线上版本号回退。
+"@
 }
+
+# 线上清单是"已经发到哪个版本"的唯一权威，也是版本号校验的基准
+$manifestUrl = "https://$Bucket.$Endpoint/update.json"
+try {
+    $online = Invoke-RestMethod -Uri $manifestUrl -Headers @{ 'Cache-Control' = 'no-store' } -TimeoutSec 20
+}
+catch {
+    throw "读不到线上清单 $manifestUrl，无法确定版本号（网络/ossutil 是否可用？）：$($_.Exception.Message)"
+}
+if (!$online.version) { throw "线上清单里没有 version 字段：$manifestUrl" }
+$onlineVersion = [string]$online.version
+Write-Host "== 线上版本 $onlineVersion（$($online.publishedAt)）==" -ForegroundColor DarkGray
+
+if ($NextPatch) {
+    $v = [version]$onlineVersion
+    $version = "$($v.Major).$($v.Minor).$($v.Build + 1)"
+    Write-Host "   -NextPatch：$onlineVersion → $version"
+} else {
+    $version = $Version
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号必须是 x.y.z，当前是 '$version'" }
+    if ([version]$version -le [version]$onlineVersion) {
+        throw "版本号 $version 必须大于线上版本 $onlineVersion，否则已装用户永远收不到更新。想自动加一版用 -NextPatch。"
+    }
+    Write-Host "   -Version：$version（大于线上 $onlineVersion）"
+}
+
+Write-Host "== 发布版本 $version ==" -ForegroundColor Cyan
 
 # ── 2. 构建安装包 ─────────────────────────────────────────
 Write-Host "`n== 1/4 构建安装包 ==" -ForegroundColor Cyan
