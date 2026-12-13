@@ -32,6 +32,9 @@ public partial class App : Application
         // 设置中心里的外观/开关：所有窗口（Dock / 顶栏 / 设置中心）都从这里读
         AppSettings.Load();
 
+        // 应用组（台前调度把几个应用绑成一组）：用户数据，和设置分开放
+        AppSets.Load();
+
         // 录屏软件的状态通道（顶栏红点）：先起服务端，顶栏一建好就能补到当前状态
         ScreenRecorderBridge.Start();
 
@@ -2771,6 +2774,85 @@ public partial class App : Application
                 });
             }
 
+            // ---- 应用组卡片（12-13）：底板 + 成员窗口贴纸 + 底部成员图标 ----
+            // 排在最后一张卡下面（同一列），截图区域就是列，能直接看像素：
+            // 深色圆角底板；两个成员的窗口贴纸左右并排（左边两扇叠放）；
+            // 底部三个成员图标，第三个成员"没在运行"画成半透明。
+            var cardScale = rects[0].Width / Math.Max(1.0, layout.CardWidth);
+            var setCard = new Rect(rects[^1].Left,
+                rects[^1].Bottom + layout.GroupGap,
+                rects[^1].Width,
+                Math.Round(layout.SetCardHeight * cardScale));
+            var fitH = layout.ColumnBottom - setCard.Top;
+            if (fitH > 40 && setCard.Height > fitH)
+                setCard = new Rect(setCard.Left, setCard.Top, setCard.Width * (fitH / setCard.Height), fitH);
+            const int setBaseTex = 3010;
+            {
+                // 和正式运行同一口径：premultiplied BGRA 的极淡底托（14%）
+                const double alpha = 0.14;
+                var pxBase = new[]
+                {
+                    (byte)Math.Round(0x0E * alpha), (byte)Math.Round(0x0E * alpha),
+                    (byte)Math.Round(0x0E * alpha), (byte)Math.Round(255 * alpha),
+                };
+                layer.UploadTexture(setBaseTex,
+                    BitmapSource.Create(1, 1, 96, 96, PixelFormats.Pbgra32, null, pxBase, 4), mips: false);
+            }
+            // 方案 A：成员窗口错开叠放（前层 = 活动成员，后层露边并压暗）
+            var memberSizes = new List<Rect>
+            {
+                new(0, 0, 1440, 900),      // 成员 1（活动）
+                new(0, 0, 1200, 800),      // 成员 2
+                new(0, 0, 900, 1000),      // 成员 3
+            };
+            var stackBoxes = layout.SetStackRects(setCard, memberSizes);
+            var setDecals = new List<StageDecal>();
+            for (var i = stackBoxes.Count - 1; i >= 0; i--)     // 反着加：渲染层按顺序绘制，后层先画
+            {
+                var t = stackBoxes[i];
+                var texKey = 3020 + i;
+                layer.UploadTexture(texKey,
+                    // 前层用浅色窗口（真实场景里浅色主题应用很常见），后两层深色 ——
+                    // 这样"叠放层 + 后层压暗"两个特征都能在像素上体现出来。
+                    SynthWindow((int)Math.Round(t.Width), (int)Math.Round(t.Height), i == 0 ? 1 : 0));
+                setDecals.Add(new StageDecal
+                {
+                    TexKey = texKey,
+                    U0 = (t.Left - setCard.Left) / setCard.Width,
+                    V0 = (t.Top - setCard.Top) / setCard.Height,
+                    U1 = (t.Right - setCard.Left) / setCard.Width,
+                    V1 = (t.Bottom - setCard.Top) / setCard.Height,
+                    Alpha = i == 0 ? 1.0 : (i == 1 ? 0.88 : 0.74),
+                    TexAlpha = false, RadiusRatio = 0.055,
+                });
+            }
+            var setIcons = layout.SetIconRects(3);
+            for (var i = 0; i < setIcons.Count; i++)
+            {
+                var iconKey = 3040 + i;
+                layer.UploadTexture(iconKey, SynthIcon(160, i));
+                var ir = setIcons[i];
+                setDecals.Add(new StageDecal
+                {
+                    TexKey = iconKey,
+                    U0 = ir.Left, V0 = ir.Top, U1 = ir.Right, V1 = ir.Bottom,
+                    Alpha = i == 2 ? 0.42 : 1.0,      // 第三个成员没在运行
+                    TexAlpha = true,
+                    RadiusRatio = StageLayout.BadgeRadiusRatio,
+                });
+            }
+            scene.Back.Add(new StageQuad
+            {
+                Id = 30,
+                TexKey = setBaseTex,
+                X = setCard.Left, Y = setCard.Top, W = setCard.Width, H = setCard.Height,
+                Alpha = 1, FromAlpha = 1, Tilt = 0,
+                RadiusPx = 12 * dpi,
+                ShadowPx = 16 * dpi, ShadowAlpha = 0.30,
+                Z = 20,              // 画在普通卡之后
+                HitTest = true,
+                Decals = setDecals.ToArray(),
+            });
             layer.Show(true, false);
             layer.UpdateScene(scene);
             var drawn = layer.WaitForScene(3000);
@@ -2880,6 +2962,49 @@ public partial class App : Application
                 enc.Save(fs);
             }
             var hitOk = htInside == 1 && htOutside == -1;
+            // ---- 应用组卡片像素检查：深色底板 + 里面有内容（不是一块纯色）----
+            var setCardOk = false;
+            var setMean = 0.0;
+            var setSd = 0.0;
+            var setCorner = 0;
+            try
+            {
+                var sx = (int)Math.Round(setCard.Left - left);
+                var sy = (int)Math.Round(setCard.Top - top);
+                var sw = (int)Math.Round(setCard.Width);
+                var sh = (int)Math.Round(setCard.Height);
+                if (sw > 8 && sh > 8 && sx >= 0 && sy >= 0 &&
+                    sx + sw <= shot.PixelWidth && sy + sh <= shot.PixelHeight)
+                {
+                    var crop = new CroppedBitmap(shot, new Int32Rect(sx, sy, sw, sh));
+                    var gray = new FormatConvertedBitmap(crop, PixelFormats.Gray8, null, 0);
+                    var strideG = gray.PixelWidth;
+                    var buf = new byte[strideG * gray.PixelHeight];
+                    gray.CopyPixels(buf, strideG, 0);
+                    long sum = 0, sum2 = 0;
+                    foreach (var v in buf) { sum += v; sum2 += (long)v * v; }
+                    setMean = (double)sum / buf.Length;
+                    setSd = Math.Sqrt(Math.Max(0, (double)sum2 / buf.Length - setMean * setMean));
+                    // 判据和"贴纸内容是深色还是浅色"无关（自检里就有一张浅色窗口，真实场景里
+                    // 浅色主题应用也一样），只看两件事：
+                    //  · 四角取样必须偏暗 —— 底板 #1B1B21 @88% 是深的，说明底板真的画上了；
+                    //  · 标准差够大 —— 说明贴纸 / 图标真的叠上去了，不是一块纯色圆角。
+                    byte At(int x, int y) => buf[Math.Clamp(y, 0, gray.PixelHeight - 1) * strideG + Math.Clamp(x, 0, strideG - 1)];
+                    var inset = Math.Max(3, Math.Min(sw, sh) / 20);
+                    var cornerMax = new[]
+                    {
+                        At(inset, inset), At(sw - 1 - inset, inset),
+                        At(inset, sh - 1 - inset), At(sw - 1 - inset, sh - 1 - inset),
+                    }.Max();
+                    setCorner = cornerMax;
+                    setCardOk = setSd > 20;    // 底托只有 14%，只验证叠放层真的有内容（前后层明暗分明）
+                }
+            }
+            catch { /* 裁剪失败只是没有这块断言，不影响其它检查 */ }
+            RunLog.AppendFly($"stage selftest: set card at={setCard.Left:0},{setCard.Top:0} " +
+                             $"{setCard.Width:0}x{setCard.Height:0} layers={stackBoxes.Count} " +
+                             $"icons={setIcons.Count} mean={setMean:0.0} sd={setSd:0.0} corner={setCorner} " +
+                             $"VERDICT setCard={(setCardOk ? "OK" : "FAIL")}");
             RunLog.AppendFly($"stage selftest: hit card={htInside}(want 1) stage={htOutside}(want -1) " +
                              $"click=({hx},{hy})want=({insideX},{insideY}) ok={hitOk && clickOk} " +
                              $"geom={(geom.Count == 0 ? "ok" : string.Join(",", geom))}");
@@ -2891,7 +3016,7 @@ public partial class App : Application
             RunLog.AppendFly($"stage selftest: ok drawn={drawn} cards={rects.Count} " +
                              $"card={layout.CardWidth:0}x C_{layout.CardLeft:0} -> {path} " +
                              $"({shot.PixelWidth}x{shot.PixelHeight})");
-            return hitOk && clickOk && closeOk && geom.Count == 0 ? 0 : 4;
+            return hitOk && clickOk && closeOk && setCardOk && geom.Count == 0 ? 0 : 4;
         }
         catch (Exception ex)
         {

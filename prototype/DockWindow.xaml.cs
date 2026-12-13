@@ -962,6 +962,8 @@ public partial class DockWindow : Window
                 _stage = new StageManager(Dispatcher, VisualTreeHelper.GetDpi(this).DpiScaleX, RefreshRunning);
                 // 开关、列换边之后按缩略图列的实际宽度登记工作区让位（最大化窗口不再压在列上）
                 _stage.StackReserveChanged += OnStackReserveChanged;
+                // 缩略图右键（12-13）：应用组的"加入 / 移出 / 解散"都从这张菜单进
+                _stage.CardMenuRequested += OnStageCardMenu;
             }
             _stage.SetEnabled(true);
         }
@@ -970,6 +972,39 @@ public partial class DockWindow : Window
     }
 
     private void OnStackReserveChanged() => UpdateStackAppBar();
+
+    /// <summary>
+    /// 台前调度缩略图的右键菜单（12-13）：应用组的加入 / 移出 / 解散。
+    /// 菜单项由调度器组好（它才知道卡片对应哪个组、哪个应用），这里只负责用 Dock 自己的
+    /// 样式弹出来、把点击转回给调度器 —— 两边不互相持有状态。
+    /// </summary>
+    private void OnStageCardMenu(StageCardMenu req)
+    {
+        try
+        {
+            var menu = CreateMenu();
+            menu.PlacementTarget = Bar;
+            // 右键点在哪里，菜单就弹在哪里：WPF 的 MousePoint 在弹出那一刻取指针位置，
+            // 比把物理像素换算成 DIP 再 AbsolutePoint 更准（多显示器不同 DPI 时尤其明显）。
+            menu.Placement = PlacementMode.MousePoint;
+            if (!string.IsNullOrEmpty(req.Title))
+                menu.Items.Add(new MenuItem { Header = req.Title, IsEnabled = false });
+            foreach (var (header, invoke) in req.Items)
+            {
+                var mi = new MenuItem { Header = header };
+                mi.Click += (_, _) =>
+                {
+                    try { invoke(); } catch (Exception ex) { RunLog.AppendFly("stage menu item failed " + ex.Message); }
+                };
+                menu.Items.Add(mi);
+            }
+            menu.IsOpen = true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("stage menu popup failed " + ex.Message);
+        }
+    }
 
     /// <summary>
     /// 顶栏 / 控制中心「任务栏」开关：在「Dock 栏」和「原生任务栏」之间互斥切换。

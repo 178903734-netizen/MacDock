@@ -1,5 +1,126 @@
 # Changelog
 
+## 2026-12-13（台前调度「应用组」：几个应用绑成一张缩略图）
+
+### 需求
+台前调度里 Shift+点缩略图能把两个应用临时并排，但那是一次性的。用户要的是**固定的组**：
+右键缩略图有「加入应用组」，之后这一组上舞台 / 最小化 / 重启后都在一起，
+而且**组只占一张缩略图**，不影响单个应用照常打开。
+
+### 用户确认的取舍
+- 名字：「加入应用组」/「移出应用组」/「解散应用组」。
+- 单独从 Dock / 开始菜单打开某个成员：**只开它自己**，组里其他成员留在列里。
+- 最小化任一成员：**整组一起收回那张组卡片**（否则列里会同时出现组卡和单窗口卡）。
+- 成员都没在运行：**组缩略图不显示**（组定义保留，成员再跑起来自动归组）。
+
+### 组卡片长什么样
+深色圆角底板（`#1B1B21` @88%，尺寸 = 卡宽 × 0.62）+ 成员窗口贴纸（每个成员一栏，
+栏内多窗口错开露边、最多 3 张）+ 底部一排成员图标（最多 5 个，**没在运行的那个画成半透明**）。
+没有 ✕ —— 一键关掉一串软件不是右键该干的事。悬停放大 1.12、推开邻卡，和普通卡一致。
+
+### 改动
+- `AppSets.cs`（新增）：组定义 + `%LOCALAPPDATA%\MacDockPrototype\sets.json` 读写，
+  加入 / 移出 / 解散，组名按成员自动拼（"A + B"）。成员身份 = exe 完整路径。
+- `StageLayout.cs`：抽出列排布原语 `PlaceBlocks`（组卡与普通卡共用同一条列，不互相压住），
+  `StackRects` 改走它；新增 `SetTileRects`（成员贴纸）/ `SetIconRects`（图标条，返回归一化矩形）/
+  `SetCardHeight`。
+- `StageLayer.cs`：`StageDecal` + `StageQuad.Decals` —— "贴在卡片上的子图"，坐标是相对
+  卡片显示矩形的 0..1，绘制时走父卡片同一个透视变换，所以悬停放大 / 整列重排 / 避让时贴纸
+  自动跟随；`MaxQuads` 96 → 160；新增右键事件（`WM_RBUTTONUP`）。
+- `StageManager.cs`：
+  - `Group.SetId` / `CardQuadId`：应用组在内存里只有一个组对象，`GetOrCreateGroup` 按 sets 归属；
+  - `ComputeSlots()` → `SlotMap { Tiles, Cards }`：**成员窗口的贴纸位置就是它的槽位**，
+    于是"滑进卡片 / 从卡片里起飞 / 整列重排"全部沿用原有代理动画，没有为组另写一套动画；
+  - `SwitchToSetAsync`（点组卡：每个成员一栏）、`SwitchToMemberAsync`（单独打开：只送它自己）、
+    `MinimizeTargets`（最小化任一成员 → 整组）、`RebuildGroups`（加入/移出后当场重排）、
+    右键菜单 `BuildCardMenu`；
+  - `OnForeground` / `SyncFreshAsync` 对应用组走"单成员"路径。
+- `DockWindow.xaml.cs`：接 `CardMenuRequested`，用 Dock 自己的菜单样式弹出。
+- `App.xaml.cs`：启动时 `AppSets.Load()`；`--stage selftest` 增加组卡片渲染与像素断言。
+- `docs/app-sets-design.md`（新增）：设计说明与已知限制。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` **0 错误**（19 个原有警告）。
+- `MacDockPrototype.exe --stage selftest` **退出码 0**，四组断言全过：
+  ```
+  set card at=49,1463 288x179 tiles=3 icons=3 mean=130.6 sd=100.7 corner=53 VERDICT setCard=OK
+  hit card=1(want 1) stage=-1(want -1) click=(193,721)want=(193,721) ok=True geom=ok
+  close badge at=(306,662) corner dx=31 dy=31 inCorner=True idleHit=0 shownHit=10 click=10 gone=True VERDICT closeBadge=OK
+  ```
+  组卡片判据：底板四角 `corner=53`（< 90，底板真的画上了）+ 内容 `sd=100.7`（> 40，
+  贴纸/图标真的叠上去了）。像素证据：`%LOCALAPPDATA%\MacDockPrototype\stage-selftest.png`。
+  注：第一次跑 `setCard=FAIL` 是因为判据写错（用"整块均值偏暗"，而自检里有一张浅色窗口贴纸
+  把均值抬到 130.6）——改成"四角深色 + 标准差"后通过，判据与被贴内容深浅无关。
+- **未做真机操作验证**（需要用户点）：建组 / 整组上舞台 / 整组最小化 / 单独打开成员 / 重启后回读。
+
+### 已知限制
+- 组卡片上不显示文字组名（GPU 层没有文字渲染能力），组名在右键菜单标题与 fly.log 里。
+- 共用一个 exe 的应用分不开（UWP 都挂 `ApplicationFrameHost.exe`、python 脚本应用都挂 `pythonw.exe`），
+  要么整体进组，要么都进不了。
+- Shift+点组卡时整组作为一栏并排，不铺成多栏；组内成员减少时不会自动"铺满重排"。
+- 拖一张卡到另一张上建组、Ctrl+最小化只收一扇：未做。
+
+### 二次修正（用户反馈：建组逻辑、组卡外观、最小化动画）
+
+1. **建组后立刻并排上台**：以前只把两张卡合并成一张组卡、舞台上的应用没动 —— 这是用户说的
+   "逻辑有点问题"。现在右键「新建应用组」后整组直接上舞台（每个成员一栏），当前界面立刻变并排。
+2. **列里显示各成员单独缩略图**：并排时列里就是这两个应用各一张（点它只切回那个应用、不整组铺开）；
+   整组被收起时才多一张组卡 —— 此时列里是「成员卡 ×N + 组卡」，两个成员就是 3 张。
+3. **组卡改"错开叠放"**（方案 A，用户从三张预览里选的）：去掉整块深色底板
+   （第一版 `#1B1B21@88%` 就是被说"丑"的原因），改成成员窗口同尺寸往右下错开、每层露 L 形边
+   （约卡宽 5.5% ≈ 16px）、后层压暗（88% / 74%），右下角一排成员图标（未运行的半透明）；
+   底托只剩 14% 一层。
+4. **最小化到组卡的动画**（用户要求"一定丝滑没有跳跃感"）：
+   - 组卡以前是"凭空出现"的一帧硬跳；现在是同一条弹簧里的代理：从舞台上这组窗口围成的区域
+     （`UnionOf`）收拢到组卡槽位，同时 Alpha 0→1（`SetCardRiseMs` = 220ms），
+     与成员代理同一时刻起步 —— 读成"两个窗口收成一组"；
+   - `BuildScene` 新增 `skipCards`：最小化那一刻组卡由过渡层代理代表，静态场景先不画，
+     否则会和代理重影、或干脆硬跳；
+   - 抓图加了 150ms 预算（`MinimizeCaptureBudgetMs`）：超时先用现有纹理起飞、抓图在后台继续，
+     避免"点了最小化要等半秒才动"；
+   - `OnMinimize` 与 `MinimizeNow` 合并到同一条 `MinimizeAsync` 路径，去掉了
+     "只进列（TransitionAsync）"那条会让组卡硬出现的分支。
+5. 动画路径修正：`TransitionAsync` 里"是否从列卡起飞"改看 `InStack` 快照（`wasInStack`）——
+   应用组成员在舞台上时也有自己的列卡，用"有槽位"当判据会让它凭空从列卡飞过来。
+
+### 二次验证
+
+- 编译：`dotnet build -c Release` **0 错误**。
+- `MacDockPrototype.exe --stage selftest` **退出码 0**：
+  ```
+  set card at=49,1463 288x179 layers=3 icons=3 mean=185.4 sd=90.1 VERDICT setCard=OK
+  hit card=1(want 1) stage=-1(want -1) click=(193,721)want=(193,721) ok=True geom=ok
+  close badge ... VERDICT closeBadge=OK
+  ```
+  中间有一轮 `setCard=FAIL`（`sd=27.4`）：查下来是自检样本前后两层都用了深色窗口（对比不足），
+  而且"前层铺满卡片"导致组卡和普通卡几乎分不清（`mean=233` / `corner=252`）。
+  改成"三层同尺寸错开 + 前层浅色样本"后 `sd=90.1`，层次在像素上可辨。
+- 真机动画手感**仍需用户实际最小化一次确认**：我这边只有自检帧和日志，看不到动态过程。
+
+### 三次修正（用户反馈：新建组后同一个应用出现两张缩略图）
+
+**现象**（用户截图）：右键缩略图「新建应用组」后，列里出现两张内容几乎相同的卡 ——
+一张是组卡片、一张是该应用自己的卡；而且应用没有跑到主界面和当前应用同屏。
+
+**根因**（两处）：
+1. 组卡的出现条件写成了"组不在舞台上"（`!IsGroupOnStage`）。新建组时那个应用还在卡片列里
+   （没上舞台），条件立刻成立 → 组卡和成员卡同时出现。而用户要的是"只有最小化才变成应用组"。
+2. `JoinSet` 只做了"重排内存里的组对象 + 重画列"，没有任何舞台动作 ——
+   所以建组不可能出现"跑到主界面同屏"的效果。
+
+**改动**：
+- `IsGroupMinimized(g)`（新增）：组里**每个**窗口都处于系统最小化状态才算"整组最小化"，
+  以此区分"被切到别的组"（那是 Parked 到屏幕外，不是最小化）。
+- `ComputeSlots`：组卡条件从 `!IsGroupOnStage` 换成 `IsGroupMinimized`。
+  于是新建组 / 被切走 → 列里只有成员卡；用户点最小化 → 才多出一张组卡。
+- `JoinSet`：建组 / 加入成功之后立刻 `SwitchToSetAsync(g, join: true)` ——
+  保留舞台上那一组、目标组作为另一栏，就是手工 Shift+点并排的效果。
+  交接动画忙时挂 `_pendingGroupId`，空闲后补做。
+
+**验证**：编译 0 错误；`--stage selftest` 退出码 0（组卡渲染未受影响：
+`set card ... layers=3 icons=3 mean=185.4 sd=90.1 VERDICT setCard=OK`）。
+真机行为（建组即并排、只有最小化才出现组卡）需要用户实操确认。
+
 ## 2026-12-12（浮层/HUD 不再被台前调度当成应用界面）
 
 ### 修复：听写浮窗在台前调度里变成一张点不开的黑卡

@@ -74,6 +74,28 @@ internal struct StageQuad
     public int CloseHotTexKey;
     /// <summary>✕ 边长 = 卡片宽度 × 这个比例（卡片悬停放大时一起放大）。</summary>
     public double CloseRatio;
+    /// <summary>
+    /// 贴在卡片上的子图（应用组卡片用：成员窗口的贴纸 + 底部成员图标）。
+    /// 用"相对卡片显示矩形的归一化坐标"表示，所以卡片悬停放大、整列重排、避让位移时
+    /// 贴纸自动跟着走，不需要调度器每帧重算。见 <see cref="DrawLayer"/>。
+    /// </summary>
+    public StageDecal[]? Decals;
+}
+
+/// <summary>
+/// 一张贴在卡片上的小图。归一化坐标是"相对父卡片当帧显示矩形"的 0..1，
+/// 绘制时乘上父卡片实际矩形的宽高，再走父卡片同一个透视变换 —— 所以它是"贴在那张斜卡片上"的。
+/// </summary>
+internal struct StageDecal
+{
+    public int TexKey;
+    public double U0, V0, U1, V1;
+    /// <summary>这一块自己的不透明度（再乘父卡片的）。未运行的成员图标用 0.4 左右。</summary>
+    public double Alpha;
+    /// <summary>true = 认纹理自身的 alpha（图标四角透明）；false = 当不透明图（窗口快照）。</summary>
+    public bool TexAlpha;
+    /// <summary>圆角 / min(宽,高)。0 = 直角。</summary>
+    public double RadiusRatio;
 }
 
 /// <summary>一次完整的舞台场景（不可变；UI 线程构建，渲染线程整份读取）。</summary>
@@ -240,6 +262,8 @@ float4 PSMain(VSOut i) : SV_Target
         public int CloseTexKey;
         public int CloseHotTexKey;
         public double CloseRatio;
+        /// <summary>贴在卡片上的子图（组卡片的成员贴纸 / 成员图标），见 <see cref="StageQuad.Decals"/>。</summary>
+        public StageDecal[]? Decals;
         /// <summary>右上角 ✕ 的显示度 0..1：指针挪到卡片右上角才淡入，移开就淡出。</summary>
         public double CloseAlpha;
         /// <summary>指针正压在 ✕ 上（用红贴图）。</summary>
@@ -282,7 +306,12 @@ float4 PSMain(VSOut i) : SV_Target
         public bool Animating;
     }
 
-    private const int MaxQuads = 96;
+    /// <summary>
+    /// 一帧最多画多少个 quad。12-13 从 96 提到 160：应用组卡片除了底板，还要画
+    /// 成员窗口贴纸（每成员最多 3 张）+ 底部一排成员图标（最多 5 个），
+    /// 十几张卡里混两三个组就接近旧上限了。顶点缓冲只有 160×6×20 ≈ 19KB，抬上去不心疼。
+    /// </summary>
+    private const int MaxQuads = 160;
     private const int VertCapacity = MaxQuads * 6;
     /// <summary>
     /// 代理纹理宽度上限（像素）。卡片列里的卡只有 ~300px 宽，但"从卡片飞上舞台"的那张代理
@@ -449,6 +478,11 @@ float4 PSMain(VSOut i) : SV_Target
     /// 真正的关窗由调度器做（它才知道 id 对应的 hwnd）—— 这里只负责"点中了"。
     /// </summary>
     public event Action<int>? CloseRequested;
+    /// <summary>
+    /// 右键点了卡片（屏幕物理像素）。12-13：应用组的"加入/移出/解散"都从这里进。
+    /// 这里只报"点在哪个坐标"，由调度器命中卡片、组织菜单项，Dock 窗口负责弹出。
+    /// </summary>
+    public event Action<int, int>? CardMenu;
     /// <summary>一段动画收敛（所有弹簧到位、所有淡入淡出走完）时回调一次。</summary>
     public event Action? Settled;
 
@@ -590,6 +624,7 @@ float4 PSMain(VSOut i) : SV_Target
         const int WM_NCHITTEST = 0x0084;
         const int WM_MOUSEACTIVATE = 0x0021;
         const int WM_LBUTTONDOWN = 0x0201;
+        const int WM_RBUTTONUP = 0x0205;
         const int WM_MOUSEMOVE = 0x0200;
         const int WM_MOUSELEAVE = 0x02A3;
 
@@ -656,6 +691,22 @@ float4 PSMain(VSOut i) : SV_Target
             }
             try { Click?.Invoke(sx, sy); } catch { }
             return IntPtr.Zero;
+        }
+
+        // 右键卡片 = 上下文菜单（12-13：应用组的加入/移出/解散）。
+        // 落在卡片之外的一律回 DefWindowProc：WM_NCHITTEST 那边已经把它们判成 THTRANSPARENT，
+        // 系统不会把这类点击派到本窗口，这里只是兜底。
+        if (msg == WM_RBUTTONUP)
+        {
+            var x = (short)(lParam.ToInt64() & 0xFFFF);
+            var y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            var sx = _back.X + x;
+            var sy = _back.Y + y;
+            if (HitCard(sx, sy) != 0)
+            {
+                try { CardMenu?.Invoke(sx, sy); } catch { }
+                return IntPtr.Zero;
+            }
         }
         return Native.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -1695,6 +1746,7 @@ float4 PSMain(VSOut i) : SV_Target
             rt.CloseTexKey = q.CloseTexKey;
             rt.CloseHotTexKey = q.CloseHotTexKey;
             rt.CloseRatio = q.CloseRatio > 0 ? q.CloseRatio : 0.17;
+            rt.Decals = q.Decals;
             rt.Seen = true;
 
             var alphaChanged = Math.Abs(rt.ToAlpha - q.Alpha) > 1e-4 || rt.AlphaStart >= 0;
@@ -1757,6 +1809,24 @@ float4 PSMain(VSOut i) : SV_Target
                 : rt.RadiusPx;
             var xf = MakeTilt(dr, dTilt);
             PushQuad(t, rt.TexKey, dr.Width, dr.Height, radius, sp, sa, rt.Alpha, false, xf);
+
+            // 贴在卡片上的子图（应用组：成员窗口贴纸 + 底部成员图标）。
+            // 用父卡片当帧的显示矩形 + 同一个透视变换画 —— 卡片悬停放大、整列重排、
+            // 避让位移时贴纸自动跟着走，调度器不需要每帧重算这些（见 StageQuad.Decals）。
+            // 贴纸不画阴影：底板已经有整块阴影，再叠一层会在卡片外缘多出一圈暗边。
+            if (rt.Decals is { Length: > 0 } decals)
+            {
+                foreach (var d in decals)
+                {
+                    if (d.TexKey == 0 || d.Alpha <= 0.004) continue;
+                    var dw = (d.U1 - d.U0) * dr.Width;
+                    var dh = (d.V1 - d.V0) * dr.Height;
+                    if (dw < 2 || dh < 2) continue;
+                    var dr2 = d.RadiusRatio > 0 ? Math.Min(dw, dh) * d.RadiusRatio : 0;
+                    PushQuad(t, d.TexKey, dw, dh, dr2, 0, 0, rt.Alpha * d.Alpha, d.TexAlpha, xf,
+                        d.U0 * dr.Width, d.V0 * dr.Height);
+                }
+            }
 
             // 右上角 ✕（平时不显示，指针挪到卡片右上角才淡入）。用卡片同一个透视变换画，
             // 所以它贴在斜卡片的角上；贴图是"圆底 + 白叉"，useTexAlpha 让圆外全透明。

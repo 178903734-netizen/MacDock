@@ -133,61 +133,144 @@ internal sealed class StageLayout
         var result = new List<List<WRect>>();
         if (groups.Count == 0) return result;
 
-        var w = CardWidth;
         var gap = CardGapDip * Dpi;
         var groupGap = GroupGapDip * Dpi;
 
-        // 先按卡宽算出每张卡的高度（保持窗口自己的宽高比）
-        var heights = new List<List<double>>();
-        foreach (var g in groups)
+        // 摊平成一列"块"（每扇窗口一块），同时记住它属于哪一组 —— 排布交给 PlaceBlocks，
+        // 应用组卡片（一个组一块）才能和普通卡排在同一个列里不重叠。
+        var blocks = new List<(double Height, double GapBefore)>();
+        var owner = new List<(int Group, int Index)>();
+        for (var gi = 0; gi < groups.Count; gi++)
         {
-            var hs = new List<double>();
-            foreach (var r in g)
+            var g = groups[gi];
+            for (var i = 0; i < g.Count; i++)
             {
-                var aspect = r.Width > 1 ? r.Height / r.Width : 0.6;
+                var aspect = g[i].Width > 1 ? g[i].Height / g[i].Width : 0.6;
                 aspect = Math.Clamp(aspect, 0.35, 2.2);
-                hs.Add(w * aspect);
+                var before = i == 0 ? (gi == 0 ? 0 : groupGap) : gap;
+                blocks.Add((CardWidth * aspect, before));
+                owner.Add((gi, i));
             }
-            heights.Add(hs);
         }
 
-        double GroupHeight(List<double> hs)
-        {
-            if (hs.Count == 0) return 0;
-            var total = hs[0];
-            for (var i = 1; i < hs.Count; i++) total += gap + hs[i];
-            return total;
-        }
+        var rects = PlaceBlocks(blocks);
+        foreach (var g in groups) result.Add(new List<WRect>(new WRect[g.Count]));
+        for (var k = 0; k < rects.Count; k++) result[owner[k].Group][owner[k].Index] = rects[k];
+        return result;
+    }
+
+    /// <summary>
+    /// 列排布原语：按"块高 + 块前间距"垂直居中排一列（总高超出可用高度时整体等比缩小）。
+    /// blocks 的 GapBefore 对第一块忽略；返回每块的矩形（宽 = 卡宽 × 缩放）。
+    ///
+    /// 普通卡（一扇窗口一块）和应用组卡（一个组一块）共用它。以前排布写死在 StackRects 里，
+    /// 加组卡片时如果各排一套，组卡和普通卡就会互相压住 —— 一条列只能有一套几何。
+    /// </summary>
+    public List<WRect> PlaceBlocks(IReadOnlyList<(double Height, double GapBefore)> blocks)
+    {
+        var result = new List<WRect>();
+        if (blocks.Count == 0) return result;
 
         var avail = Math.Max(64, ColumnBottom - ColumnTop);
         var total = 0.0;
-        for (var gi = 0; gi < heights.Count; gi++)
+        for (var i = 0; i < blocks.Count; i++)
         {
-            total += GroupHeight(heights[gi]);
-            if (gi > 0) total += groupGap;
+            total += Math.Max(0, blocks[i].Height);
+            if (i > 0) total += Math.Max(0, blocks[i].GapBefore);
         }
         var scale = total > avail ? avail / total : 1.0;
 
-        var colW = w * scale;
+        var colW = Math.Max(1, Math.Round(CardWidth * scale));
         var used = total * scale;
         var y = ColumnTop + Math.Max(0, (avail - used) / 2);
 
-        for (var gi = 0; gi < heights.Count; gi++)
+        for (var i = 0; i < blocks.Count; i++)
         {
-            if (gi > 0) y += groupGap * scale;
-            var rects = new List<WRect>();
-            for (var i = 0; i < heights[gi].Count; i++)
-            {
-                if (i > 0) y += gap * scale;
-                // 全部收到整像素：代理纹理是线性采样，小数像素会让整张图再糊一点。
-                // 累加也用取整后的高度，相邻卡片的间距才不会越累越偏。
-                var h = Math.Max(1, Math.Round(heights[gi][i] * scale));
-                rects.Add(new WRect(Math.Round(CardLeft), Math.Round(y), Math.Max(1, Math.Round(colW)), h));
-                y += h;
-            }
-            result.Add(rects);
+            if (i > 0) y += Math.Max(0, blocks[i].GapBefore) * scale;
+            // 全部收到整像素：代理纹理是线性采样，小数像素会让整张图再糊一点。
+            // 累加也用取整后的高度，相邻卡片的间距才不会越累越偏。
+            var h = Math.Max(1, Math.Round(Math.Max(0, blocks[i].Height) * scale));
+            result.Add(new WRect(Math.Round(CardLeft), Math.Round(y), colW, h));
+            y += h;
         }
         return result;
+    }
+
+    // ---------------- 应用组卡片（12-13） ----------------
+    //
+    // 组卡不是"某扇窗口的快照"，而是一块底板 + 里面贴着成员窗口的小贴纸 + 底部一行成员图标：
+    //  · 一眼看出"这是一组"，而不是一张普通缩略图；
+    //  · 贴纸按成员在舞台上的栏序左右排开、栏内多窗口错开露边，和点开以后看到的布局对得上；
+    //  · 没在运行的成员没有贴纸，但图标条里那一格还在（画成半透明），组里"有谁"始终看得见。
+
+    /// <summary>组卡片的高宽比（高 / 宽）。0.62 ≈ 舞台区常见比例，读起来像"一扇整屏"。</summary>
+    public const double SetCardAspect = 0.62;
+    /// <summary>组卡片里内容的内缩（占卡宽比例）。</summary>
+    public const double SetInnerPad = 0.045;
+    /// <summary>组卡片底部成员图标条占的高度（占卡宽比例）。</summary>
+    public const double SetIconStrip = 0.17;
+    /// <summary>成员图标边长 / 卡宽。</summary>
+    public const double SetIconRatio = 0.115;
+
+    public double SetCardHeight => CardWidth * SetCardAspect;
+
+    /// <summary>同一组里相邻两张卡的空隙（物理像素）。ComputeSlots 自己摊平列条目时要它。</summary>
+    public double CardGap => CardGapDip * Dpi;
+    /// <summary>组与组之间的空隙（物理像素）。</summary>
+    public double GroupGap => GroupGapDip * Dpi;
+
+    /// <summary>
+    /// 组卡片里"错开叠放"的窗口层（12-13 视觉改版，方案 A）：
+    /// 前层（活动成员）贴卡片左上、铺满卡宽，后层依次往右下错开、略小一点 ——
+    /// 读起来就是一叠窗口，和单个窗口的缩略图是同一套视觉语言。
+    /// 每层都严格落在卡片矩形内：贴纸绘制不做裁剪，越界的部分会画到卡片外面。
+    /// 返回顺序 = 传入顺序（前层在前）；绘制要反着来（后层先画，前层压在上面）。
+    /// </summary>
+    public List<WRect> SetStackRects(WRect card, IReadOnlyList<WRect> members, int maxLayers = 3)
+    {
+        var result = new List<WRect>();
+        if (card.Width < 8 || card.Height < 8) return result;
+        var n = Math.Min(Math.Max(0, members.Count), maxLayers);
+        // 三层"同尺寸、往右下错开"，每层都露出 L 形边（约卡宽 5.5% ≈ 16px）。
+        // 之前是"前层铺满卡片、后层只从右下露一条"，结果组卡和普通卡几乎分不清
+        // （自检实测：mean=233 / corner=252，整张卡就是一张浅色窗口）。
+        var step = card.Width * 0.055;
+        var span = (n - 1) * step;
+        for (var i = 0; i < n; i++)
+        {
+            var off = i * step;
+            var w = Math.Max(8, card.Width - span);
+            var h = Math.Max(8, card.Height - span);
+            var aspect = members[i].Width > 1 ? members[i].Height / members[i].Width : SetCardAspect;
+            aspect = Math.Clamp(aspect, 0.35, 2.2);
+            var bh = Math.Min(h, w * aspect);
+            result.Add(new WRect(Math.Round(card.Left + off), Math.Round(card.Top + off),
+                Math.Max(1, Math.Round(w)), Math.Max(1, Math.Round(bh))));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 组卡片底部那一行成员图标（最多画 5 个，多于 5 个只画前 5 个 —— 卡片只有那么宽）。
+    /// 返回归一化矩形：宽按卡片宽度取比例，高按卡片高度取比例（两个比例不同，图标才是正方形）。
+    /// 之所以返回归一化值，是因为卡片会随悬停放大 / 整列重排改变实际尺寸，图标要跟着一起缩放。
+    /// </summary>
+    public List<WRect> SetIconRects(int count)
+    {
+        var list = new List<WRect>();
+        if (count <= 0) return list;
+        var shown = Math.Min(count, 5);
+        var size = SetIconRatio;                       // 相对卡宽
+        var gap = SetIconRatio * 0.26;                 // 相对卡宽
+        var totalW = shown * size + (shown - 1) * gap;
+        // 靠右下角对齐（方案 A：图标挂在叠放窗口的右下，像 macOS 堆叠上的成员标识），
+        // 以前是水平居中，会和窗口画面抢视觉重心。
+        var x0 = 1 - totalW - SetInnerPad * 0.6;
+        var hNorm = size / SetCardAspect;              // 相对卡高
+        var y0 = 1 - SetInnerPad / SetCardAspect - hNorm;
+        for (var i = 0; i < shown; i++)
+            list.Add(new WRect(x0 + i * (size + gap), y0, size, hNorm));
+        return list;
     }
 
     /// <summary>
