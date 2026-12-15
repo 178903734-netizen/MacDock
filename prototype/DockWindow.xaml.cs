@@ -117,6 +117,10 @@ public partial class DockWindow : Window
     private StageManager? _stage;
     private IntPtr _stageHook;
     private Native.WinEventProc? _stageProc;
+    /// <summary>当前开着的缩略图右键菜单（只在 UI 线程读写）。收菜单一律走 CloseStageCardMenu。</summary>
+    private ContextMenu? _stageCardMenu;
+    /// <summary>缩略图右键菜单开着（钩子线程读）：决定"菜单外的按下"要不要问 UI 线程收菜单。</summary>
+    private volatile bool _stageCardMenuOpen;
     private readonly Dictionary<DockEntry, int> _gpuKeys = new();   // 条目 → 稳定纹理 key（>=1000）
     private int _gpuKeySeq = 1000;
     // 角标位图缓存：上次渲染的计数（变了才重渲 + 上传 GPU）
@@ -982,6 +986,8 @@ public partial class DockWindow : Window
     {
         try
         {
+            // 上一张菜单还开着（右键另一张卡）：先收掉，别叠两张
+            CloseStageCardMenu("reopen");
             var menu = CreateMenu();
             menu.PlacementTarget = Bar;
             // 右键点在哪里，菜单就弹在哪里：WPF 的 MousePoint 在弹出那一刻取指针位置，
@@ -998,12 +1004,58 @@ public partial class DockWindow : Window
                 };
                 menu.Items.Add(mi);
             }
+            menu.Closed += (_, _) =>
+            {
+                // 点菜单项、Esc……WPF 自己关的也算数：钩子线程要立刻知道菜单已经没了
+                if (!ReferenceEquals(_stageCardMenu, menu)) return;
+                _stageCardMenu = null;
+                _stageCardMenuOpen = false;
+            };
+            _stageCardMenu = menu;
             menu.IsOpen = true;
+            _stageCardMenuOpen = true;
+            RunLog.AppendFly($"stage menu open title='{req.Title}' items={req.Items.Count}");
         }
         catch (Exception ex)
         {
             RunLog.AppendFly("stage menu popup failed " + ex.Message);
         }
+    }
+
+    /// <summary>收掉缩略图右键菜单（没开着就什么都不做）。只在 UI 线程调用。</summary>
+    private void CloseStageCardMenu(string why)
+    {
+        var menu = _stageCardMenu;
+        _stageCardMenu = null;
+        _stageCardMenuOpen = false;
+        if (menu == null) return;
+        try { if (menu.IsOpen) menu.IsOpen = false; } catch { }
+        RunLog.AppendFly($"stage menu closed ({why})");
+    }
+
+    /// <summary>
+    /// 钩子线程来问（UI 线程上执行）：菜单开着、这次按下点在菜单外面 → 收掉菜单，返回 true。
+    /// 判不出菜单在哪时一律当"点在菜单里"：宁可不收，也不能把点菜单项的那一下吞掉。
+    /// </summary>
+    private bool DismissStageCardMenuIfOutside(int x, int y)
+    {
+        var menu = _stageCardMenu;
+        if (menu == null) { _stageCardMenuOpen = false; return false; }
+        if (IsInsideStageCardMenu(menu, x, y)) return false;
+        CloseStageCardMenu($"click outside at={x},{y}");
+        return true;
+    }
+
+    /// <summary>屏幕物理像素 (x, y) 是不是落在菜单弹窗里。判不出来返回 true（按"在里面"处理）。</summary>
+    private static bool IsInsideStageCardMenu(ContextMenu menu, int x, int y)
+    {
+        try
+        {
+            if (PresentationSource.FromVisual(menu) is not HwndSource src) return true;
+            if (!Native.GetWindowRect(src.Handle, out var r)) return true;
+            return x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
+        }
+        catch { return true; }
     }
 
     /// <summary>
@@ -7139,6 +7191,37 @@ public partial class DockWindow : Window
 
     private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        if (nCode == 0 && _stageCardMenuOpen)
+        {
+            var press = (uint)wParam;
+            // 缩略图右键菜单开着：菜单外的按下先用来收菜单。
+            // 不能指望 WPF 弹窗自己"点外面就关"：菜单是在原生窗口的右键抬起消息里弹出来的，
+            // 用户实测点空白处（别的程序、桌面、缩略图列的缝隙）菜单不消失。
+            // 这一段放在忙碌判断之前：动画期间菜单也必须能收。
+            if (press == Native.WM_LBUTTONDOWN || press == Native.WM_RBUTTONDOWN)
+            {
+                var at = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                try
+                {
+                    var dismiss = Dispatcher.InvokeAsync<bool>(
+                        () => DismissStageCardMenuIfOutside(at.pt.X, at.pt.Y),
+                        System.Windows.Threading.DispatcherPriority.Send);
+                    if (dismiss.Wait(TimeSpan.FromMilliseconds(HookUiTimeoutMs))
+                        == System.Windows.Threading.DispatcherOperationStatus.Completed)
+                    {
+                        // 左键这一下只用来关菜单：吞掉，别让它落到下面的程序上误点。
+                        // 右键放行：落在另一张卡上正好弹它自己的菜单。
+                        if (dismiss.Result && press == Native.WM_LBUTTONDOWN) return new IntPtr(1);
+                    }
+                    else dismiss.Abort();     // UI 线程太忙：这次不收，也不吞点击
+                }
+                catch
+                {
+                    // 钩子线程上任何异常都不能往上抛
+                }
+            }
+        }
+
         // 注意：这里跑在钩子线程上。忙碌（替身层被最小化/还原动画占用）时不拦：放行给系统走默认行为。
         // 拦下却播不了动画 → 点击被吃掉、窗口没反应。
         if (nCode == 0 && !_busyRestoring && !_animLayerBusy)

@@ -4,9 +4,10 @@ using System.Text.Json;
 namespace MacDockPrototype;
 
 /// <summary>
-/// 「应用组」：用户把几个应用绑成一组，在台前调度里算一个单位 ——
-/// 缩略图列里只占一张卡，点一下整组上舞台（每个成员一栏），最小化任一成员整组收回；
-/// 而从 Dock / 开始菜单单独打开某个成员时只出现它自己，不影响组。
+/// 「应用组」：用户把几个应用绑成一组。模型（用户 12-13 定的）：
+///  · 列里每个成员应用**各有自己的一张缩略图**，不管它在舞台上还是在列里 —— 点它只打开这一个应用；
+///  · 整组都被最小化时，列里才多出**一张组卡片**：点它整组一起上舞台（每个成员一栏）；
+///  · 「新建应用组」= 此刻舞台上同屏的那几个应用 + 右击的那个，建完当场并排。
 ///
 /// 单独存一个文件（%LOCALAPPDATA%\MacDockPrototype\sets.json），不和 dock.json（Dock 固定项）、
 /// settings.json（外观开关）混在一起：这是用户数据，台前调度关掉再打开、Dock 重启、装新版本都要在。
@@ -54,7 +55,8 @@ internal sealed class AppSets
                             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                         s.Name ??= "";
                     }
-                    cfg.Sets.RemoveAll(s => s.Members.Count == 0);
+                    // 单成员组也一并清掉：它不出组卡，留着只会让右键菜单出现"移出应用组"这种怪状态（12-14 晚）
+                    cfg.Sets.RemoveAll(s => s.Members.Count < 2);
                     Current = cfg;
                     return;
                 }
@@ -98,41 +100,58 @@ internal sealed class AppSets
     }
 
     /// <summary>
-    /// 把 exe 加入一个组（setId 为空 = 新建一个只含它的组）。
+    /// 新建一个组，成员一次给齐（顺序照给 = 舞台上从左到右的栏序）。
+    /// 「新建应用组」= 此刻舞台上同屏的那几个应用 + 右击的那个 —— 只把右击的那个放进去的话，
+    /// 舞台上原来那个应用不算组成员：它在列里没有缩略图，最小化也收不成一个组。
     /// 一个应用最多属于一个组：先把它从原组里摘掉，原组因此变空就删掉。
     /// </summary>
-    public Set Join(string exe, string? setId = null)
+    public Set Create(IEnumerable<string> members)
     {
-        if (string.IsNullOrEmpty(exe)) throw new ArgumentException("exe 不能为空", nameof(exe));
-        var cur = SetOf(exe);
-        Set target;
-        if (!string.IsNullOrEmpty(setId))
-        {
-            target = ById(setId) ?? throw new ArgumentException("组不存在", nameof(setId));
-            if (cur != null && ReferenceEquals(cur, target)) return target;
-        }
-        else
-        {
-            if (cur != null) return cur;      // 已经在某个组里：不重复建组
-            target = new Set { Id = Guid.NewGuid().ToString("N")[..8] };
-            Sets.Add(target);
-        }
-        if (cur != null) cur.Members.RemoveAll(m => string.Equals(m, exe, StringComparison.OrdinalIgnoreCase));
-        target.Members.Add(exe);
+        var list = members.Where(m => !string.IsNullOrWhiteSpace(m))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (list.Count == 0) throw new ArgumentException("成员不能为空", nameof(members));
+        var target = new Set { Id = Guid.NewGuid().ToString("N")[..8] };
+        foreach (var exe in list)
+            SetOf(exe)?.Members.RemoveAll(m => string.Equals(m, exe, StringComparison.OrdinalIgnoreCase));
+        target.Members.AddRange(list);
         target.Name = AutoName(target);
-        Sets.RemoveAll(s => s.Members.Count == 0);
+        Sets.Add(target);
+        // 同一个应用最多属于一个组：被摘走成员的原组如果只剩一个，也一并解散（12-14 晚）
+        Sets.RemoveAll(s => s.Members.Count < 2);
         Save();
         return target;
     }
 
-    /// <summary>把 exe 从它所在的组里移出（组空了就删组）。</summary>
+    /// <summary>
+    /// 把 exe 加入一个已有的组。一个应用最多属于一个组：先把它从原组里摘掉，原组因此变空就删掉。
+    /// </summary>
+    public Set Join(string exe, string setId)
+    {
+        if (string.IsNullOrEmpty(exe)) throw new ArgumentException("exe 不能为空", nameof(exe));
+        var target = ById(setId) ?? throw new ArgumentException("组不存在", nameof(setId));
+        var cur = SetOf(exe);
+        if (cur != null && ReferenceEquals(cur, target)) return target;
+        cur?.Members.RemoveAll(m => string.Equals(m, exe, StringComparison.OrdinalIgnoreCase));
+        target.Members.Add(exe);
+        target.Name = AutoName(target);
+        // 被摘走成员的原组只剩一个也解散（12-14 晚：不留单成员组）
+        Sets.RemoveAll(s => s.Members.Count < 2);
+        Save();
+        return target;
+    }
+
+    /// <summary>
+    /// 把 exe 从它所在的组里移出。**移出后只剩一个应用就直接解散这个组**（12-14 晚用户口径）：
+    /// 单成员组没有意义 —— 列里不出组卡（`HasSetCard` 要求 ≥2 个成员），右键却还挂着"移出应用组"，
+    /// 看起来就像"组还在但找不着"。剩下那个应用回到独立应用，它自己的缩略图照旧。
+    /// </summary>
     public void RemoveMember(string exe)
     {
         var cur = SetOf(exe);
         if (cur == null) return;
         cur.Members.RemoveAll(m => string.Equals(m, exe, StringComparison.OrdinalIgnoreCase));
         cur.Name = AutoName(cur);
-        Sets.RemoveAll(s => s.Members.Count == 0);
+        Sets.RemoveAll(s => s.Members.Count < 2);
         Save();
     }
 

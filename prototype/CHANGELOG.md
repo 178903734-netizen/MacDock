@@ -1,5 +1,267 @@
 # Changelog
 
+## 2026-12-14（晚：应用组组卡常驻 —— 点了成员卡不再丢掉整组入口）
+
+### 需求
+用户实测：有个应用组，点了其中一个成员之后，**那个组的图标就不见了**，问这样是否合理。
+
+### 根因（不是 bug，是 12-13 的一个过度修正）
+`ComputeSlots` 的组卡条件是 `HasSetCard(g) && (IsGroupOffStage(g) || IsRestoreCard(g))`：
+`IsGroupOffStage`（2337-2362）要求组里**没有任何一扇**成员窗口真在舞台上，而
+`SwitchToMemberAsync` 只把那一个成员送上舞台、别的收回列 —— 于是点完成员卡组卡条件立刻为假，
+组卡消失；12-14 早先加的 `_restoreSetCards`（重进补卡）也在 `SwitchToMemberAsync` 里被清掉。
+来历见 `CHANGELOG` 12-13「三次修正」：当时用户报的是"新建组后同一个应用出现两张缩略图"，
+那是**外观重复**，修法却选了"隐藏组卡"。
+
+**为什么这算不合理**：组卡是"整组一起上舞台"的唯一入口。它一消失，剩下的成员卡点一张只会把
+舞台上那个换下去（`SwitchToMemberAsync` 收 toStack），**再没有任何点击能把整组并排叫回来**，
+只有 Shift+点成员卡（隐藏手势）能拼回来。另外 12-14 早先的"重进补卡"让同一个界面状态
+（一个成员在舞台 + 其余在列）在重进后有组卡、点一下成员卡就没了，自相矛盾。
+
+### 改动（用户选定方案 A）
+`prototype/StageManager.cs`：
+- `ComputeSlots`：组卡条件 → `HasSetCard(g)`（定义里 ≥2 个成员、组里还有在跑的窗口就画），
+  不再看成员在不在舞台上；`minimizing` 参数随之删除（它只为组卡槽位存在过）。
+- 删除重进补卡整套：`_restoreSetCards` 字段、`RefreshRestoreSetCards` / `IsRestoreCard` /
+  `SetFullyOpen` / `IsGroupOffStage`，以及 `EnableAsync` / `Disable` / `SwitchToSetAsync` /
+  `SwitchToMemberAsync` 里对它的读写。
+- `MinimizeAsync`：删掉"整组收起 → 组卡从舞台区域收拢淡入"的 rising 代理（组卡本就在列里，
+  再演一次就是"卡片先消失再从舞台飞回来"）；日志去掉 `sets=`。
+- `TransitionAsync`：删掉 `closing`（组卡让位淡出，组卡现在不让位）；`risingCards` 保留 ——
+  只剩"组定义从 1 个成员长到 2 个"这一种情况还会第一次出现组卡。
+- `BuildScene` / `MakeSetCard` / `BuildSetDecals`：删掉 `skipCards`、`fadeInCards`、`skip` 参数；
+  组卡的成员贴纸不再跟 `skipBack` 走（成员卡飞行时组卡上的快照不该跟着闪一下）。
+- 常显的组卡靠外观区分：成员窗口错开叠放 + 底部图标条，和单窗口卡不是一个样子。
+
+### 二次修正（同一晚，用户实测：点单个微信打开，微信缩略图还在列里）
+
+**问题**：组卡常驻之后，应用组成员的卡在 `ComputeSlots` 里是**无条件**画的
+（`foreach (var w in g.Wins.Where(x => x.TexKey != 0)) Push(...)`）——单独打开微信、微信上了舞台，
+列里还挂着一张微信卡，和舞台上那份重复（就是 12-13 反感过的那种重复感）。
+
+**口径（用户选定方案 B）**：只改"单独打开成员"这一路，建组并排维持 12-13 原样。
+- 新增字段 `_soloMembers`（exe 集合）与 `SetSoloMember(g, exe?)`：一个组同时只留一个 solo 成员。
+  `SwitchToMemberAsync`（点成员卡 / 从 Dock 单独打开 / Alt+Tab 到成员）设成该成员；
+  `SwitchToSetAsync`（点组卡 / 加入应用组）、`JoinSetAsync` 新建并排、Shift+点成员卡加一栏都清掉。
+- `ComputeSlots`：`!w.InStack && _soloMembers.Contains(w.ExePath)` 的窗口不画自己的卡 ——
+  只作用于"此刻真在舞台上"的那几扇；被最小化 / 切到屏幕外后它照常回列。
+- `Disable` 清空标记；组卡（整组入口）不受影响，仍然常驻。
+
+### 三次修正（同一晚，用户口径：移出应用组时舞台侧也要跟着变）
+
+**用户定的规则**：右侧缩略图上「移出应用组」——
+- 被移出的成员**正占着主界面**：主界面上它消失（撤走），右侧它自己那张单个缩略图不变，
+  组卡上叠着的那层它的界面消失；
+- 它**不在主界面**：只把组卡上它那层界面去掉，别的都不动。
+
+**原实现的问题**：
+1. `LeaveSet` 只做 `RemoveMember → RebuildGroups → PushScene`，舞台上那扇窗口原地不动 ——
+   移出后它变成普通组，普通组"在舞台上就没有卡"，于是界面上出现"主界面有个应用、列里找不到它"。
+2. `RebuildGroups` 每次都 `new Group`（连带 `CardQuadId = _nextQuadId++`）—— 移出一个成员时
+   整张组卡被换成一个新 quad id，渲染层当成新卡重画，而不是"只少一层贴图"。
+
+**改动**：
+- `LeaveSet` → `LeaveSetAsync`（菜单两处调用改 `_ = LeaveSetAsync(...)`）：
+  先记下这个 exe 有几扇窗口真在舞台上（`!InStack && !IsIconic`）→ `RemoveMember` → `RebuildGroups`
+  → 清掉它的 solo 标记；有窗口在舞台上就走 `TransitionAsync` 把它们收回列，
+  原组剩下的成员按栏重新铺满（一个不剩也照收）。动画正在跑时只重画静态场景，不硬插一次交接。
+- `RebuildGroups`：仍然存在的组**复用原 `Group` 对象**（Id / CardQuadId 不变，`Wins` 重新收），
+  只有新出现的组才分配新 id。于是"移出成员 → 组卡少一层贴图"是同一个 quad 的贴纸变化，
+  不会整张重画。普通组同理按 exe 复用。
+
+### 四次修正（同一晚，用户口径：移出后只剩一个应用，组直接解散）
+
+**问题**：`AppSets.RemoveMember` 只在组**空了**才删（`Members.Count == 0`），移出到只剩一个成员时
+组定义还留着 —— 界面不出组卡（`HasSetCard` 要求 ≥2 个成员），右键那张成员卡却还挂着「移出应用组」，
+看起来像"组还在但找不着"。用户要的是：这种情况那个组直接解散。
+
+**改动**：
+- `AppSets.cs`：`RemoveMember` → `Sets.RemoveAll(s => s.Members.Count < 2)`；
+  `Join` / `Create`（把成员从原组摘走）以及 `Load` 的清洗同样按"成员 < 2 就删组"处理，
+  任何路径都不再留单成员组。
+- `StageManager.LeaveSetAsync`：移出后判一下组是否已消失（`ById` 为 null），
+  日志记 `(dissolved: '组名' 只剩一个成员)`，并把原组所有成员的 solo 标记一起清掉；
+  剩下那个应用回到独立应用，它自己的缩略图照旧（`RebuildGroups` 后按普通组重排）。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` **0 错误**（20 个警告，均原有）。
+- 逻辑自测（`.probe-appset-20261213/harness`，反射驱动新构建产物）：**43 项全 PASS**：
+  - 移出成员：**`RebuildGroups` 复用组对象（`same=True quad=1->1`，不会整张组卡重画）**；
+    **移出 B 后只剩 {A} → 组直接解散（`ById` 为 null）、A 回到独立应用（`SetOf(A)` 为 null）**；
+    建 [C, X] 把 C 从 [A, B, C] 摘走、原组还剩两个时保留（`sets=2`）。
+  - 组卡常驻：建组并排中组卡也在（`cards=1`）、只最小化一个成员组卡照样在、整组被切走组卡在、
+    **只切回一个成员组卡还在**（用户报的第一条）、组里只剩一个成员的窗口在跑组卡照旧在；
+    单成员组仍不出组卡（`cards=0`）。
+  - 单独打开成员：**A 在舞台上时列里没有 A 自己的卡（`B,B,C`）**、组卡与 B 的成员卡都在；
+    solo 清掉后 A、B 的卡都回列里（`A,B,B,C`）。
+  - 用户 `sets.json` 一字未变（`unchanged`）。
+- 渲染自检：`--stage selftest`（第一轮跑过：组卡 `layers=3 icons=3 sd=90.7 VERDICT setCard=OK`）。
+
+### 未验证 / 已知限制
+- 真机（点真实组的成员卡 / 单独打开成员，看两张卡的去留是否符合预期）**未做**：需要装上新包、
+  重启 Dock 并接管桌面窗口。
+- 列里长期多一张组卡（3 个成员的组 = 组卡 + 3 张成员卡）——方案 A 已知的代价，用户接受。
+- 组卡不再有"从无到有"的动画；唯一还起飞的是"加入应用组把组从 1 个成员长到 2 个"。
+- 单独打开成员时，舞台上那个成员不再留自己的卡 —— 于是"Shift+点它的卡把它单独收回列"这条手势
+  对它不生效（它此刻没卡可点）；要收它用最小化，或点组卡重新铺。
+
+## 2026-12-14（应用组：加入应用组后，舞台要显示那个组）
+
+### 需求
+用户实测：目标组不在前台时，右键另一个应用 →「加入应用组：X」，结果界面上变成
+「那个应用 + 当前前台应用」并排，X 组还留在缩略图列里 —— 不对，应该显示 X 组本身。
+
+### 根因
+`JoinSetAsync` 把「新建」和「加入」共用同一段舞台动作（`keepCols = ColumnsOfStage(LiveStageWins())`
+＋ 右击应用作为 `addCols` → `AddToStageAsync`）。「新建」的目标是舞台上的应用，这么写是对的；
+但「加入」的目标是一个**可能不在舞台上**的既有组，于是舞台上留下的只是"当前前台 + 刚加入的应用"。
+
+### 改动
+- `StageManager.JoinSetAsync`：新建 / 加入分开。
+  - 新建：保持原样（舞台上同屏的应用 + 右击的这个，当场并排）。
+  - 加入：`AppSets.Join` + `RebuildGroups` 之后走 `SwitchToSetAsync(g, join: false, prefer: 右击窗口)` ——
+    等同点目标组的组卡：**整组一个成员一栏上台**（缺失成员按 `LaunchMissing` 启动），当前前台收回缩略图列。
+- `StageManager.SwitchToSetAsync` 新增 `prefer`：那扇窗口在自己那一栏提到首位（栏内第一扇 = 活动窗口），
+  收尾 `ActivateTop` 也优先带它到前台。
+- `docs/app-sets-design.md`：行为表「加入应用组」一行改写。
+
+### 验证
+- 编译：**0 错误**（20 个警告，均为原有）。
+- 逻辑自测：**36 项全 PASS**（本次无新增项、无回归）；用户 `sets.json` 一字未变。
+- 真机（临时组 `cmd + FlClash` 在列里、前台是 powershell）：右击 msedge 卡 →「加入应用组：cmd + FlClash」：
+  - 09:08:24.426 `stage: app set join 'cmd + FlClash 等 3 个' + msedge (members=3 stageCols=1)`
+  - 09:08:24.430 `stage: set 'cmd + FlClash 等 3 个' toStage=3 cols=3 join=False`
+  - 09:08:25.845 `transition done toStack=1 toStage=3 enter=3`（3 扇从列里上舞台，当前前台 1 扇收回列）
+  - 测后 `sets.json` 已还原（`restore verified: SAME`）。
+
+### 未验证 / 已知限制
+- 加入时按 `LaunchMissing` 启动缺失成员（用户选的方案），组里有没打开的应用会被一起拉起来。
+- 加入后右击的应用排在它那一栏首位并置前，但**栏序仍按组定义里的成员顺序**（新成员排在最后）。
+
+## 2026-12-14（应用组：退出重进后，之前的组要立刻显示出来）
+
+### 需求
+用户：退出（MacDock 程序 / 台前调度开关）再进来，之前那个组里的应用一个都没退出、两个都还在界面，
+就应该**立马把之前的组显示在界面上**。用户当场定的四条：
+- 两种重进都要：退出程序再启动、关掉「台前调度」再打开，走同一套行为；
+- 显示方式：**舞台只留前台那个成员，缩略图列里出组卡**（点组卡整组回舞台）；
+- 只有组里一个成员还在运行：维持现状，只显示这个成员，不出组卡；
+- 成员窗口**最小化不算"在界面"**。
+
+### 根因
+`EnableAsync` 开启时只把"前台窗口所在的组"送舞台，且前台组是应用组时只送前台那**一个成员**（603-609 行），
+另一个成员进列。而组卡条件是"组里没有窗口在舞台上"（`IsGroupOffStage`）—— 组里有人还在舞台上就永远不出组卡。
+于是重进后界面上只剩「一个应用 + 另一个应用的缩略图」，组根本不存在（12-13 的 fly.log 也是 `staged=1`）。
+
+### 改动
+- `StageManager._restoreSetCards`（重进要显示的组）：
+  - `RefreshRestoreSetCards()`：开启时（`EnableAsync`，`DiscoverAsync` 之后）遍历所有应用组，
+    定义里每个成员都有一个**没最小化**的窗口（`SetFullyOpen`）就记一笔；
+  - `IsRestoreCard()` 进 `ComputeSlots` 的组卡条件：这种组即便有成员在舞台上也在列里画组卡，
+    但要求此刻仍"全员在界面"—— 成员关掉/最小化后自动不画；
+  - 清除时机：点组卡（`SwitchToSetAsync`）、单独点成员卡（`SwitchToMemberAsync`）、关掉台前调度（`Disable`）。
+- `BuildScene` / `MakeSetCard`：新增 `fadeInCards`，重进补出来的组卡从透明淡入（`SetCardRiseMs`），不一帧硬跳。
+- `.probe-appset-20261213/harness`：新增 4 项（重进出组卡 / 成员卡都在 / 只剩一个成员不出组卡 / 标清后不出组卡）。
+- `docs/app-sets-design.md`：组卡条件补上"重进标记"，行为表补一行。
+
+### 验证
+- 编译：**0 错误 0 警告**。
+- 逻辑自测（反射驱动新构建产物）：**36 项全 PASS**，含上述新增 4 项；用户 `sets.json` 一字未变。
+- 真机（临时组 `cmd + FlClash` + 你的真实组 `Weixin + 群发管理`，两个成员都在运行）：
+  - 重启 Dock（模拟退出重进）：07:02:17 `stage: restore set cards=2 (7e570002,6b3f8af4)`，
+    07:02:19 `stage: enabled groups=10 wins=12 staged=1`；
+  - 右击扫描缩略图列：y=90/160 `stage menu open title='cmd + FlClash' items=4`、
+    y=650 `title='Weixin + 群发管理' items=4`（两张组卡），下面 y=230~440 `cmd`/`FlClash`、
+    y=720~930 `Weixin`/`群发管理`（各 `items=1` 成员卡）；
+  - 删掉临时组后再重启一次：07:04:11 `restore set cards=1 (6b3f8af4)`（只剩你的真实组）；
+  - 测试后 `sets.json` 已还原（`restore verified: SAME`）。
+
+### 未验证 / 已知限制
+- 组卡淡入只过了编译和逻辑，没有逐帧看动画。
+- 重进后舞台仍只留前台那个成员（用户选定的显示方式）；要整组并排得点组卡。
+- 成员只以"最小化"存在时按用户口径不算在界面，组卡不出 —— 这与"两个应用都在界面"的口径一致。
+
+## 2026-12-14（应用组：整组被切走后，缩略图列里没有组卡片）
+
+### 需求
+用户实测：组应用在舞台上时点别的应用，回到缩略图列就**找不到这个组了**（列里只剩各成员自己的卡）。
+
+### 根因
+组卡片的出现条件只看"整组被最小化"（旧 `IsGroupMinimized`：每扇窗口 `IsIconic`）。组在舞台上时点别的应用，
+成员窗口走的是 `Park`（停到屏幕外，`InStack=true` + `Parked=true`），**不是最小化**，所以组卡不出现。
+fly.log 实证（12-13 23:04）：`stage: set 'Weixin + 群发管理' toStage=2 cols=2 join=False` 之后点别的应用，
+两个成员都是 `diag-capture hwnd=1182534 … parked=True inStack=True` / `hwnd=1838372 … parked=True inStack=True`，
+其间没有任何组卡。
+
+### 改动
+- `StageManager.ComputeSlots`：组卡条件 `IsGroupMinimized` → 新的 `IsGroupOffStage` ——
+  组里**没有窗口真在舞台上**（已经在列里 / 被 Park 到屏幕外 / 最小化 / 这一刻正被收起）就出组卡。
+  仍有成员在舞台上（新建组当场并排、单独切回某个成员）或定义只剩一个成员时照旧不出：
+  12-13 用户否掉的"同一个应用两张缩略图"不会再出现。
+- `StageManager.TransitionAsync`：切走这一路新冒出来的组卡不再一帧硬跳 —— 从舞台上这组窗口围成的区域
+  收拢到槽位、同时淡入（复用最小化时那套组卡代理，`SetCardRiseMs`）。
+- `.probe-appset-20261213/harness`：新增 3 项 —— 整组被切走（parked、没最小化）→ 组卡出现；成员卡都在列里；
+  只切回一个成员（已还原上舞台）→ 不出组卡。
+- `docs/app-sets-design.md`：槽位一节的组卡条件改写，已知限制里删掉"被切走的组不出组卡"。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release` **0 错误**（20 个警告，均为原有）。
+- 逻辑自测（`.probe-appset-20261213/harness`，反射驱动新构建产物）：**34 项全 PASS**，
+  含"整组被切走（parked、没最小化）：组卡片出现""只切回一个成员：不出组卡"；用户 `sets.json` 一字未变。
+- 真机（新构建 06:48 重启，临时组 `cmd.exe + FlClash.exe`，测完已还原 sets.json：`restore verified: SAME`）：
+  - 组在舞台上：06:49:03 `stage: app set 'cmd + FlClash' opened as group 4 (members=2)`，
+    06:49:06 `transition done toStack=7 toStage=1`；
+  - 打开一个不在组里的 powershell 窗口把组切走：06:49:33 `transition done toStack=1 toStage=1`；
+  - 右击扫描缩略图列（`sweep.ps1`，x=190 逐 70px）：y=720/790 `stage menu open title='cmd + FlClash' items=4`
+    （组卡，组菜单 4 项），下面 y=860~1000 `title='FlClash' items=1`、y=1070/1140 `title='cmd' items=1`
+    （两张成员卡）—— 组卡 + 成员卡并存，正是设计模型；
+  - 点组卡：06:52:11 `stage: set 'cmd + FlClash' toStage=2 cols=2 join=False` + `transition done toStage=2`
+    （整组回舞台，每个成员一栏）。
+
+### 未验证 / 已知限制
+- 切走时组卡"从舞台区域收拢淡入"这一段只过了编译和逻辑，没有逐帧看动画（真机只确认组卡出现、点得开）。
+- 开启台前调度时非前台的组现在也会在列里显示组卡（同一条件的自然结果）；只按代码推断，没单独跑一遍。
+- 实测跑的是 `prototype/bin/Release` 的构建；安装目录里的旧版要重新打包安装才会带上这个修复。
+
+## 2026-12-13（晚：应用组两处修正 —— 点菜单外收菜单、最小化只收一个）
+
+### 需求
+用户实测「应用组」后报了两处：
+- 右键缩略图弹出的菜单，点空白处（别的程序、桌面、缩略图列的缝隙）有时不消失；
+- 应用组里最小化任何一个窗口，两个窗口一起收进组卡片 —— 用户改回"只收被最小化的那一个"
+  （当天早些时候定的"最小化一个成员就收整组"作废）。
+
+### 改动
+- `DockWindow.xaml.cs`：
+  - 记下当前开着的缩略图菜单（`_stageCardMenu` / `_stageCardMenuOpen`），右键另一张卡时先收掉上一张，不再叠两张；
+  - `OnLowLevelMouse`：菜单开着时，在全系统鼠标钩子里判断这次按下在不在菜单弹窗里
+    （`DismissStageCardMenuIfOutside` / `IsInsideStageCardMenu`），在外面就当场收菜单。
+    左键那一下吞掉（不落到下面的程序上），右键放行（落在另一张卡上正好弹它自己的菜单）；
+    判不出菜单在哪时按"在菜单里"处理，不收也不吞。
+  - 不再依赖 WPF 弹窗自己的"点外面就关"：菜单是在原生窗口的右键抬起消息里弹出来的，用户实测点空白处不消失。
+- `Native.cs`：补 `WM_RBUTTONDOWN`。
+- `StageManager.cs`：`MinimizeTargets` 只返回被最小化的那一扇（原来返回组里此刻在舞台上的所有窗口）；
+  组卡片仍然只在整组都被最小化后才出现（`ComputeSlots` 未改）。
+- `docs/app-sets-design.md`：最小化一条改写，补"点菜单外的空白处"一行。
+- `.probe-appset-20261213/harness/Program.cs`：逻辑自测期望改成"最小化 A/B 只收自己"。
+
+### 验证
+- 编译：`dotnet build prototype/MacDockPrototype.csproj -c Release --nologo` **0 错误**（20 个警告，均为原有）。
+- 逻辑自测（`.probe-appset-20261213/harness`，反射驱动新构建产物）：**31 项全 PASS**，
+  含"最小化 A：只收 A 自己""最小化 B：只收 B 自己"；用户 `sets.json` 一字未变。
+- 真机（新版本重启后）：
+  - 最小化：`wordpad + chrome` 组并排在舞台上，最小化任一成员日志都是 `minimized into stack wins=1`
+    （旧版本同场景是 `wins=2`）；另一个成员还在台上时 `sets=0`（不出组卡），整组都最小化后才 `sets=1`（组卡出现）。
+  - 菜单：右键写字板缩略图 → `stage menu open title='wordpad' items=1`；左键点空白处 →
+    `stage menu closed (click outside at=500,1900)`；截图确认菜单出现后又消失。
+    点菜单项不受影响（22:43:12 弹菜单、22:43:13 点「新建应用组」建组成功）。
+
+### 未验证 / 已知限制
+- 菜单不消失的根因没有单独实测（推断是原生窗口里弹菜单导致 WPF 弹窗的鼠标捕获失效）；修复不依赖它。
+- 右键点在菜单外收菜单这条只过了代码，没有真机点过。
+- 收菜单依赖全系统鼠标钩子（`InstallMouseHook`）；钩子没装上时退回 WPF 自己的行为。
+- 单成员的应用组仍然永久保留（移出成员后只剩 1 个时组不删），成员应用没开时界面上没有入口删它。
+
 ## 2026-12-13（台前调度「应用组」：几个应用绑成一张缩略图）
 
 ### 需求
@@ -120,6 +382,61 @@
 **验证**：编译 0 错误；`--stage selftest` 退出码 0（组卡渲染未受影响：
 `set card ... layers=3 icons=3 mean=185.4 sd=90.1 VERDICT setCard=OK`）。
 真机行为（建组即并排、只有最小化才出现组卡）需要用户实操确认。
+
+### 四次修正（用户第 4 次描述：建组即同屏、两个缩略图都在、最小化收成一个组）
+
+**现象**（fly.log 21:31:02 实录）：右键缩略图选了建组/加组之后，应用没有跑到主界面和当前应用同屏 ——
+交接结果是 `toStage=1`；之后连点 chrome / 微信的成员卡三次，每次都是 `member focus … wins=1`（只切单个应用）。
+用户要的模型：
+> 桌面上有一个应用，右击列里另一个应用 →「新建应用组」→ 它直接上主界面、和当前应用同屏；
+> 两个应用**各自的缩略图都留在列里**（右击的不变，原来主界面那个"返回"列里）；
+> 两个一起最小化 → 收成**一张组卡**；点组卡两个一起打开；点单独的缩略图只打开那一个。
+
+**根因**（四处）：
+1. 建组只把被右击的那个应用放进了组（`AppSets.Join(exe, null)` 建的是"只含它"的组）。
+   主界面上那个应用不算组成员：它在列里没有缩略图（"返回不去"），最小化也不跟着收
+   （`MinimizeTargets` 只认组内窗口）。
+2. 建组后的舞台动作走 `SwitchToSetAsync(join: true)`：整组同属一个组对象时退化成单栏叠放；
+   组里有成员没被跟踪时 `AdoptWindow` 之后直接 `return`，交接中断 —— 那扇窗口被下一轮 Tick
+   当成新窗口**单独**送上舞台（21:31 就是这样断的）。
+3. 三轮修正把组卡条件换成 `IsGroupMinimized` 之后，`MinimizeAsync` 算槽位时窗口还没真的最小化
+   （第 4 步才最小化）→ 组卡的槽位不在槽位表里 → "组卡从舞台区域收拢淡入"的代理**永远不产生**，
+   组卡要到收尾的静态场景才硬出现（就是用户说的跳跃感，换了条件之后又回来了）。
+4. 列里成员卡点一下只切单个应用、Shift+点成员卡没有并排语义 —— 没了组卡就没有办法再并排。
+
+**改动**（`AppSets.cs` / `StageManager.cs`；渲染层和排布几何未动）：
+- `AppSets.Create(members)`：一次建齐；`Join` 只用于加入已有组。
+- `JoinSetAsync`（原 `JoinSet`）：
+  - 新建 = **舞台上正同屏的那几个应用 + 右击的这个**；加入 = 只把右击的并进已有组；
+  - 两种情况舞台动作一致 —— `AddToStageAsync`：舞台上原有的按栏原样保留、各自让位，右击的应用
+    作为**新的一栏**从列里飞上来，最后把它置前；
+  - 菜单项点下去时调度器可能正忙：等空闲（最多 2s）再动；舞台上没有别的应用时不建组，按普通点击处理
+    （不再产生"单成员组"）。
+- 分栏助手：`ColumnsOfStage`（普通组一栏、应用组一个成员一栏；栏序按屏幕左右；栏内 z 序最高的一扇
+  = 活动窗口）、`ColumnsLayout`、`AddToStageAsync`、`SetColumns`、`MemberColumns`。
+  `RestageAsync` 改成按现有栏重排；`TickAsync` 的"舞台上少了一栏就铺满"改数栏不数组
+  （应用组自己并排时是一个组占几栏，少一个成员也要铺满）。
+- `ComputeSlots(minimizing)`：`MinimizeAsync` 把"此刻正在最小化的窗口"传进去 → 收拢淡入重新有人演。
+  `HasSetCard`：定义里只剩一个成员的组不出组卡（那张卡和成员自己的卡长得一样）。
+- `TransitionAsync`：`prevSlots`（调用方在改组归属之前算好的槽位）+ `appearing`（这次才冒出来的卡
+  淡入 —— A 的缩略图"返回"列里就是这一下）+ `closing`（从组卡展开时组卡原地淡出，不再挂到收尾
+  才消失）；收尾补抓 appearing 窗口的画面，卡片别停在旧快照上。
+- 点击：成员卡 Shift+点 = 并排开关（不在舞台上就作为一栏加进来，在舞台上就只收回它）；
+  组卡 Shift+点 = 每个成员一栏加到当前舞台后面。挂起补做区分"点的是组卡还是成员卡"。
+- `SwitchToSetAsync`：没被跟踪的成员先还原并**当场接管**（`AdoptSetMembersAsync`），不再中断交接。
+- 新窗口判定按成员算（`FreshStacksOnStage`）：组里别的成员在舞台上，不等于新窗口是它的子窗口；
+  应用组成员的新窗口上台时，其他成员（含正占着舞台的）收回列里。开启台前调度时前台窗口属于
+  应用组 → 只送它那一个成员（以前整组叠进一栏）。
+
+**验证**：
+- 编译 0 错误（输出到临时目录 `.probe-appset-20261213/staging`，没打断当时在跑的 Dock）。
+- 逻辑自测 `.probe-appset-20261213/harness`：反射驱动真实构建产物里的 `ComputeSlots` /
+  `MinimizeTargets` / `ColumnsOfStage` / `AppSets.Create` 等（不开窗口、不写 fly.log；
+  测试期间 sets.json 被独占句柄挡住、事后核对一字未变）—— **28 项全过**，覆盖：
+  建组后 A 的卡出现在列里、并排中无组卡、最小化目标是整组、最小化那一刻组卡已在槽位表里、
+  组卡在成员卡上方、单成员组不出组卡、成员分栏、新窗口按成员判定。
+- 没跑 `--stage selftest`：本轮未改 `StageLayer.cs` / `StageLayout.cs`。
+- **真机交接未验证**（动画与窗口摆放需要重启正在运行的 Dock）：待用户确认后做。
 
 ## 2026-12-12（浮层/HUD 不再被台前调度当成应用界面）
 

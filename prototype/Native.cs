@@ -75,6 +75,7 @@ internal static class Native
     public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
+    public const int WM_RBUTTONDOWN = 0x0204;
     public const int HTMAXBUTTON = 9;
     public const int HTMINBUTTON = 8;
     public const int HTCLIENT = 1;      // 自绘标题栏的窗口，右上角按钮区返回这个
