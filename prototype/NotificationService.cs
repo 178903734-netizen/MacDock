@@ -10,8 +10,7 @@ namespace MacDockPrototype;
 
 /// <summary>
 /// 读 Windows 系统通知（UserNotificationListener）。
-/// 前提：应用有包标识（稀疏包）+ 清单声明 userNotificationListener 能力 + 用户授权一次。
-/// 没有包标识时所有方法安全返回 false / 空列表，不会抛到 UI。
+/// 以授权结果和实际读取为准，包标识仅作失败诊断。读取失败不得冒充空列表。
 /// </summary>
 internal static class NotificationService
 {
@@ -70,17 +69,27 @@ internal static class NotificationService
         catch { return false; }
     }
 
-    public static async Task<(List<NotifGroup> groups, int platform)> FetchAsync()
+    public static async Task<(List<NotifGroup> groups, int platform, string? error)> FetchAsync()
+    {
+        var result = await ReadAsync();
+        return (result.groups, result.platform, result.error);
+    }
+
+    public static async Task<(List<NotifGroup> groups, int platform, string? error, bool accessLost)> ReadAsync()
     {
         var groups = new List<NotifGroup>();
         var platform = 0;
         try
         {
             var listener = UserNotificationListener.Current;
-            if (listener == null) return (groups, platform);
-            if (listener.GetAccessStatus() != UserNotificationListenerAccessStatus.Allowed) return (groups, platform);
+            if (listener == null) return (groups, 0, "通知服务不可用", false);
+            var status = listener.GetAccessStatus();
+            if (status != UserNotificationListenerAccessStatus.Allowed)
+                return (groups, 0, status == UserNotificationListenerAccessStatus.Denied
+                    ? "请在 Windows 设置中允许通知访问" : "点此申请通知访问权限", true);
 
-            var notifs = await listener.GetNotificationsAsync(NotificationKinds.Toast);
+            var notifs = await listener.GetNotificationsAsync(NotificationKinds.Toast)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(8));
             platform = notifs.Count;
             foreach (var n in notifs)
             {
@@ -97,12 +106,15 @@ internal static class NotificationService
                         .ToList();
                     if (texts.Count == 0) continue;
 
-                    var group = groups.FirstOrDefault(g => g.App == appName);
+                    var aumid = n.AppInfo?.AppUserModelId ?? "";
+                    var key = aumid.Length == 0 ? appName : aumid;
+                    var group = groups.FirstOrDefault(g => g.Key == key);
                     if (group == null)
                     {
                         group = new NotifGroup
                         {
                             App = appName,
+                            Key = key,
                             Glyph = appName.Substring(0, 1),
                             Color = PickColor(appName),
                         };
@@ -112,7 +124,7 @@ internal static class NotificationService
                     group.Items.Add(new NotifItem
                     {
                         Id = n.Id,
-                        Aumid = n.AppInfo?.AppUserModelId ?? "",
+                        Aumid = aumid,
                         Title = texts[0],
                         Body = string.Join(" ", texts.Skip(1)),
                         CreatedAt = created,
@@ -122,10 +134,16 @@ internal static class NotificationService
                 catch { /* 单条坏数据不影响其它通知 */ }
             }
 
+            groups.RemoveAll(g => g.Items.Count == 0);
+            if (platform > 0 && groups.Count == 0)
+                return (groups, platform, "系统通知暂时无法解析", false);
             SortByTime(groups);
         }
-        catch { /* 无身份 / 未授权 / API 异常：返回空 */ }
-        return (groups, platform);
+        catch (Exception ex)
+        {
+            return (groups, platform, $"通知读取失败 (0x{ex.HResult:X8})", ex is UnauthorizedAccessException);
+        }
+        return (groups, platform, null, false);
     }
 
     /// <summary>
@@ -155,9 +173,20 @@ internal static class NotificationService
         groups.AddRange(ordered);
     }
 
-    public static void Remove(uint id)
+    public static bool Remove(uint id)
     {
-        try { UserNotificationListener.Current?.RemoveNotification(id); } catch { }
+        try
+        {
+            var listener = UserNotificationListener.Current;
+            if (listener == null) return false;
+            listener.RemoveNotification(id);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"notif: remove failed 0x{ex.HResult:X8}");
+            return false;
+        }
     }
 
     /// <summary>按 AUMID 激活通知来源应用（UserNotificationListener 本身没有“激活原通知”的 API）。</summary>

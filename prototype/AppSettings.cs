@@ -75,9 +75,29 @@ internal sealed class AppSettings
         if (!shown) BarHidden.Add(key);
     }
 
-    public static string DataDir => Path.Combine(
+    public static string DataDir { get; } = ResolveDataDir();
+    private static string ResolveDataDir()
+    {
+        var original = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "MacDockPrototype");
+        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "isolated.profile"))) return original;
+        var dir = Path.Combine(AppContext.BaseDirectory, "Profile");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            foreach (var name in new[]{"settings.json","dock.json"})
+            {
+                var from=Path.Combine(original,name);
+                var to=Path.Combine(dir,name);
+                if (!File.Exists(to) && !File.Exists(to+".bak") && File.Exists(from))
+                    File.Copy(from,to,false);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return dir;
+    }
 
     public static string SettingsPath => Path.Combine(DataDir, "settings.json");
 
@@ -91,45 +111,23 @@ internal sealed class AppSettings
 
     public static void Load()
     {
-        try
-        {
-            if (File.Exists(SettingsPath))
-            {
-                var cfg = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath));
-                if (cfg != null)
-                {
-                    Current = cfg;
-                    Current.Clamp();
-                    return;
-                }
-            }
-        }
-        catch
-        {
-            // 配置损坏就回到默认值，不要因为读不到设置而启动失败
-        }
-        Current = new AppSettings();
+        Current = ConfigFile.Load<AppSettings>(SettingsPath, _ => true) ?? new AppSettings();
+        Current.Clamp();
     }
 
-    public void Save()
-    {
-        try
-        {
-            Directory.CreateDirectory(DataDir);
-            File.WriteAllText(SettingsPath,
-                JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-            // 写盘失败不影响本次运行
-        }
-    }
+    public bool Save() => ConfigFile.Save(SettingsPath,this, _ => true);
+    private static bool _warned;
 
     /// <summary>保存并让所有窗口立刻应用。</summary>
     public void Apply()
     {
         Clamp();
-        Save();
+        if (Save()) _warned = false;
+        else if (!_warned)
+        {
+            _warned = true;
+            System.Windows.MessageBox.Show("本次更改仅在当前会话生效。请检查可用磁盘空间和配置目录写入权限。", "MacDock 设置未保存");
+        }
         try { Changed?.Invoke(); } catch { /* 订阅者异常不能影响设置本身 */ }
     }
 

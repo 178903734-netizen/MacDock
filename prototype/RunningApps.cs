@@ -653,52 +653,34 @@ internal static class RunningApps
             if (attached) Native.AttachThreadInput(curThread, fgThread, false);
         }
 
-        // 从"隐藏/最小化"状态拉起来的后台窗口，很多（托盘应用、Electron 应用）保存的矩形就是
-        // 左上角一小块（实测：VoiceDock normal=0,3 960x680、另一个应用 1,6 1020x695），
-        // 一还原就"界面跑到左上角还变小了"。只在这种"顶到屏幕左上角且明显偏小"的情况下纠一次位；
-        // 用户本来就摆好的可见窗口一律不动。
-        if (wasHidden || wasIconic) FixSmallHiddenWindow(hwnd);
+        // 不按宽高猜测用户意图。仅在所有显示器都看不见窗口时纠位。
+        if ((wasHidden || wasIconic) && !Native.IsIconic(hwnd) && !Native.IsZoomed(hwnd) &&
+            Native.GetWindowRect(hwnd, out var r) && r.Width > 0 && r.Height > 0 &&
+            MonitorFromRect(ref r, 0) == IntPtr.Zero)
+        {
+            var work = NearestWorkArea(hwnd);
+            if (work != null)
+                Native.SetWindowPos(hwnd, IntPtr.Zero, work.Value.Left, work.Value.Top,
+                    0, 0, 0x0001 | 0x0004 | 0x0010);
+        }
     }
 
-    /// <summary>隐藏窗口拉起来后如果挤在左上角一小块 / 大半在屏幕外，按工作区居中摆成正常大小。</summary>
-    private static void FixSmallHiddenWindow(IntPtr hwnd)
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromRect(ref Native.RECT rect, uint flags);
+
+    private static Native.RECT? NearestWorkArea(IntPtr hwnd)
     {
-        try
-        {
-            if (Native.IsIconic(hwnd) || Native.IsZoomed(hwnd)) return;
-            if (!Native.GetWindowRect(hwnd, out var r)) return;
-            var w = r.Width;
-            var h = r.Height;
-            if (w <= 0 || h <= 0) return;
+        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        return Native.GetMonitorInfoW(mon, ref info) && info.rcWork.Width > 0 && info.rcWork.Height > 0
+            ? info.rcWork : null;
+    }
 
-            var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
-            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
-            if (!Native.GetMonitorInfoW(mon, ref info)) return;
-            var work = info.rcWork;
-            if (work.Width <= 0 || work.Height <= 0) return;
-
-            // 只认"确实离谱的小"（600px 宽的正常窗口不能动），嫌疑交给 pinnedTopLeft 那条
-            var tiny = w < 480 || h < 320;
-            var outside = r.Right <= work.Left + 8 || r.Bottom <= work.Top + 8 ||
-                          r.Left >= work.Right - 8 || r.Top >= work.Bottom - 8;
-            // "顶死在左上角 + 面积明显小于工作区"= 后台窗口默认 placement 的典型特征
-            var pinnedTopLeft = r.Left <= work.Left + 16 && r.Top <= work.Top + 16 &&
-                                (long)w * h < (long)work.Width * work.Height * 7 / 10;
-            if (!tiny && !outside && !pinnedTopLeft) return;
-
-            var nw = Math.Min(work.Width - 40, Math.Max(w, (int)(work.Width * 0.78)));
-            var nh = Math.Min(work.Height - 40, Math.Max(h, (int)(work.Height * 0.78)));
-            var nx = work.Left + (work.Width - nw) / 2;
-            var ny = work.Top + (work.Height - nh) / 2;
-            Native.SetWindowPos(hwnd, IntPtr.Zero, nx, ny, nw, nh,
-                0x0004 /*SWP_NOZORDER*/ | 0x0010 /*SWP_NOACTIVATE*/);
-            RunLog.AppendFly($"activate: fixed small hidden window {w}x{h}@{r.Left},{r.Top} -> " +
-                             $"{nw}x{nh}@{nx},{ny} (tiny={tiny} outside={outside} pinnedTopLeft={pinnedTopLeft})");
-        }
-        catch
-        {
-            // 纠位失败不影响把窗口拉到前台
-        }
+    private static bool OnScreen(Rect rect)
+    {
+        var r = new Native.RECT { Left = (int)rect.Left, Top = (int)rect.Top,
+            Right = (int)rect.Right, Bottom = (int)rect.Bottom };
+        return MonitorFromRect(ref r, 0) != IntPtr.Zero;
     }
 
     /// <summary>最小化窗口还原后的屏幕矩形（物理像素）。最小化状态下 GetWindowRect 是 -32000，必须用 placement。</summary>
@@ -781,10 +763,6 @@ internal static class RunningApps
         var moved = 0;
         try
         {
-            var vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
-            var vy = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
-            var vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
-            var vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
             var self = Environment.ProcessPath;
             var targets = new List<(IntPtr H, Rect R, string Proc)>();
             var elevated = new List<(IntPtr H, Rect R, string Proc)>();
@@ -811,8 +789,7 @@ internal static class RunningApps
                     var rr = r.Value;
                     if (rr.Width < 160 || rr.Height < 100) return true;      // 小挂件/气泡不动
                     // 完全在虚拟屏外（左右上下都不挨着）才算孤儿；部分出屏的不动
-                    var outside = rr.Right <= vx + 8 || rr.Bottom <= vy + 8 ||
-                                  rr.Left >= vx + vw - 8 || rr.Top >= vy + vh - 8;
+                    var outside = !OnScreen(rr);
                     // 抵达区（-32000 的最小化停靠区）另算：那是系统行为，不 rescue
                     if (outside && !IsParkedRect(rr))
                     {
@@ -832,16 +809,16 @@ internal static class RunningApps
             {
                 try
                 {
-                    var x = vx + 160 + (i % 6) * 90;
-                    var y = vy + 160 + (i % 6) * 70;
+                    var work = NearestWorkArea(h);
+                    if (work == null) continue;
+                    var x = work.Value.Left + Math.Min((i % 6) * 90, Math.Max(0, work.Value.Width - (int)r.Width));
+                    var y = work.Value.Top + Math.Min((i % 6) * 70, Math.Max(0, work.Value.Height - (int)r.Height));
                     Native.SetWindowPos(h, IntPtr.Zero, x, y, (int)r.Width, (int)r.Height,
                         0x0004 | 0x0010);          // SWP_NOZORDER | SWP_NOACTIVATE
                     // 搬完必须回读一次：窗口不接受这次移动时（无响应、自绘全屏、被别的规则锁住），
                     // 不校验就会打出 "rescue: moved" 骗人，用户那边窗口其实还停在屏幕外。
                     var after = WindowRectPx(h);
-                    if (after == null || IsParkedRect(after.Value) ||
-                        after.Value.Right <= vx + 8 || after.Value.Left >= vx + vw - 8 ||
-                        after.Value.Bottom <= vy + 8 || after.Value.Top >= vy + vh - 8)
+                    if (after == null || IsParkedRect(after.Value) || !OnScreen(after.Value))
                     {
                         RunLog.AppendFly($"rescue: move failed {proc} hwnd={h} at " +
                                          $"{(after == null ? "?" : $"{RunLog.F(after.Value.Left)},{RunLog.F(after.Value.Top)}")}（仍未回到屏幕上）");
@@ -972,8 +949,10 @@ internal static class RunningApps
     /// <summary>快照最长留多久。读侧本来就只认 30 分钟内的（GetStoredShots），过期留着纯占内存。</summary>
     private static readonly TimeSpan SnapshotMaxAge = TimeSpan.FromMinutes(30);
     /// <summary>快照总字节上限。24 条 × 4K 全屏窗口 = 800MB，1080p 也正好 200MB，必须按字节管住。</summary>
-    private const long SnapshotMaxBytes = 300L * 1024 * 1024;
+    private const long SnapshotMaxBytes = 128L * 1024 * 1024;
 
+    private static IntPtr _sampledForeground;
+    private static long _nextSnapshot;
     public static void RefreshForegroundSnapshot(IntPtr exclude)
     {
         try
@@ -986,6 +965,14 @@ internal static class RunningApps
             var path = Native.GetProcessPath(pid);
             if (string.IsNullOrEmpty(path)) return;
 
+            // Foreground events and the fallback timer can overlap. Avoid a burst of full-window copies.
+            lock (SnapshotLock)
+            {
+                var now = Environment.TickCount64;
+                if (_sampledForeground == fg && now < _nextSnapshot) return;
+                _sampledForeground = fg;
+                _nextSnapshot = now + 3800;
+            }
             var state = CaptureWindow(fg);
             if (state == null) return;
 

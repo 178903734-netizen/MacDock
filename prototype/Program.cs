@@ -13,21 +13,39 @@ namespace MacDockPrototype;
 /// </summary>
 internal static class Program
 {
+    internal const string InstanceName = @"Local\MacDockPrototype.SingleInstance";
+    internal static bool IsProductionLaunch { get; private set; }
+
     [STAThread]
     public static int Main(string[] args)
     {
-        StartupTrace.EarlyMark();      // 此刻还没碰 WPF，量的是纯"进程创建 → 托管入口"
+        StartupTrace.EarlyMark();
+        // 守护和安装钩子既不抢主实例，也不进入 WPF 的退出清理路径。
+        var role = args.FirstOrDefault();
+        if (role == "--guard")
+            return args.Length == 3 && int.TryParse(args[1], out var pid)
+                ? Taskbar.RunGuard(pid, args[2]) : 2;
+        if (role is "--install-autostart" or "--remove-autostart" or "--sync-autostart" or "--cleanup-autostart")
+        {
+            AppSettings.Load();
+            if (role is "--install-autostart" or "--remove-autostart")
+            {
+                AppSettings.Current.AutoStart = role == "--install-autostart";
+                if (!AppSettings.Current.Save()) return 1;
+            }
+            return AutoStart.Set(role != "--cleanup-autostart" && AppSettings.Current.AutoStart) ? 0 : 1;
+        }
 
-        // 回退自检必须在碰任何 WPF 代码之前：新版如果连界面都起不来，
-        // 走到 OnStartup 就已经晚了。返回 true = 已安排回退，本进程应立即退出。
+        // 从回退自检前一直持有到 WPF 清理完毕，重复启动不能干扰桌面或更新状态。
+        using var single = new System.Threading.Mutex(false, InstanceName, out var created);
+        if (!created) return 0;
+        IsProductionLaunch = args.All(a => a.Equals(AutoStart.TaskArgs, StringComparison.OrdinalIgnoreCase)
+                                        || a.Equals("--settings", StringComparison.OrdinalIgnoreCase));
         try
         {
-            if (Updater.HandleStartupRollback()) return 0;
+            if (IsProductionLaunch && Updater.InstalledDir() != null && Updater.HandleStartupRollback()) return 0;
         }
-        catch
-        {
-            // 回退逻辑本身出错绝不能挡住启动
-        }
+        catch (Exception ex) { RunLog.AppendFly("update: startup check failed " + ex.Message); }
 
         var app = new App();
         app.InitializeComponent();

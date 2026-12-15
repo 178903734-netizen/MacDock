@@ -6,6 +6,7 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyName>MacDockPrototype</AssemblyName>
     <RootNamespace>MacDockPrototype</RootNamespace>
     <!-- 自定义入口（Program.cs）：在碰 WPF 之前先记一个时间点，把开机冷启动的耗时拆成"进程→Main / Main→OnStartup"两段 -->

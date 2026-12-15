@@ -20,70 +20,44 @@ internal static class SystemState
 {
     // ================= 音量：CoreAudio =================
 
-    static IAudioEndpointVolume? _vol;
-    static bool _volDead;
-
+    // 用户可以在 Windows 或其它程序里切换默认设备，旧端点即使仍在线也不能再用。
+    // 每次操作按当前默认多媒体设备绑定，暂时没有设备时下次操作仍可重试。
     public static bool TryGetVolume(out double percent)
     {
-        percent = 0;
-        var v = Volume();
-        if (v == null) return false;
-        if (v.GetMasterVolumeLevelScalar(out var f) < 0) { _vol = null; return false; }
-        percent = Math.Round(f * 100);
-        return true;
+        float level = 0;
+        bool ok = WithDefaultVolume(v => v.GetMasterVolumeLevelScalar(out level) >= 0);
+        percent = ok ? Math.Round(level * 100) : 0;
+        return ok;
     }
 
     public static bool TrySetVolume(double percent)
     {
-        var v = Volume();
-        if (v == null) return false;
         var ctx = Guid.Empty;
-        if (v.SetMasterVolumeLevelScalar((float)Math.Clamp(percent, 0, 100) / 100f, ref ctx) < 0)
-        {
-            _vol = null;          // 设备切换（插耳机）后接口会失效，下次重新取
-            return false;
-        }
-        return true;
+        var level = (float)Math.Clamp(percent, 0, 100) / 100f;
+        return WithDefaultVolume(v => v.SetMasterVolumeLevelScalar(level, ref ctx) >= 0);
     }
 
-    static IAudioEndpointVolume? Volume()
+    static bool WithDefaultVolume(Func<IAudioEndpointVolume, bool> action)
     {
-        if (_vol != null) return _vol;
-        if (_volDead) return null;
         IMMDevice? dev = null;
+        object? enObj = null, iface = null;
         try
         {
             var clsid = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
             var iidEnum = typeof(IMMDeviceEnumerator).GUID;
-            if (CoCreateInstance(ref clsid, IntPtr.Zero, 1 /*CLSCTX_INPROC_SERVER*/, ref iidEnum, out var enObj) < 0 ||
-                enObj is not IMMDeviceEnumerator en)
-            {
-                _volDead = true;
-                return null;
-            }
-            if (en.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out dev) < 0 || dev == null)
-            {
-                _volDead = true;
-                return null;
-            }
+            if (CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iidEnum, out enObj) < 0 ||
+                enObj is not IMMDeviceEnumerator en) return false;
+            if (en.GetDefaultAudioEndpoint(0, 1, out dev) < 0 || dev == null) return false;
             var iid = typeof(IAudioEndpointVolume).GUID;
-            if (dev.Activate(ref iid, 1 /*CLSCTX_INPROC_SERVER*/, IntPtr.Zero, out var iface) < 0 ||
-                iface is not IAudioEndpointVolume v)
-            {
-                _volDead = true;
-                return null;
-            }
-            _vol = v;
-            return v;
+            return dev.Activate(ref iid, 1, IntPtr.Zero, out iface) >= 0 &&
+                iface is IAudioEndpointVolume volume && action(volume);
         }
-        catch
-        {
-            _volDead = true;
-            return null;
-        }
+        catch (COMException) { return false; }
         finally
         {
+            if (iface != null) Marshal.ReleaseComObject(iface);
             if (dev != null) Marshal.ReleaseComObject(dev);
+            if (enObj != null) Marshal.ReleaseComObject(enObj);
         }
     }
 
@@ -136,11 +110,12 @@ internal static class SystemState
         return false;
     }
 
-    /// <summary>句柄失效（换显示器 / DDC 暂时不响应）：丢掉句柄，3 秒后才允许重试，避免每帧都戳一次。</summary>
+    /// <summary>句柄失效（换显示器 / DDC 暂时不响应）：丢掉句柄，1 秒后才允许重试，避免每帧都戳一次。</summary>
     static void InvalidateMonitor()
     {
-        if (_phys != IntPtr.Zero)
+        if (_monReady)
         {
+            _monReady = false;
             try { DestroyPhysicalMonitors(1, new[] { new PHYSICAL_MONITOR { hPhysicalMonitor = _phys, szPhysicalMonitorDescription = "" } }); }
             catch { /* 释放失败不影响下次重新取 */ }
         }

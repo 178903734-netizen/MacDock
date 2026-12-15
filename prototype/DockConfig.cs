@@ -23,42 +23,20 @@ internal sealed class DockConfig
         public string? WorkDir { get; set; }        // 启动时的工作目录（脚本应用才有）
     }
 
+    [System.Text.Json.Serialization.JsonRequired]
     public List<PinnedItem> Pinned { get; set; } = new();
 
-    private static string FilePath => System.IO.Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MacDockPrototype", "dock.json");
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsFirstRun { get; private init; }
+    private static string FilePath => Path.Combine(AppSettings.DataDir, "dock.json");
+    private static bool Valid(DockConfig data) => data.Pinned != null &&
+        data.Pinned.All(p => p != null && !string.IsNullOrWhiteSpace(p.Path) && p.Name != null);
 
-    public static DockConfig Load()
-    {
-        try
+    public static DockConfig Load() =>
+        ConfigFile.Load<DockConfig>(FilePath,Valid) ?? new DockConfig
         {
-            if (File.Exists(FilePath))
-            {
-                var json = File.ReadAllText(FilePath);
-                var cfg = JsonSerializer.Deserialize<DockConfig>(json);
-                if (cfg?.Pinned != null) return cfg;
-            }
-        }
-        catch
-        {
-            // 配置损坏就当没有，回退到扫描
-        }
-        return new DockConfig();
-    }
+            IsFirstRun = !File.Exists(FilePath) && !File.Exists(FilePath + ".bak")
+        };
 
-    public void Save()
-    {
-        try
-        {
-            var dir = System.IO.Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(FilePath,
-                JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-            // 写入失败不影响 Dock 运行
-        }
-    }
+    public bool Save() => ConfigFile.Save(FilePath,this,Valid);
 }

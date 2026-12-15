@@ -500,15 +500,27 @@ float4 PSMain(VSOut i) : SV_Target
     /// 只看 Above：背景层卡片列的重排慢一档、时间长一点，但它不影响"代理和静态卡重影"，
     /// 所以换层不该等它（等它会把"揭示真窗口"推迟到 400ms 以上，只见代理不动）。
     /// </summary>
+    // Only the render thread enumerates the live animation dictionary here.
+    private long _strictSettledGen = -1, _looseSettledGen = -1;
     public bool AboveSettled(bool loose = false)
     {
+        var done = loose ? Interlocked.Read(ref _looseSettledGen) : Interlocked.Read(ref _strictSettledGen);
+        return done == Interlocked.Read(ref _sceneGen);
+    }
+
+    private void PublishSettled(long gen)
+    {
+        bool strict = true, loose = true;
         foreach (var rt in _rts.Values)
         {
             if (!rt.Above) continue;
-            if (!rt.Started || rt.StagedAt >= 0) return false;
-            if (rt.Animating && !(loose && rt.SettledLoose)) return false;
+            if (!rt.Started || rt.StagedAt >= 0) { strict = loose = false; break; }
+            if (!rt.Animating) continue;
+            strict = false;
+            if (!rt.SettledLoose) { loose = false; break; }
         }
-        return true;
+        Interlocked.Exchange(ref _strictSettledGen, strict ? gen : -1);
+        Interlocked.Exchange(ref _looseSettledGen, loose ? gen : -1);
     }
 
     /// <summary>入场代理是否还没到位（UI 线程提交场景时置位，渲染线程清零）。仅对 NeedEnter 的代理计时。</summary>
@@ -1629,6 +1641,7 @@ float4 PSMain(VSOut i) : SV_Target
         _fly.Dirty = false;
         RefreshHitCards();
 
+        PublishSettled(gen);
         anyAnim = _back.Animating || _fly.Animating;
         IsAnimating = anyAnim;
 

@@ -470,7 +470,7 @@ float4 PSMain(VSOut i) : SV_Target
             {
                 try
                 {
-                    _context.OMSetRenderTargets((ID3D11RenderTargetView?)null);
+                    _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
                     _backRtv?.Dispose();
                     _backRtv = null;
                     _backBuffer?.Dispose();

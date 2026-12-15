@@ -115,9 +115,10 @@ internal static class AutoStart
             if (!on)
             {
                 // 无条件删任务：标记丢了但任务还在时，不删就会"关了还自启 / 卸载后还自启"
-                RemoveTask();
-                ClearMarkers();
-                return DeleteRunEntry();
+                var taskRemoved = RemoveTask();
+                var runRemoved = DeleteRunEntry();
+                if (taskRemoved && runRemoved) ClearMarkers();
+                return taskRemoved && runRemoved;
             }
 
             if (string.IsNullOrEmpty(ExePath)) return false;
@@ -126,7 +127,11 @@ internal static class AutoStart
             {
                 WriteMarker(MarkerValue, Expected);
                 ClearMarker(FailedValue);
-                DeleteRunEntry();    // 任务已经接管，Run 键留着只会多拉一次进程
+                if (RunEntryExists() && !DeleteRunEntry())
+                {
+                    RunLog.AppendFly("autostart: stale Run entry remains after task registration");
+                    return false;
+                }
                 RunLog.AppendFly("autostart: logon task registered " + detail);
                 return true;
             }
@@ -217,7 +222,7 @@ internal static class AutoStart
             using var key = Registry.CurrentUser.CreateSubKey(RunKey, true);
             if (key == null || string.IsNullOrEmpty(Command)) return false;
             key.SetValue(ValueName, Command, RegistryValueKind.String);
-            return true;
+            return RunEntryMatches();
         }
         catch
         {
@@ -237,7 +242,7 @@ internal static class AutoStart
             using var key = Registry.CurrentUser.CreateSubKey(RunKey, true);
             if (key == null) return false;
             if (key.GetValue(ValueName) != null) key.DeleteValue(ValueName, false);
-            return true;
+            return key.GetValue(ValueName) == null;
         }
         catch
         {
@@ -381,12 +386,33 @@ internal static class AutoStart
         }
     }
 
-    private static void RemoveTask()
+    private static bool RemoveTask()
     {
         var name = TaskName();
-        if (name == null) return;
-        var code = RunSchtasks($"/Delete /TN \"{name}\" /F", elevated: false, out var detail);
-        RunLog.AppendFly($"autostart: logon task removed exit={code} {detail}");
+        if (name == null) return false;
+        // 通过任务计划程序区分「已经不存在」与「权限不足」，不依赖本机语言。
+        try
+        {
+            dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
+            service.Connect();
+            dynamic folder = service.GetFolder("\\");
+            try
+            {
+                folder.DeleteTask(name, 0);
+                _ = folder.GetTask(name);
+                RunLog.AppendFly("autostart: task still present after deletion");
+                return false;
+            }
+            catch (Exception ex) when (ex.HResult == unchecked((int)0x80070002))
+            {
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"autostart: task removal failed {ex.HResult:X8}: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>

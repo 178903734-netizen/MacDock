@@ -23,11 +23,7 @@ namespace MacDockPrototype;
 ///   通栏 28 DIP、深色半透明 + 底部 1px 高光、状态项 22 高 / 6 圆角 / 悬停白色 15%、
 ///   面板 16 圆角、1px 白色 15% 描边、40px 柔和大阴影、弹出 150ms 0.96→1 淡入。
 ///
-/// 数据分层（P0 原型）：
-///   真实数据：时钟、输入法列表（GetKeyboardLayoutList）、后台应用（EnumWindows + shell 图标）
-///   本地状态：音量、亮度、蓝牙开关、勿扰（滑块与开关真的能拖/能切，但不驱动硬件；
-///             接真数据的位置在 UpdateVolumeIcon / SetBrightness / ToggleBluetooth 里，见注释）
-///   通知：假数据（接系统通知需要 sparse package 包标识，见 README 设计文档）
+/// 通知按实际读取结果启用，声音、亮度使用系统设备。
 /// </summary>
 internal sealed class MenuBarWindow : Window
 {
@@ -148,7 +144,7 @@ internal sealed class MenuBarWindow : Window
     readonly ImeSampler _sampler = new();
     readonly List<NotifGroup> _notifs = new();
     /// <summary>已经"看过"的通知 id：点过卡片、或从 Dock 打开过该应用。Dock 角标只数没看过的。</summary>
-    readonly HashSet<uint> _notifAckIds = new();
+    readonly HashSet<(uint Id, string App, DateTime Created)> _notifAckIds = new();
     /// <summary>面板里当前画出来的通知卡片（构建时按显示顺序记录）：点「清除」要按顺序一条条收走。</summary>
     readonly List<(NotifGroup Group, Grid? Head, Border Card)> _notifCardEls = new();
     /// <summary>通知清除动画（滑出 + 折叠 + 淡出），数据在动画播完后才清。</summary>
@@ -159,7 +155,12 @@ internal sealed class MenuBarWindow : Window
     // 应用图标已收敛到 Shortcuts.SharedIconCache（Dock/启动台/顶栏共用一份），这里不再单独存。
     StackPanel _appIconsPanel = null!;
     bool _notifAllowed;
-    bool _tsfNullLogged;
+    string _notifState = "正在读取系统通知…";
+    bool _notifClosed;
+    int _notifRevision;
+    bool _removeFailed;
+    DateTime _lastNotifRead;
+    readonly HashSet<(uint Id, string App, DateTime Created)> _pendingRemovals = new();
     string _lastImeName = "";
     /// <summary>上一次实际画出来的输入法视觉（icon:文件#n / glyph:X），变了才写日志。</summary>
     string _lastImeVisual = "";
@@ -191,7 +192,7 @@ internal sealed class MenuBarWindow : Window
     /// <summary>控制中心里和「通知」并排的「任务栏」小卡（只 Dock 模式显示，点击同一条切换路径）。</summary>
     Border? _taskbarCard;
     /// <summary>已经提醒过的系统通知 ID（新的才弹横幅，避免每次轮询都重复弹）。</summary>
-    readonly HashSet<uint> _seenNotifIds = new();
+    readonly HashSet<(uint Id, string App, DateTime Created)> _seenNotifIds = new();
     /// <summary>第一次读到通知列表时只做"记账"，不弹横幅（否则一启动就哗地弹一堆旧通知）。</summary>
     bool _notifSeeded;
     /// <summary>卡片点击失败的提示（面板底部一行，几秒后自动消失）。</summary>
@@ -300,16 +301,11 @@ internal sealed class MenuBarWindow : Window
         StartupTrace.Mark("menubar ime loaded");
         LoadApps();
         StartupTrace.Mark("menubar apps loaded");
-        BannerSuppressor.Sync();                                       // 上次开着的话，启动即接管（默认关闭时什么都不做）
-        StartupTrace.Mark("menubar banner synced");
-        _notifAllowed = NotificationService.IsAccessAllowed();   // 构造时就同步读一次，面板第一眼不会误报"未授权"
-        StartupTrace.Mark("menubar notif access");
-        // 真实状态：音量读主输出端点，亮度读显示器 DDC/CI（不支持则滑块置灰）
+        // 在验证通知读取前，先恢复可能由异常退出留下的 Windows 横幅设置。
+        BannerSuppressor.RestoreAll();
         if (SystemState.TryGetVolume(out var vol0)) _volume = vol0;
         StartupTrace.Mark("menubar volume read");
-        _brightnessSupported = SystemState.TryGetBrightness(out var br0);
-        StartupTrace.Mark("menubar brightness read");
-        if (_brightnessSupported) _brightness = br0;
+        // Read DDC only when opening the control panel. A sleeping display must not block desktop startup.
         BuildUi();
         StartupTrace.Mark("menubar ui built");
         // 设置中心改「顶栏显示哪些图标」时立刻生效（设置窗口和顶栏同进程，回调就在 UI 线程上）
@@ -320,13 +316,18 @@ internal sealed class MenuBarWindow : Window
         ApplyRecorderState();
         ScreenRecorderBridge.Changed += OnScreenRecorderChanged;
         Closed += (_, _) => ScreenRecorderBridge.Changed -= OnScreenRecorderChanged;
-        RunLog.AppendFly($"menubar: volume={_volume} brightness={(_brightnessSupported ? _brightness.ToString("0") : "unsupported")} apps={_apps.Count} ime={_imes.Count} notifAllowed={_notifAllowed}");
+        RunLog.AppendFly($"menubar: volume={_volume} brightness=deferred apps={_apps.Count} ime={_imes.Count} notif=pending");
         _ = SyncBluetoothAsync();
         _ = SyncWifiAsync();
         _ = RefreshBluetoothDevicesAsync();      // 控制中心的"已连接 N 个"要用真实设备数
-        _ = LoadNotificationsAsync();
-        NotificationService.Changed += () => Dispatcher.BeginInvoke(new Action(() => _ = LoadNotificationsAsync()));
-        NotificationService.StartWatching();
+        NotificationService.Changed += OnNotificationChanged;
+        Closed += (_, _) =>
+        {
+            _notifClosed = true;
+            _notifTimer?.Stop();
+            NotificationService.Changed -= OnNotificationChanged;
+            BannerSuppressor.RestoreAll();
+        };
 
         // Dock 上点开某个应用 = 看过它的通知：通知算已读、角标熄灭，不然下一次轮询又把角标点亮
         if (Application.Current?.MainWindow is DockWindow dockApp)
@@ -338,6 +339,7 @@ internal sealed class MenuBarWindow : Window
         _notifTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
         _notifTimer.Tick += OnNotifTimer;
         _notifTimer.Start();
+        _ = LoadNotificationsAsync();
         ApplyMode(BarMode.Plain);
 
         // 虚拟桌面：顶栏必须每次切桌面都立刻跟过去（eager）。hwnd 要 SourceInitialized 之后才有效。
@@ -1449,7 +1451,7 @@ internal sealed class MenuBarWindow : Window
     /// 这里换成与面板同套配色的深色圆角卡片，菜单项 hover 用半透明白。
     /// Style 有线程亲和性，只在 UI 线程构建菜单时创建并缓存。
     /// </summary>
-    static (Style Menu, Style Item) ContextMenuStyles()
+    static (Style? Menu, Style? Item) ContextMenuStyles()
     {
         if (_ctxMenuStyle != null && _ctxMenuItemStyle != null) return (_ctxMenuStyle, _ctxMenuItemStyle);
 
@@ -1549,51 +1551,86 @@ internal sealed class MenuBarWindow : Window
         return menu;
     }
 
-    /// <summary>读系统通知：有身份 + 已授权时用真实通知替换示例数据。</summary>
-    async Task LoadNotificationsAsync()
+    void OnNotificationChanged()
     {
-        if (_notifLoading) return;                 // 事件和轮询可能同时进来，避免交错清空 _notifs
+        if (!Dispatcher.HasShutdownStarted)
+            Dispatcher.BeginInvoke(new Action(() => _ = LoadNotificationsAsync()));
+    }
+
+    async Task LoadNotificationsAsync(bool requestAccess = false)
+    {
+        if (_notifClosed || _notifLoading || _notifClearing) return;
         _notifLoading = true;
+        int revision = _notifRevision;
         try
         {
-            if (!NotificationService.HasIdentity())
+            if (requestAccess) await NotificationService.EnsureAccessAsync();
+            var (groups, platform, error, accessLost) = await NotificationService.ReadAsync();
+            if (_notifClosed || _notifClearing || revision != _notifRevision) return;
+            bool wasReady = _notifAllowed;
+            if (error != null)
             {
-                RunLog.AppendFly("menubar: notification no identity");
+                string message = NotificationService.HasIdentity() ? error : $"缺少应用包标识 · {error}";
+                bool changed = message != _notifState;
+                _notifState = message;
+                _notifAllowed = false;
+                _notifSeeded = false;
+                BannerSuppressor.RestoreAll();
+                if (changed)
+                {
+                    RunLog.AppendFly("notif: " + message);
+                    // 明确撤销访问才清除历史内容。服务超时保留上次成功快照，并禁止对旧 ID 执行操作。
+                    if (accessLost)
+                    {
+                        _notifs.Clear();
+                        _pendingRemovals.Clear();
+                        _notifAckIds.Clear();
+                        _seenNotifIds.Clear();
+                        _removeFailed = false;
+                        _notifFingerprint = "";
+                        PushNotifBadges();
+                        if (_notifDot != null) _notifDot.Visibility = Visibility.Collapsed;
+                    }
+                    if (_panelKind is PanelKind.Notification or PanelKind.ControlCenter) RefreshPanel();
+                }
                 return;
             }
 
-            // 已授权时同步读状态就够了（廉价）；只有没授权才可能弹系统授权框
-            _notifAllowed = NotificationService.IsAccessAllowed() || await NotificationService.EnsureAccessAsync();
-            if (!_notifAllowed)
-            {
-                if (_panel != null && _panelKind == PanelKind.Notification && !_notifClearing) RefreshPanel();
-                return;
-            }
-
-            var (groups, platform) = await NotificationService.FetchAsync();
-            ApplyNotifGroups(groups, platform);
+            _lastNotifRead = DateTime.Now;
+            _notifAllowed = true;
+            _notifState = "";
+            NotificationService.StartWatching();
+            if (!wasReady) RunLog.AppendFly($"notif: read ok identity={NotificationService.HasIdentity()} platform={platform}");
+            // 以系统回读为准。删除请求返回成功也可能没有实际生效。
+            bool verifying = _removeFailed || _pendingRemovals.Count != 0;
+            bool failed = _removeFailed || _pendingRemovals.Overlaps(groups.SelectMany(g => g.Items).Select(i => i.Key));
+            _pendingRemovals.Clear();
+            _removeFailed = false;
+            ApplyNotifGroups(groups, platform, !wasReady || verifying);
+            if (failed && _panelKind == PanelKind.Notification) ShowNotifHint("部分通知未能清除，请稍后重试");
+            if (!wasReady && _panelKind == PanelKind.ControlCenter) RefreshPanel();
         }
         finally
         {
             _notifLoading = false;
-            // 面板开着读勤一点（看着像实时），关着就慢一点少占 CPU
+            if (!_notifClosed && !_notifClearing && revision != _notifRevision)
+                _ = LoadNotificationsAsync();
             if (_notifTimer != null)
             {
-                var want = _panel != null && _panelKind == PanelKind.Notification
-                    ? TimeSpan.FromSeconds(1.5)
-                    : TimeSpan.FromSeconds(4);
+                var seconds = !_notifAllowed ? 60 : _panel != null && _panelKind == PanelKind.Notification ? 3 : 12;
+                var want = TimeSpan.FromSeconds(seconds);
                 if (_notifTimer.Interval != want) _notifTimer.Interval = want;
             }
         }
     }
 
-    void ApplyNotifGroups(List<NotifGroup> groups, int platform)
+    void ApplyNotifGroups(List<NotifGroup> groups, int platform, bool force)
     {
         // 把「展开/收起」搬过来：Fetch 每次生成新对象，不搬的话用户点头部展开后，
         // 下一次轮询就把它打回收起态 —— 表现就是"点了没反应"。
         foreach (var g in groups)
         {
-            var old = _notifs.FirstOrDefault(x => x.App == g.App);
+            var old = _notifs.FirstOrDefault(x => x.Key == g.Key);
             if (old != null) g.Expanded = old.Expanded;
         }
 
@@ -1606,22 +1643,27 @@ internal sealed class MenuBarWindow : Window
         {
             foreach (var g in groups)
                 foreach (var it in g.Items)
-                    if (it.Id != 0 && !_seenNotifIds.Contains(it.Id))
+                    if (it.Id != 0 && !_seenNotifIds.Contains(it.Key))
                         fresh.Add((g, it));
         }
+        _seenNotifIds.Clear();
         foreach (var g in groups)
             foreach (var it in g.Items)
-                if (it.Id != 0) _seenNotifIds.Add(it.Id);
-        if (_seenNotifIds.Count > 400) _seenNotifIds.Clear();   // 通知清空后 ID 会复用，攒太多就重置
+                if (it.Id != 0) _seenNotifIds.Add(it.Key);
+        _notifAckIds.IntersectWith(_seenNotifIds);
         _notifSeeded = true;
 
         // 数据没变就不重建 UI：频繁重建会让面板闪烁，还会丢掉 hover / 滚动位置
         var fp = NotifFingerprint(groups);
-        var changed = fp != _notifFingerprint;
+        var changed = force || fp != _notifFingerprint;
         var before = _notifs.Sum(g => g.Items.Count);
         _notifFingerprint = fp;
-        _notifs.Clear();
-        _notifs.AddRange(groups);
+        // 没有可见变化时保留事件闭包持有的对象，展开操作才能命中当前分组。
+        if (changed)
+        {
+            _notifs.Clear();
+            _notifs.AddRange(groups);
+        }
 
         var panelOpen = _panel != null && _panelKind == PanelKind.Notification;
 
@@ -1644,7 +1686,11 @@ internal sealed class MenuBarWindow : Window
 
         // 面板没开着的时候来了新通知：时钟旁亮一个小蓝点，别让人以为"通知中心是死的"
         var after = groups.Sum(g => g.Items.Count);
-        if (!panelOpen && after > before && _notifDot != null) _notifDot.Visibility = Visibility.Visible;
+        if (!panelOpen && _notifDot != null)
+        {
+            if (after == 0) _notifDot.Visibility = Visibility.Collapsed;
+            else if (fresh.Count != 0 || after > before) _notifDot.Visibility = Visibility.Visible;
+        }
 
         if (panelOpen && !_notifClearing) RefreshPanel();   // 清除动画播着的时候别重建，否则动画被掐断
         RunLog.AppendFly($"menubar: notifications platform={platform} groups={groups.Count} items={after} fresh={fresh.Count}");
@@ -1660,7 +1706,7 @@ internal sealed class MenuBarWindow : Window
         var items = new List<(string App, string? Exe, IntPtr Hwnd, int Count)>();
         foreach (var g in _notifs)
         {
-            var unread = g.Items.Count(i => i.Id == 0 || !_notifAckIds.Contains(i.Id));
+            var unread = g.Items.Count(i => i.Id == 0 || !_notifAckIds.Contains(i.Key));
             if (unread <= 0) continue;
             items.Add((g.App, ExeForNotifGroup(g), FindWindowByTitle(g.App), unread));
         }
@@ -1683,8 +1729,7 @@ internal sealed class MenuBarWindow : Window
     void AckOneNotif(NotifItem it)
     {
         if (it.Id == 0) return;
-        if (!_notifAckIds.Add(it.Id)) return;
-        if (_notifAckIds.Count > 400) _notifAckIds.Clear();   // 通知 id 会复用，攒太多就整体重置
+        if (!_notifAckIds.Add(it.Key)) return;
         PushNotifBadges();
     }
 
@@ -1696,9 +1741,8 @@ internal sealed class MenuBarWindow : Window
         {
             if (!GroupMatchesApp(g, exe, appName, hwnd)) continue;
             foreach (var it in g.Items)
-                if (it.Id != 0 && _notifAckIds.Add(it.Id)) hit++;
+                if (it.Id != 0 && _notifAckIds.Add(it.Key)) hit++;
         }
-        if (_notifAckIds.Count > 400) _notifAckIds.Clear();
         if (hit > 0) RunLog.AppendFly($"menubar: notif ack {hit} exe={exe} app={appName}");
         PushNotifBadges();
     }
@@ -1800,8 +1844,8 @@ internal sealed class MenuBarWindow : Window
     }
 
     static string NotifFingerprint(List<NotifGroup> gs) =>
-        string.Join("|", gs.Select(g => g.App + "#" + g.Items.Count + "#" +
-            string.Join(",", g.Items.Select(i => i.Id))));
+        string.Join("|", gs.Select(g => g.Key + "#" + g.App + "#" +
+            string.Join(",", g.Items.Select(i => HashCode.Combine(i.Id, i.Title, i.Body, i.Time, i.CreatedAt)))));
 
     // ================= 面板调度 =================
 
@@ -2184,18 +2228,14 @@ internal sealed class MenuBarWindow : Window
         else _brightnessSupported = false;
         root.Children.Add(SliderRow(Glyph(GSun, 16, 1.5), _brightnessSupported ? _brightness : 0, v =>
         {
+            if (!SystemState.TrySetBrightness(v)) return false;
             _brightness = v;
-            if (!SystemState.TrySetBrightness(v))
-                RunLog.AppendFly($"menubar: brightness set {v:0} failed");
+            return true;
         }, enabled: _brightnessSupported,
-           hint: _brightnessSupported ? null : "显示器暂时不响应亮度调节（DDC/CI），稍后重试或检查显示器设置"));
+           hint: _brightnessSupported ? null : "显示器暂时不响应亮度调节（DDC/CI），稍后重试或检查显示器设置",
+           intervalMs: 150));
 
-        root.Children.Add(SliderRow(Glyph(GVolHigh, 16, 1.5), _volume, v =>
-        {
-            _volume = v;
-            SystemState.TrySetVolume(v);
-            UpdateVolumeIcon();
-        }));
+        root.Children.Add(VolumeSlider());
 
         // 后台应用（现在显示的是真实的 Windows 托盘图标）
         var appsCard = Card(new Thickness(11, 9, 11, 10));
@@ -2311,7 +2351,7 @@ internal sealed class MenuBarWindow : Window
     /// </summary>
     UIElement BuildBannerCard()
     {
-        var on = BannerSuppressor.Enabled;
+        var on = _notifAllowed && BannerSuppressor.Enabled;
         var card = Card(new Thickness(11, 9, 11, 9));
         card.Margin = new Thickness(0, 0, 0, 9);
         card.Cursor = Cursors.Hand;
@@ -2325,7 +2365,7 @@ internal sealed class MenuBarWindow : Window
         };
         var sub = new TextBlock
         {
-            Text = BannerSub(on), FontSize = 10.5, Foreground = W65, Margin = new Thickness(0, 2, 0, 0),
+            Text = _notifAllowed ? BannerSub(on) : "系统通知不可用，已暂停接管", FontSize = 10.5, Foreground = W65, Margin = new Thickness(0, 2, 0, 0),
             TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 170,
         };
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -2358,20 +2398,26 @@ internal sealed class MenuBarWindow : Window
         card.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
+            if (!_notifAllowed)
+            {
+                sub.Text = "请先在通知中心检查访问权限";
+                return;
+            }
             var target = !BannerSuppressor.Enabled;
             var n = BannerSuppressor.SetEnabled(target);
             var now = BannerSuppressor.Enabled;
             dot.Background = now ? Accent : Frozen(0x29, 0xFF, 0xFF, 0xFF);
             pill.Background = now ? Accent : Frozen(0x33, 0xFF, 0xFF, 0xFF);
             knob.HorizontalAlignment = now ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-            sub.Text = BannerSub(now, n);
+            sub.Text = now != target ? "设置失败，请检查恢复记录" : BannerSub(now, n);
             RunLog.AppendFly($"menubar: banner-only set={now} apps={n}");
         };
         return card;
     }
 
     static string BannerSub(bool on, int? n = null) =>
-        on ? (n is > 0 ? $"已开启 · 已接管 {n} 个应用" : "已开启 · Windows 横幅已隐藏")
+        BannerSuppressor.PendingRestore ? "恢复记录异常或仍有应用待还原" :
+        on ? (n is > 0 ? $"已开启 · 已接管 {n} 个应用" : "已开启 · 待新通知时同步")
            : (n is > 0 ? $"已关闭 · 已还原 {n} 个应用" : "已关闭 · 与 Windows 横幅同时显示");
 
     /// <summary>
@@ -2736,9 +2782,20 @@ internal sealed class MenuBarWindow : Window
                 Margin = new Thickness(0, 0, 0, 10),
                 Cursor = Cursors.Hand,
             };
-            hint.Child = new TextBlock { Text = "系统通知未授权 · 点此申请", FontSize = 11.5, Foreground = W90 };
-            hint.MouseLeftButtonUp += (_, e) => { e.Handled = true; _ = LoadNotificationsAsync(); };
+            hint.Child = new TextBlock { Text = _notifState + "  ·  点击重试", TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Foreground = W90 };
+            hint.MouseLeftButtonUp += (_, e) => { e.Handled = true; _ = LoadNotificationsAsync(requestAccess: true); };
             root.Children.Add(hint);
+            if (_notifs.Count != 0)
+            {
+                root.Children.Add(new TextBlock { Text = $"上次更新 {_lastNotifRead:MM-dd HH:mm:ss} · 只读", FontSize = 11, Foreground = W65 });
+                foreach (var group in _notifs)
+                {
+                    var cached = BuildNotifGroup(group);
+                    cached.IsEnabled = false;
+                    root.Children.Add(cached);
+                }
+            }
+            return root;
         }
 
         if (!_notifs.Any(g => g.Items.Count > 0))
@@ -2815,7 +2872,7 @@ internal sealed class MenuBarWindow : Window
         };
         counter.Child = new TextBlock
         {
-            Text = total > 0 ? total + " 条通知" : "暂无通知",
+            Text = total > 0 ? total + " 条通知" : _notifAllowed ? "暂无通知" : "等待同步",
             FontSize = 10.5, Foreground = W65,
         };
 
@@ -3058,26 +3115,26 @@ internal sealed class MenuBarWindow : Window
     /// <summary>清一条分组：系统通知也一起移除，否则 4 秒后的轮询会把它读回来。</summary>
     void ClearNotifGroup(NotifGroup g)
     {
-        if (_notifClearing) return;                  // 上一轮清理动画还没播完，别叠着来
+        if (!_notifAllowed || _notifClearing || _pendingRemovals.Count != 0) return;                  // 上一轮清理动画还没播完，别叠着来
         var targets = g.Items.ToList();              // 快照：动画期间新到的通知不跟着被清
         var anchors = _notifCardEls.Where(a => ReferenceEquals(a.Group, g)).ToList();
-        if (anchors.Count == 0) { ApplyClearedGroup(targets); RefreshPanel(); return; }
-        PlayNotifClear(anchors, () => ApplyClearedGroup(targets));
+        if (anchors.Count == 0) { _notifRevision++; ApplyClearedAll(targets); _ = LoadNotificationsAsync(); return; }
+        PlayNotifClear(anchors, () => ApplyClearedAll(targets));
     }
 
     void ClearAllNotifications()
     {
-        if (_notifClearing) return;
+        if (!_notifAllowed || _notifClearing || _pendingRemovals.Count != 0) return;
         var targets = _notifs.SelectMany(g => g.Items).ToList();
         var anchors = _notifCardEls.ToList();
-        if (anchors.Count == 0) { ApplyClearedAll(targets); RefreshPanel(); return; }
+        if (anchors.Count == 0) { _notifRevision++; ApplyClearedAll(targets); _ = LoadNotificationsAsync(); return; }
         PlayNotifClear(anchors, () => ApplyClearedAll(targets));
     }
 
     /// <summary>单条 ✕：和清除一组共用同一套滑出动画，只清这一条。</summary>
     void ClearOneNotif(NotifGroup g, NotifItem it, Border card)
     {
-        if (_notifClearing) return;
+        if (!_notifAllowed || _notifClearing || _pendingRemovals.Count != 0) return;
         PlayNotifClear(new List<(NotifGroup, Grid?, Border)> { (g, null, card) },
             () => ApplyClearedAll(new List<NotifItem> { it }));
     }
@@ -3089,6 +3146,7 @@ internal sealed class MenuBarWindow : Window
     /// </summary>
     void PlayNotifClear(List<(NotifGroup Group, Grid? Head, Border Card)> anchors, Action apply)
     {
+        _notifRevision++;
         _notifClearing = true;      // 轮询/事件别在这期间重建面板，否则动画元素被换掉，动到一半就断
         var els = new List<FrameworkElement>();
         var heads = new HashSet<Grid>();
@@ -3118,40 +3176,19 @@ internal sealed class MenuBarWindow : Window
         finally
         {
             _notifClearing = false;
-            RefreshPanel();                  // 数据清空了，重建成「没有新通知」（面板已关就什么也不做）
+            await LoadNotificationsAsync();
+            if (_pendingRemovals.Count != 0 || _removeFailed) RefreshPanel();
         }
     }
 
-    /// <summary>清掉快照里的这些通知：每组按 Id（拿不到 Id 的按引用）移除，空组一并摘掉。</summary>
+    // 仅提交请求，不提前改变本地列表，避免失败时出现先消失再弹回的假成功。
     void ApplyClearedAll(List<NotifItem> targets)
     {
-        var ids = new HashSet<uint>();
         foreach (var it in targets)
         {
-            if (it.Id == 0) continue;
-            ids.Add(it.Id);
-            NotificationService.Remove(it.Id);   // 连系统通知一起清，不然下一次轮询又把删掉的读回来
+            if (it.Id != 0 && NotificationService.Remove(it.Id)) _pendingRemovals.Add(it.Key);
+            else _removeFailed = true;
         }
-        foreach (var g in _notifs)
-            g.Items.RemoveAll(it => (it.Id != 0 && ids.Contains(it.Id)) || targets.Contains(it));
-        _notifs.RemoveAll(g => g.Items.Count == 0);
-        _notifFingerprint = NotifFingerprint(_notifs);   // 指纹跟着变，不然下次轮询认为"没变化"不刷新
-    }
-
-    /// <summary>单组清除：只清快照里这一组的通知。</summary>
-    void ApplyClearedGroup(List<NotifItem> targets)
-    {
-        var ids = new HashSet<uint>();
-        foreach (var it in targets)
-        {
-            if (it.Id == 0) continue;
-            ids.Add(it.Id);
-            NotificationService.Remove(it.Id);
-        }
-        foreach (var g in _notifs)
-            g.Items.RemoveAll(it => (it.Id != 0 && ids.Contains(it.Id)) || targets.Contains(it));
-        _notifs.RemoveAll(g => g.Items.Count == 0);
-        _notifFingerprint = NotifFingerprint(_notifs);
     }
 
     // ================= 输入法 =================
@@ -3610,13 +3647,7 @@ internal sealed class MenuBarWindow : Window
         root.Children.Add(new TextBlock { Text = "声音", FontSize = 13, Foreground = W90, FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 2, 2, 8) });
 
         // 音量滑块真的调系统音量（原来只改了图标，声音一点没变）
-        if (SystemState.TryGetVolume(out var vNow)) _volume = vNow;
-        root.Children.Add(SliderRow(Glyph(GVolHigh, 16, 1.5), _volume, v =>
-        {
-            _volume = v;
-            if (!SystemState.TrySetVolume(v)) RunLog.AppendFly($"menubar: volume set {v:0} failed");
-            UpdateVolumeIcon();
-        }));
+        root.Children.Add(VolumeSlider());
 
         // 输出设备：真实端点列表，默认那台打「默认输出」，点一下就切过去
         root.Children.Add(new TextBlock { Text = "输出设备", FontSize = 11, Foreground = W65, Margin = new Thickness(2, 4, 2, 6) });
@@ -3809,7 +3840,7 @@ internal sealed class MenuBarWindow : Window
     ///          三种转发方式都没弹出菜单时，才退回下面这份通用菜单。
     /// 退路：纯窗口程序（没有托盘图标，Windows 里本来就没有"它自己的菜单"）→ 给一份任务栏右键那类常用操作。
     /// </summary>
-    async void ShowAppContextMenu((string Name, string Exe, IntPtr Hwnd) app, (int X, int Y) at)
+    void ShowAppContextMenu((string Name, string Exe, IntPtr Hwnd) app, (int X, int Y) at)
     {
         if (at.X == 0 && at.Y == 0)
             at = FallbackMenuPoint();
@@ -4048,7 +4079,20 @@ internal sealed class MenuBarWindow : Window
         };
     }
 
-    Border SliderRow(UIElement icon, double value, Action<double> onChanged, bool enabled = true, string? hint = null)
+    Border VolumeSlider()
+    {
+        bool available = SystemState.TryGetVolume(out var current);
+        if (available) _volume = current;
+        return SliderRow(Glyph(GVolHigh, 16, 1.5), current, v =>
+        {
+            if (!SystemState.TrySetVolume(v)) return false;
+            _volume = v;
+            UpdateVolumeIcon();
+            return true;
+        }, enabled: available, hint: "未检测到音频输出设备，请连接后重新打开面板");
+    }
+
+    Border SliderRow(UIElement icon, double value, Func<double, bool> onChanged, bool enabled = true, string? hint = null, int intervalMs = 45)
     {
         var card = Card(new Thickness(11, 8, 11, 8), 9);
         if (!enabled)
@@ -4087,7 +4131,7 @@ internal sealed class MenuBarWindow : Window
 
         if (enabled)
         {
-            BindSlider(track, fill, value, onChanged);
+            BindSlider(track, fill, value, onChanged, intervalMs);
         }
         else
         {
@@ -4101,17 +4145,37 @@ internal sealed class MenuBarWindow : Window
         return card;
     }
 
-    static void BindSlider(Border track, Border fill, double value, Action<double> onChanged)
+    static void BindSlider(Border track, Border fill, double value, Func<double, bool> onChanged, int intervalMs)
     {
         void Apply() => fill.Width = Math.Max(0, track.ActualWidth * value / 100.0);
         track.SizeChanged += (_, _) => Apply();
 
         var drag = false;
+        double confirmed = value;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(intervalMs) };
+        void Commit()
+        {
+            timer.Stop();
+            if (value == confirmed) return;
+            if (onChanged(value))
+            {
+                confirmed = value;
+                track.ToolTip = null;
+            }
+            else
+            {
+                value = confirmed;
+                track.ToolTip = "设备未响应，已恢复上次确认的数值";
+                Apply();
+            }
+        }
+        timer.Tick += (_, _) => Commit();
+        track.Unloaded += (_, _) => timer.Stop();
         void Set(Point p)
         {
             var w = Math.Max(1, track.ActualWidth);
             value = Math.Max(0, Math.Min(100, p.X / w * 100));
-            onChanged(value);
+            if (!timer.IsEnabled) timer.Start();
             Apply();
         }
         track.MouseLeftButtonDown += (_, e) =>
@@ -4122,8 +4186,8 @@ internal sealed class MenuBarWindow : Window
             e.Handled = true;
         };
         track.MouseMove += (_, e) => { if (drag) Set(e.GetPosition(track)); };
-        track.MouseLeftButtonUp += (_, _) => { drag = false; track.ReleaseMouseCapture(); };
-        track.LostMouseCapture += (_, _) => drag = false;
+        track.MouseLeftButtonUp += (_, _) => { drag = false; track.ReleaseMouseCapture(); Commit(); };
+        track.LostMouseCapture += (_, _) => { drag = false; Commit(); };
         Apply();
     }
 
@@ -5892,10 +5956,11 @@ internal sealed class PopupPanel : Window
     }
 }
 
-/// <summary>一条通知（假数据模型）。</summary>
+/// <summary>一条通知。</summary>
 internal sealed class NotifItem
 {
     public uint Id;
+    public (uint Id, string App, DateTime Created) Key => (Id, Aumid, CreatedAt);
     public string Aumid = "";
     public string Title = "";
     public string Body = "";
@@ -5908,6 +5973,7 @@ internal sealed class NotifItem
 internal sealed class NotifGroup
 {
     public string App = "";
+    public string Key = "";
     public string Glyph = "";
     public string Color = "#0A84FF";
     public bool Expanded = true;

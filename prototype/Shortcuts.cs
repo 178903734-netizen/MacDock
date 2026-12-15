@@ -36,18 +36,51 @@ internal static class Shortcuts
         "MacDock", "卸载", "Uninstall", "Setup", "安装", "Installer"
     };
 
+    // Keep the launcher as the shell target. Only unify a known launcher and its sibling payload.
+    internal static string WindowIdentity(string path)
+    {
+        if (!path.EndsWith("Doubao.exe", StringComparison.OrdinalIgnoreCase)) return path;
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (dir == null || !Path.GetFileName(path).Equals("Doubao.exe",StringComparison.OrdinalIgnoreCase)) return path;
+            var payload = Path.Combine(dir,"app","Doubao.exe");
+            if (!File.Exists(payload) || !File.Exists(path)) return path;
+            var a = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+            var b = System.Diagnostics.FileVersionInfo.GetVersionInfo(payload);
+            if (a.ProductName == "Doubao Launcher" && b.ProductName == "Doubao" &&
+                !string.IsNullOrWhiteSpace(a.CompanyName) && a.CompanyName == b.CompanyName)
+                return payload;
+        }
+        catch (Exception ex) { RunLog.AppendFly("pin: identity fallback "+ex.GetType().Name); }
+        return path;
+    }
+
     public static List<PinnedApp> LoadPinned(int max)
     {
         // 优先用用户配置（拖拽排序 / 拖入添加 / 右键固定都写这里）
         var cfg = DockConfig.Load();
-        if (cfg.Pinned.Count > 0)
+        if (!cfg.IsFirstRun)
         {
             var list = new List<PinnedApp>();
-            foreach (var item in cfg.Pinned.Take(max))
+            // max 只限制首次推荐。用户固定项不得因重启被截断。
+            var repairs = new Lazy<Dictionary<string, string>>(BuildRepairIndex);
+            foreach (var item in cfg.Pinned)
             {
                 var target = string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Path)
                     ? ResolveTarget(item.Path)
                     : item.Exe;
+                var launch = item.Path;
+                // 原链接可能已移动。仅用同目标、无额外参数的快捷方式，不用名字猜程序或启动裸解释器。
+                if (launch.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                    !File.Exists(launch) && string.IsNullOrEmpty(item.Args) &&
+                    target != null && Path.IsPathFullyQualified(target) &&
+                    target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                    !RunningApps.IsScriptHost(target) && File.Exists(target))
+                {
+                    launch = repairs.Value.TryGetValue(target, out var link) ? link : target;
+                    RunLog.AppendFly($"dock: recovered pinned target {item.Name} via {Path.GetExtension(launch)}");
+                }
                 // 进程真正的 exe：普通应用就是 target 本身。下面两种 python 的情况里 target 是脚本文件，不是 exe。
                 var processExe = target;
                 if (!string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Args))
@@ -67,7 +100,7 @@ internal static class Shortcuts
                 }
                 list.Add(new PinnedApp
                 {
-                    ShortcutPath = item.Path,
+                    ShortcutPath = launch,
                     Name = item.Name,
                     TargetExe = target,
                     ProcessExe = processExe,
@@ -182,7 +215,60 @@ internal static class Shortcuts
         return false;
     }
 
-    private static List<string> Scan()
+    // Persist transient drag links, including the original arguments and working directory.
+    internal static string PreserveLink(string source)
+    {
+        if (!source.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)) return source;
+        try
+        {
+            var dir = Path.Combine(AppSettings.DataDir,"links");
+            var full = Path.GetFullPath(source);
+            if (full.StartsWith(dir + Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) return source;
+            using var input = File.OpenRead(full);
+            if (input.Length > 4*1024*1024) return source;
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+            Directory.CreateDirectory(dir);
+            var dest = Path.Combine(dir,hash+".lnk");
+            if (!File.Exists(dest))
+            {
+                var temp = dest+"."+Guid.NewGuid().ToString("N")+".tmp";
+                try
+                {
+                    input.Position = 0;
+                    using(var output = File.Create(temp)) input.CopyTo(output);
+                    File.Move(temp,dest);
+                }
+                finally { File.Delete(temp); }
+            }
+            return dest;
+        }
+        catch (Exception ex) { RunLog.AppendFly("pin: shortcut backup failed " + ex.GetType().Name); return source; }
+    }
+
+    private static Dictionary<string, string> BuildRepairIndex()
+    {
+        var index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in Scan(forRepair: true))
+        {
+            IShellLinkW? link = null;
+            try
+            {
+                link = (IShellLinkW)new ShellLink();
+                ((IPersistFile)link).Load(path, 0);
+                var target = new StringBuilder(32768);
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                if (target.Length == 0) continue;
+                var args = new StringBuilder(32768);
+                link.GetArguments(args, args.Capacity);
+                if (args.Length == 0) index.TryAdd(target.ToString(), path);
+            }
+            catch { /* 损坏的链接跳过 */ }
+            finally { if (link != null) Marshal.ReleaseComObject(link); }
+        }
+        return index;
+    }
+
+    private static List<string> Scan(bool forRepair = false)
     {
         var dirs = new[]
         {
@@ -205,13 +291,15 @@ internal static class Shortcuts
                 {
                     RecurseSubdirectories = true,
                     MaxRecursionDepth = 3,
-                    IgnoreInaccessible = true
-                });
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                }).ToArray();
             }
             catch { continue; }
 
             foreach (var f in files)
             {
+                if (forRepair) { result.Add(f); continue; }
                 var name = Path.GetFileNameWithoutExtension(f);
                 if (Excluded.Any(e => name.Contains(e, StringComparison.OrdinalIgnoreCase))) continue;
                 if (name.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)) continue;
@@ -291,6 +379,26 @@ internal static class Shortcuts
     // 存进来的都是 Freeze 过的位图，跨线程共享安全；提取本身无状态，重复调用只是浪费 CPU。
     private static readonly Dictionary<string, ImageSource?> SharedIconCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object SharedIconLock = new();
+    // Bounded LRU. Keep the hot Dock entries without retaining every launchpad bitmap forever.
+    private const int IconLimit = 128;
+    private static readonly LinkedList<string> Recency = new();
+    private static readonly Dictionary<string,LinkedListNode<string>> Nodes = new(StringComparer.OrdinalIgnoreCase);
+
+    private static void Touch(string path)
+    {
+        if (Nodes.TryGetValue(path,out var node))
+        {
+            Recency.Remove(node);
+            Recency.AddFirst(node);
+            return;
+        }
+        Nodes[path] = Recency.AddFirst(path);
+        if (Recency.Count <= IconLimit) return;
+        var old = Recency.Last!.Value;
+        Recency.RemoveLast();
+        Nodes.Remove(old);
+        SharedIconCache.Remove(old);
+    }
 
     /// <summary>按路径取图标（带共享缓存）。Dock / 启动台 / 顶栏面板都走这里，不要再各自建缓存。</summary>
     public static ImageSource? IconForPathCached(string path)
@@ -298,26 +406,31 @@ internal static class Shortcuts
         if (string.IsNullOrEmpty(path)) return null;
         lock (SharedIconLock)
         {
-            if (SharedIconCache.TryGetValue(path, out var cached)) return cached;
+            if (SharedIconCache.TryGetValue(path, out var cached)) { Touch(path); return cached; }
         }
         // 提取在锁外做（SHGetFileInfo 几十毫秒，不能让别的线程等着）；重复提取只是多花 CPU，
         // 后写覆盖先写，结果一致。
         var icon = IconForPath(path);
-        lock (SharedIconLock) SharedIconCache[path] = icon;
+        lock (SharedIconLock) { SharedIconCache[path] = icon; Touch(path); }
         return icon;
     }
 
     /// <summary>共享缓存里已有的图标（不触发提取）。用于"先同步贴缓存，再后台补缺"的路径。</summary>
     public static bool TryGetCachedIcon(string path, out ImageSource? icon)
     {
-        lock (SharedIconLock) return SharedIconCache.TryGetValue(path, out icon);
+        lock (SharedIconLock)
+        {
+            if (!SharedIconCache.TryGetValue(path, out icon)) return false;
+            Touch(path);
+            return true;
+        }
     }
 
     /// <summary>把已提取的图标放进共享缓存（调用方自己提取过、想给别处复用时用）。</summary>
     public static void CacheIcon(string path, ImageSource? icon)
     {
         if (string.IsNullOrEmpty(path)) return;
-        lock (SharedIconLock) SharedIconCache[path] = icon;
+        lock (SharedIconLock) { SharedIconCache[path] = icon; Touch(path); }
     }
 
     /// <summary>共享缓存当前条目数（诊断用）。</summary>
