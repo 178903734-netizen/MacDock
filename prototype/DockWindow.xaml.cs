@@ -5255,6 +5255,10 @@ public partial class DockWindow : Window
         if (best != null)
         {
             if (Native.IsIconic(best.Hwnd)) AnimateRestore(entry,best);
+            // 微信点 ✕ 是藏进后台（隐藏而不是最小化）：ShowWindow 只能唤出一个白板窗口，
+            // 要走它自己的托盘回调唤醒（见 WeChatActivation.WakeAsync）。
+            else if (!Native.IsWindowVisible(best.Hwnd) && WeChatActivation.Supports(entry.ProcessExe))
+                _ = WeChatActivation.WakeAsync(best.Hwnd);
             else if (Native.GetForegroundWindow()!=best.Hwnd) RunningApps.Activate(best.Hwnd);
             return;
         }
@@ -5797,7 +5801,12 @@ public partial class DockWindow : Window
                 _pendingActivateFromIcon = false;
                 _restoreQueueBusy = false;
                 var win = ResolveClick(queued, out _);
-                if (win != null) RunningApps.Activate(win.Hwnd);
+                if (win != null)
+                {
+                    if (!Native.IsWindowVisible(win.Hwnd) && WeChatActivation.Supports(queued.ProcessExe))
+                        _ = WeChatActivation.WakeAsync(win.Hwnd);
+                    else RunningApps.Activate(win.Hwnd);
+                }
                 return;
             }
 

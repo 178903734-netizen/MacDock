@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-16b（修复：微信点 ✕ 藏进后台后，再点 Dock 图标直接唤出界面）
+
+### 现象与根因
+- 微信 4.x（`E:\Weixin\Weixin.exe`）点 ✕ 后不退出：主窗口句柄还在、位置不变，只是 `IsWindowVisible=false`
+  （隐藏，不是最小化）。`WeChatActivation.Scan` 只收可见窗 → 候选为空 → 因进程还在跑弹横幅
+  「微信正在运行」不激活（fly.log：`wechat: no active window, skip duplicate launch`）。
+- 实测（本机）：只 `ShowWindow(SW_SHOWNORMAL)+SetForegroundWindow` 能把窗口壳显示出来、也到前台，
+  但抓屏是整块白板（缩略图 mean 223.5 / 26 色）—— 微信不重绘。给它的托盘回调窗口
+  `WxTrayIconMessageWindow` 发它注册的回调消息（wParam=图标 id，lParam=`0x0203` WM_LBUTTONDBLCLK，
+  等价于用户双击托盘图标）后约 280ms 窗口可见且画面完整；只发 `WM_LBUTTONUP`(0x0202) 没反应。
+  台前调度下卡片白板是同一根因（抓到的就是 ShowWindow 后的白帧）。
+
+### 做法
+- `WeChatActivation.cs`：
+  - `Scan` 无可见窗时把隐藏的 rank=3 主窗（`WS_THICKFRAME`+标题 微信/WeChat/Weixin，按面积取最大，
+    排除 174x197 的 `Weixin` 辅助窗）当候选，`ResolveClick` 就能返回它、不再弹「在后台」横幅。
+  - 新增 `WakeAsync`：用 `TrayIcons.Enumerate()` 找同进程的托盘图标 → Post 回调消息
+    （`WM_LBUTTONDBLCLK`）→ 轮询等窗口可见（900ms）→ 置前；找不到托盘图标或回调没反应时退回
+    `RunningApps.Activate`（ShowWindow 兜底，400ms）。
+- `DockWindow.xaml.cs`：`ActivateEntry` 与 `RetryQueuedActivate` 超时分支里，隐藏且是微信的窗口
+  走 `WeChatActivation.WakeAsync`；可见/最小化路径不变。
+- 台前调度开着时 `StageManager.TryHandleDockClick` 对隐藏微信本来就会 `hand back to dock` /
+  `fall to dock`（`FindWindowsByExe` 过滤 `!IsWindowVisible`），落到同一条 `ResolveClick` → `WakeAsync`；
+  唤醒后按正常「新窗口出现」路径进舞台，无需改 StageManager。
+- 验证：`dotnet build -c Release -r win-x64` 0 error、2 个既有警告（StageManager CS8604、WFAC010）。
+  真实点击/台前调度下唤醒由用户自测（未在开发版实跑）。
+
 ## 2026-12-16（合并 MacDock 1.1.0.3：微信点击修复 + 极简/聚焦搜索/快速预览/工作场景/灵动岛）
 
 ### 来源
