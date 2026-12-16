@@ -170,7 +170,7 @@ internal static class ActivityIsland
                 return;
             }
             if (!tick.IsEnabled) tick.Start();
-            if (SystemState.IsFullscreen(SystemState.ForegroundWindow()))
+            if (SystemState.IsFullscreenLike(SystemState.ForegroundWindow()))
             {
                 window?.Hide();
                 expanded = false;

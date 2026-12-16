@@ -4952,7 +4952,7 @@ internal sealed class MenuBarWindow : Window
             ClosePanel();
             // 真全屏（视频/游戏）时**不要在右下角露一下再消失**（用户 12-05 反馈"会弹起"）：
             // parkDirectly 让顶部滑出后直接落到屏幕外，不播"滑入"那一段。
-            StartBarTransition(wantBottom, parkDirectly: wantBottom && SystemState.IsFullscreen(fg));
+            StartBarTransition(wantBottom, parkDirectly: wantBottom && SystemState.IsFullscreenLike(fg));
             if (!wantBottom) _lastTopAtMs = now;
             return;
         }
@@ -4964,12 +4964,14 @@ internal sealed class MenuBarWindow : Window
     /// 底部模式下的"跟 Dock 一起躲全屏"（用户 12-05 要求）：
     /// 真全屏（视频/游戏，没有标题栏、铺满整屏）时顶栏也滑出屏幕底边 —— 不然一直压在画面上；
     /// 鼠标移到**右下角**（底边 + 顶栏所在的水平范围）时弹出来一下，离开后再滑回去。
-    /// 只是"最大化"（有标题栏）时顶栏不动，一直停在右下角 —— 那种情况用户还要看时钟。
+    /// 只是"最大化"（有标题栏）时：开关「最大化也像全屏一样」关着则顶栏不动，一直停在右下角；
+    /// 开关打开时和真全屏一样滑出屏幕底边（IsFullscreenLike）。
     /// </summary>
     void UpdateBottomPark(IntPtr fg)
     {
         if (_barParkBusy) return;
-        var trueFull = SystemState.IsFullscreen(fg);
+        // 开关打开时最大化铺满也算"像全屏一样"：同样滑出屏幕底边，鼠标碰右下角再弹出
+        var trueFull = SystemState.IsFullscreenLike(fg);
 
         if (!trueFull)
         {
@@ -5091,7 +5093,7 @@ internal sealed class MenuBarWindow : Window
             // 动画播完按最新意图收敛（期间用户可能又切了全屏/退出全屏）
             if (_wantBottom != _bottomMode)
             {
-                StartBarTransition(_wantBottom, _wantBottom && SystemState.IsFullscreen(SystemState.ForegroundWindow()));
+                StartBarTransition(_wantBottom, _wantBottom && SystemState.IsFullscreenLike(SystemState.ForegroundWindow()));
                 return;
             }
             // 过渡期间 SizeChanged 触发的 AlignBar 都被 _barBusy 挡掉了，这里补一次最终对齐

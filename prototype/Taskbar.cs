@@ -1,5 +1,6 @@
 using System.Threading;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace MacDockPrototype;
 
@@ -12,6 +13,44 @@ internal static class Taskbar
     {
         var h = Native.FindWindowW("Shell_TrayWnd", null);
         return h != IntPtr.Zero ? h : Native.FindWindowW("Shell_SecondaryTrayWnd", null);
+    }
+
+    /// <summary>
+    /// 取任务栏的 AppBar 状态（ABS_AUTOHIDE=自动隐藏 / ABS_ALWAYSONTOP）。
+    /// 任务栏只是被 ShowWindow(SW_HIDE) 藏起来时，它的 AppBar 仍占着工作区底部那一条；
+    /// 临时置成自动隐藏（ABS_AUTOHIDE）后，shell 会把任务栏的占位收到 0，工作区才能放到整屏。
+    /// </summary>
+    public static int GetAppBarState()
+    {
+        var h = FindBar();
+        if (h == IntPtr.Zero) return 0;
+        try
+        {
+            var data = new Native.APPBARDATA
+            {
+                cbSize = Marshal.SizeOf<Native.APPBARDATA>(),
+                hWnd = h,
+            };
+            return (int)Native.SHAppBarMessage(Native.ABM_GETSTATE, ref data).ToInt64();
+        }
+        catch { return 0; }
+    }
+
+    public static bool SetAppBarState(int state)
+    {
+        var h = FindBar();
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            var data = new Native.APPBARDATA
+            {
+                cbSize = Marshal.SizeOf<Native.APPBARDATA>(),
+                hWnd = h,
+                lParam = new IntPtr(state),
+            };
+            return Native.SHAppBarMessage(Native.ABM_SETSTATE, ref data) != IntPtr.Zero;
+        }
+        catch { return false; }
     }
 
     public static bool IsVisible()

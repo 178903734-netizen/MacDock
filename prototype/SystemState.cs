@@ -710,6 +710,62 @@ internal static class SystemState
             && Math.Abs(r.Right - m.Right) <= 2 && Math.Abs(r.Bottom - m.Bottom) <= 2;
     }
 
+    /// <summary>
+    /// 应用最大化铺满了所在显示器：有标题栏的普通最大化窗口（WS_MAXIMIZE），
+    /// 左右和顶部贴齐显示器，底边至少盖到当前工作区底边（最大化窗口的不可见边框会略微超出）。
+    /// 只看窗口状态，不管「最大化也像全屏一样」开关。
+    /// </summary>
+    public static bool IsMaximizedFill(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid == 0 || pid == (uint)Environment.ProcessId) return false;
+
+        var sb = new StringBuilder(64);
+        GetClassName(hwnd, sb, sb.Capacity);
+        switch (sb.ToString())
+        {
+            case "Progman":
+            case "WorkerW":
+            case "Shell_TrayWnd":
+            case "Shell_SecondaryTrayWnd":
+            case "Windows.UI.Core.CoreWindow":
+                return false;
+        }
+
+        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
+        if ((style & 0x01000000 /*WS_MAXIMIZE*/) == 0) return false;
+        if (!Native.GetWindowRect(hwnd, out var r) || r.Width <= 0 || r.Height <= 0) return false;
+
+        var monitor = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(monitor, ref info)) return false;
+        var m = info.rcMonitor;
+        const int slack = 32;   // 最大化窗口的不可见边框会向屏幕外扩几像素
+        // 底边不要求贴到屏幕最底：普通最大化会停在当前工作区底边（让出 Dock / 任务栏），
+        // 扩过工作区后才铺到屏幕底。放宽到屏幕高度的大约 4/5，避免应用还没跟着工作区重排时误判成"没最大化"。
+        var minBottom = m.Bottom - Math.Max(120, (m.Bottom - m.Top) / 5);
+        return r.Left <= m.Left + slack && r.Top <= m.Top + slack
+            && r.Right >= m.Right - slack && r.Bottom >= minBottom
+            && r.Left < m.Right && r.Right > m.Left
+            && r.Top < m.Bottom && r.Bottom > m.Top;
+    }
+
+    /// <summary>窗口是否在主显示器上（主屏以外不扩工作区、不藏顶栏）。</summary>
+    public static bool IsOnPrimaryMonitor(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        var monitor = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        return Native.GetMonitorInfoW(monitor, ref info)
+            && info.rcMonitor.Left == 0 && info.rcMonitor.Top == 0;
+    }
+
+    /// <summary>「像全屏一样隐藏 Dock / 顶栏 / 灵动岛」的判据：真全屏，或者开关打开时的最大化铺满。</summary>
+    public static bool IsFullscreenLike(IntPtr hwnd) =>
+        IsFullscreen(hwnd) || (AppSettings.Current.MaximizeAsFullscreen && IsMaximizedFill(hwnd));
+
     // ================= COM =================
 
     [DllImport("ole32.dll")]

@@ -732,6 +732,21 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="最大化也像全屏一样" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="应用最大化铺满屏幕时，Dock 和顶栏自动滑出屏幕，鼠标碰屏幕底边再唤出。默认关闭。" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="MaximizeFullSwitch" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Click="OnMaximizeFullscreenClick" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
                                                 <TextBlock Style="{StaticResource RowLabel}" Text="台前调度缩略图位置" />
                                                 <TextBlock Style="{StaticResource RowHint}" Text="缩略图列贴屏幕左侧还是右侧（开着时切换会带动画滑过去）" />
                                             </StackPanel>

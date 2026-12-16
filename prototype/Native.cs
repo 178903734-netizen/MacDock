@@ -888,6 +888,9 @@ internal static class Native
     public const uint ABM_REMOVE = 1;
     public const uint ABM_QUERYPOS = 2;
     public const uint ABM_SETPOS = 3;
+    public const uint ABM_GETSTATE = 4;
+    public const uint ABM_SETSTATE = 10;
+    public const int ABS_AUTOHIDE = 0x1;
     public const uint ABE_LEFT = 0, ABE_TOP = 1, ABE_RIGHT = 2, ABE_BOTTOM = 3;
 
     [DllImport("shell32.dll")]

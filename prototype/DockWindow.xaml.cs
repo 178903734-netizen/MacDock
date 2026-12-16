@@ -375,8 +375,18 @@ public partial class DockWindow : Window
                 _appBarRegistered = false;      // 新 shell 里旧注册已经丢了，标志必须先清
                 _stackBarRegistered = false;    // 缩略图列那一条的注册也一样
             }
-            RegisterAppBar();
-            UpdateStackAppBar();
+            if (_maxLikeWorkExpanded)
+            {
+                // 新 shell 重建后工作区会被任务栏 AppBar 重新占住：再铺满一次并藏掉任务栏
+                EnableTaskbarAutoHideForMaxFill();
+                SetWorkAreaFullForMaxLike();
+                Taskbar.SetVisible(false);
+            }
+            else
+            {
+                RegisterAppBar();
+                UpdateStackAppBar();
+            }
         });
         StartFullScreenWatch();
         StartWaveWatchdog();
@@ -461,6 +471,7 @@ public partial class DockWindow : Window
         DestroyAppBarHost();
         UnregisterStackAppBar();
         DestroyStackAppBarHost();
+        RestoreMaxLikeWorkAreaOnExit();
         Taskbar.EnsureVisible();
         AppSettings.Changed -= OnSettingsChanged;
         RunSafely(() => _mirror?.Dispose());
@@ -891,6 +902,7 @@ public partial class DockWindow : Window
             {
                 // Dock 已经滑出屏幕：这时才把工作区交还任务栏（最大化窗口在 Dock 消失后才让位）
                 UnregisterAppBar();
+                RestoreMaxLikeWorkAreaOnExit();
                 Taskbar.SetVisible(true);      // 真任务栏在替身下面瞬间就位
                 try { g.Close(); } catch { }
                 _sliding = false;
@@ -904,6 +916,7 @@ public partial class DockWindow : Window
             {
                 timer.Stop();
                 UnregisterAppBar();
+                RestoreMaxLikeWorkAreaOnExit();
                 Taskbar.SetVisible(true);
                 _sliding = false;
                 Close();
@@ -1080,6 +1093,13 @@ public partial class DockWindow : Window
     private void EnterTaskbarMode()
     {
         if (_parkedForTaskbar || _sliding || _exiting) return;
+        if (_maxLikeWorkExpanded)
+        {
+            // 正在为「最大化也像全屏一样」扩工作区：切回原生任务栏前先把状态收干净
+            RestoreMaxLikeWorkAreaOnExit();
+            _hiddenForFullscreen = false;
+            _dockRevealedInFullscreen = false;
+        }
         _parkedForTaskbar = true;
         _sliding = true;
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
@@ -1243,6 +1263,7 @@ public partial class DockWindow : Window
 
     private void RegisterAppBar()
     {
+        if (_maxLikeWorkExpanded) return;   // 最大化铺满期间 AppBar 全部摘掉，退出最大化后统一登记
         if (_appBarRegistered || _hwnd == IntPtr.Zero) return;
         var host = EnsureAppBarHost();
         if (host == IntPtr.Zero) return;
@@ -1349,6 +1370,7 @@ public partial class DockWindow : Window
             Dispatcher.BeginInvoke(new Action(UpdateStackAppBar));
             return;
         }
+        if (_maxLikeWorkExpanded) return;   // 同上：最大化铺满期间不登记缩略图列 AppBar
         try
         {
             var stage = _stage;
@@ -1542,6 +1564,7 @@ public partial class DockWindow : Window
     {
         try
         {
+            RestoreTaskbarStateIfLeaked(dockPid ?? Environment.ProcessId);
             var path = WorkPath(dockPid ?? Environment.ProcessId);
             if (!File.Exists(path) || ReadWork() is not { } now) return;
             var a = File.ReadAllText(path).Split(',').Select(int.Parse).ToArray();
@@ -1565,6 +1588,168 @@ public partial class DockWindow : Window
         catch (Exception ex) { RunLog.AppendFly("workarea: recovery failed " + ex.Message); }
     }
 
+    // ---------------- 最大化也像全屏一样（2026-12-16c）----------------
+    //
+    // 开关打开时，前台窗口最大化铺满主屏也算"全屏"：Dock / 顶栏 / 灵动岛一起让位。
+    // 普通最大化窗口本来只铺到工作区（底部让给 Dock），所以这里临时摘掉底部 Dock 与缩略图列
+    // 的 AppBar，并把主屏工作区用 SPI_SETWORKAREA 放到整块显示器，窗口才真的铺满；
+    // 退出最大化 / 关掉开关 / 退出程序时必须还原工作区和 AppBar。
+    // 关键：只是 ShowWindow 隐藏的 Windows 任务栏，其 AppBar 仍占着底部一条（实测 70px），
+    // 单靠 SPI_SETWORKAREA 会被 shell 立刻收回去；所以还要把任务栏 AppBar 状态临时置为
+    // ABS_AUTOHIDE（任务栏占位变为 0），工作区才真的能放到整屏。原状态写进小文件，
+    // 正常退出/恢复时还原，崩溃时由守护进程的 RestoreWorkAreaIfLeaked 兜底。
+    // 工作区快照仍由 RememberWork 记录。
+
+    private bool _maxLikeWorkExpanded;          // 已为最大化铺满临时扩过主屏工作区
+    private int _taskbarStateBeforeMaxFill = -1; // 改任务栏自动隐藏前的状态；-1 = 没改过
+
+    private static string MaxFillTaskbarStatePath(int pid) =>
+        Path.Combine(AppSettings.DataDir, $"maxfill-taskbar-{pid}.txt");
+
+    /// <summary>任务栏原状态先落盘，崩溃后守护进程才能替我们还原（不能把用户任务栏永久留在自动隐藏）。</summary>
+    private void EnableTaskbarAutoHideForMaxFill()
+    {
+        try
+        {
+            var state = Taskbar.GetAppBarState();
+            if ((state & Native.ABS_AUTOHIDE) != 0) return;   // 本来就是自动隐藏：不用改
+            var path = MaxFillTaskbarStatePath(Environment.ProcessId);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, state.ToString());
+            if (Taskbar.SetAppBarState(state | Native.ABS_AUTOHIDE))
+            {
+                _taskbarStateBeforeMaxFill = state;
+                // 置成自动隐藏后 shell 会把（之前被 ShowWindow 藏起来的）任务栏重新显示出来；
+                // 不立刻再藏掉的话，鼠标碰底边优先触发的是原生任务栏的自动隐藏弹出，Dock 反而唤不出。
+                Taskbar.SetVisible(false);
+            }
+            else
+            {
+                try { File.Delete(path); } catch { }
+                RunLog.AppendFly("workarea: taskbar auto-hide for max-fill failed");
+            }
+        }
+        catch (Exception ex) { RunLog.AppendFly("workarea: taskbar auto-hide for max-fill failed " + ex.Message); }
+    }
+
+    private void RestoreTaskbarStateForMaxFill()
+    {
+        if (_taskbarStateBeforeMaxFill < 0) return;
+        var state = _taskbarStateBeforeMaxFill;
+        _taskbarStateBeforeMaxFill = -1;
+        try
+        {
+            Taskbar.SetAppBarState(state);
+            RunLog.AppendFly($"workarea: taskbar state restored ({state})");
+        }
+        catch (Exception ex) { RunLog.AppendFly("workarea: taskbar state restore failed " + ex.Message); }
+        try { File.Delete(MaxFillTaskbarStatePath(Environment.ProcessId)); } catch { }
+    }
+
+    private static void RestoreTaskbarStateIfLeaked(int dockPid)
+    {
+        try
+        {
+            var path = MaxFillTaskbarStatePath(dockPid);
+            if (!File.Exists(path)) return;
+            if (int.TryParse(File.ReadAllText(path).Trim(), out var state))
+            {
+                Taskbar.SetAppBarState(state);
+                RunLog.AppendFly($"workarea: taskbar state restored after leak ({state})");
+            }
+            File.Delete(path);
+        }
+        catch (Exception ex) { RunLog.AppendFly("workarea: taskbar state recovery failed " + ex.Message); }
+    }
+
+    /// <summary>把主屏工作区临时设成整块显示器（仅主屏；当前前台不是主屏窗口时不改）。</summary>
+    private bool SetWorkAreaFullForMaxLike()
+    {
+        try
+        {
+            var mon = Native.MonitorFromWindow(Native.GetForegroundWindow(), Native.MONITOR_DEFAULTTONEAREST);
+            var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+            if (!Native.GetMonitorInfoW(mon, ref info)) return false;
+            var rect = info.rcMonitor;
+            if (rect.Left != 0 || rect.Top != 0) return false;   // 系统只有主屏的工作区能这样设
+            var r = rect;
+            if (!Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref r, Native.SPIF_SENDCHANGE))
+                return false;
+            RememberWork();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("workarea: max-fill set failed " + ex.Message);
+            return false;
+        }
+    }
+
+    private void ExpandMaxLikeWorkArea()
+    {
+        if (_maxLikeWorkExpanded) return;
+        _maxLikeWorkExpanded = true;         // 先置位：注销 AppBar 触发的回调不要再登记/挪 Dock
+        EnableTaskbarAutoHideForMaxFill();
+        UnregisterAppBar();
+        UnregisterStackAppBar();
+        if (!SetWorkAreaFullForMaxLike())
+        {
+            RunLog.AppendFly("workarea: max-fill expand failed -> restore appbars");
+            RestoreTaskbarStateForMaxFill();
+            _maxLikeWorkExpanded = false;
+            RegisterAppBar();
+            UpdateStackAppBar();
+            return;
+        }
+        // 扩工作区时 shell 可能把自动隐藏的任务栏再亮一下；铺满期间必须始终藏着
+        Taskbar.SetVisible(false);
+        RunLog.AppendFly($"workarea: expanded for maximized fill (fg={Native.GetForegroundWindow()})");
+    }
+
+    /// <summary>退出最大化/关开关：重新登记 AppBar，让 shell 把工作区收回到 Dock（和缩略图列）让出的样子。</summary>
+    private void RestoreMaxLikeWorkArea()
+    {
+        if (!_maxLikeWorkExpanded) return;
+        _maxLikeWorkExpanded = false;
+        try
+        {
+            RestoreTaskbarStateForMaxFill();
+            Taskbar.SetVisible(false);   // 还原状态后任务栏仍应保持隐藏（Dock 模式下）
+            RegisterAppBar();
+            UpdateStackAppBar();
+            if (!_appBarRegistered && _originalWork is { } before)
+            {
+                // AppBar 登记失败（宿主窗口建不出来等）时的兜底：至少别把工作区留在整屏
+                var r = before;
+                if (Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref r, Native.SPIF_SENDCHANGE))
+                    RunLog.AppendFly("workarea: restored to original (appbar unavailable)");
+            }
+            RunLog.AppendFly("workarea: restored after maximized fill");
+        }
+        catch (Exception ex) { RunLog.AppendFly("workarea: max-fill restore failed " + ex.Message); }
+    }
+
+    /// <summary>
+    /// 退出程序 / 切回原生任务栏时：不再重新登记我们的 AppBar，直接把工作区还原成接管前的样子
+    /// （Windows 任务栏本身的工作区留位由它自己的 AppBar 负责）。幂等。
+    /// </summary>
+    private void RestoreMaxLikeWorkAreaOnExit()
+    {
+        if (!_maxLikeWorkExpanded) return;
+        _maxLikeWorkExpanded = false;
+        try
+        {
+            RestoreTaskbarStateForMaxFill();
+            if (_originalWork is { } before)
+            {
+                var r = before;
+                if (Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref r, Native.SPIF_SENDCHANGE))
+                    RunLog.AppendFly("workarea: restored before exit");
+            }
+        }
+        catch (Exception ex) { RunLog.AppendFly("workarea: exit restore failed " + ex.Message); }
+    }
+
     // ---------------- 全屏应用自动让位 ----------------
     //
     // 全屏视频/游戏时 Dock 是 Topmost，会盖在画面底部（实测 105px）。macOS 的做法是全屏时隐藏 Dock。
@@ -1572,7 +1757,7 @@ public partial class DockWindow : Window
     // 是则 Dock 滑下去，鼠标移到屏幕底部再滑回；退出全屏立刻滑回。
 
     private DispatcherTimer? _fullScreenTimer;
-    private bool _hiddenForFullscreen;       // 前台是全屏应用、Dock 已滑到屏幕外
+    private bool _hiddenForFullscreen;       // 前台是全屏（或最大化铺满）应用、Dock 已滑到屏幕外
     private bool _dockRevealedInFullscreen;  // 全屏模式下鼠标触底临时唤出了 Dock
     private bool _autoSlideBusy;             // 自动让位动画进行中（防止两段叠加）
 
@@ -1585,6 +1770,13 @@ public partial class DockWindow : Window
 
     private void CheckFullScreenApp()
     {
+        // 最大化铺满期间 Windows 任务栏被临时置成自动隐藏：shell 在切窗口/按键等时机可能又把它显示出来；
+        // 每次轮询都压回去，否则鼠标碰底边会先弹出原生任务栏，盖住 / 抢走 Dock 的唤出。
+        if (_maxLikeWorkExpanded && !_parkedForTaskbar && !_exiting && Taskbar.IsVisible())
+        {
+            Taskbar.SetVisible(false);
+            RunLog.AppendFly("workarea: native taskbar reappeared during max-fill -> hide again");
+        }
         if (_sliding || _exiting || _autoSlideBusy || _parkedForTaskbar) return;
 
         var fg = Native.GetForegroundWindow();
@@ -1592,7 +1784,10 @@ public partial class DockWindow : Window
         // Dock 保持原位不动 —— 藏/回动画只会让 Dock 在启动台开关前后跳一下。
         if (_launchpad is { IsVisible: true } && fg == new WindowInteropHelper(_launchpad).Handle) return;
 
-        var full = SystemState.IsFullscreen(fg);
+        var trueFull = SystemState.IsFullscreen(fg);
+        // 「最大化也像全屏一样」开关打开时，最大化铺满主屏也按全屏处理
+        var maxFill = AppSettings.Current.MaximizeAsFullscreen && SystemState.IsMaximizedFill(fg);
+        var full = trueFull || maxFill;
         // 台前调度：真全屏时只把缩略图列那层收起来（窗口一概不动，不还原、不重排），
         // 退出全屏直接把图层放回来。以前这里是 Suspend→Disable→Resume→EnableAsync，
         // 等于每次全屏都把台前调度整个关掉再重开。
@@ -1606,15 +1801,35 @@ public partial class DockWindow : Window
 
         if (!full)
         {
-            // 退出全屏：把 Dock 放回来（只处理我们自己藏起来的那一次）
+            // 退出全屏/退出最大化：把 Dock 放回来（只处理我们自己藏起来的那一次）
             if (_hiddenForFullscreen)
             {
                 _hiddenForFullscreen = false;
                 _dockRevealedInFullscreen = false;
+                if (_maxLikeWorkExpanded)
+                {
+                    RunLog.AppendFly("dock: maximized-fill exited -> restore workarea");
+                    RestoreMaxLikeWorkArea();
+                }
                 RunLog.AppendFly("dock: fullscreen exited -> dock returns");
                 SlideAuto(Top, targetTop, () => PlaceAtScreenBottom());
             }
             return;
+        }
+
+        // 只有"有标题栏的普通最大化窗口在主屏"才需要把工作区临时放到整屏；
+        // 真全屏窗口本身盖住整屏，副屏最大化也不该动主屏工作区。
+        var wantExpand = !trueFull && maxFill && SystemState.IsOnPrimaryMonitor(fg);
+        if (_hiddenForFullscreen)
+        {
+            if (wantExpand && !_maxLikeWorkExpanded)
+            {
+                ExpandMaxLikeWorkArea();
+            }
+            else if (!wantExpand && _maxLikeWorkExpanded)
+            {
+                RestoreMaxLikeWorkArea();
+            }
         }
 
         Native.GetCursorPos(out var pt);
@@ -1622,11 +1837,12 @@ public partial class DockWindow : Window
 
         if (!_hiddenForFullscreen)
         {
-            // 刚进入全屏：鼠标不在屏幕底部就让位；在底部时不抢（用户正要碰 Dock）
+            // 刚进入全屏/最大化铺满：鼠标不在屏幕底部就让位；在底部时不抢（用户正要碰 Dock）
             if (atBottom) return;
             _hiddenForFullscreen = true;
             _dockRevealedInFullscreen = false;
-            RunLog.AppendFly($"dock: fullscreen app -> hide (fg={fg})");
+            if (wantExpand) ExpandMaxLikeWorkArea();
+            RunLog.AppendFly($"dock: fullscreen-like app -> hide (fg={fg}, trueFull={trueFull}, maxFill={maxFill})");
             SlideAuto(Top, screenHDip);
             return;
         }

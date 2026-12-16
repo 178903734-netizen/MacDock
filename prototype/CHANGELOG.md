@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-16c（新功能：设置「最大化也像全屏一样」—— 应用最大化铺满屏幕时 Dock / 顶栏自动隐藏）
+
+### 需求
+- 普通应用最大化铺满屏幕时，也希望像全屏视频一样隐藏 Dock 和顶栏，鼠标碰屏幕底边（顶栏为右下角）再唤出；
+  加开关控制，默认关闭（关着时和以前完全一样）。
+
+### 做法
+- `AppSettings.cs` / `SettingsWindow.xaml` / `.xaml.cs`：新增 `MaximizeAsFullscreen`（默认关）和设置中心「系统」里的开关。
+- `SystemState.cs`：新增 `IsMaximizedFill`（有标题栏的最大化窗口左右/顶部贴齐所在显示器、底边盖过工作区）、
+  `IsOnPrimaryMonitor`、`IsFullscreenLike`（真全屏，或开关打开时的最大化铺满）。
+- `DockWindow.xaml.cs`：
+  - `CheckFullScreenApp` 用 `IsFullscreenLike`：最大化铺满时 Dock 同样滑出屏幕、触底唤出；
+  - 新增 `ExpandMaxLikeWorkArea` / `RestoreMaxLikeWorkArea`：主屏最大化窗口出现时临时摘掉底部 Dock 与
+    缩略图列 AppBar，并临时把 Windows 任务栏 AppBar 状态置为 `ABS_AUTOHIDE`（否则仅 ShowWindow 隐藏的
+    任务栏仍占着工作区底部一条，`SPI_SETWORKAREA` 会被 shell 立刻收回），再用 `SPI_SETWORKAREA` 把主屏
+    工作区放到整块显示器（窗口真正铺满）；退出最大化/关开关时还原任务栏状态并重新登记 AppBar 收回工作区。
+    - 置成自动隐藏后 shell 会把任务栏重新显示出来，鼠标碰底边会先弹出原生任务栏（抢走 Dock 唤出）；
+      所以设置状态后立刻 `Taskbar.SetVisible(false)` 再藏掉，并在铺满期间每轮全屏轮询把又冒出来的任务栏压回去。
+    任务栏原状态和 `RememberWork` 快照落盘，退出程序、切回原生任务栏、Explorer 重启、崩溃兜底
+    （守护进程 `RestoreWorkAreaIfLeaked`）都有还原路径；
+  - 铺满期间不登记 AppBar、不重排台前调度窗口。
+- `MenuBarPreview.cs` / `ActivityIsland.cs`：顶栏与灵动岛用 `IsFullscreenLike`，最大化铺满时与真全屏一样滑出/隐藏，
+  鼠标碰右下角唤出顶栏。
+- `StageManager.cs`：`ReparkStrays` 在 `_suspended`（全屏/最大化铺满让位）时不挪窗口。
+- 验证：`dotnet build -c Release -r win-x64` 0 error、2 个既有警告（StageManager CS8604、WFAC010）；
+  实测记事本最大化：工作区 3840×2090 → 3840×2160、任务栏状态 0→1，窗口铺满 2194×1234；
+  还原后工作区 3840×2044（Dock 正常让位）、任务栏状态回 0、状态文件删除。多屏/台前调度由用户自测。
+
 ## 2026-12-16b（修复：微信点 ✕ 藏进后台后，再点 Dock 图标直接唤出界面）
 
 ### 现象与根因

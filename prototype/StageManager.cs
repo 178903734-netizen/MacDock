@@ -342,7 +342,7 @@ internal sealed class StageManager : IDisposable
     /// </summary>
     public void ReparkStrays()
     {
-        if (!_enabled || _busy || _mode != Mode.Idle) return;
+        if (!_enabled || _suspended || _busy || _mode != Mode.Idle) return;
         try
         {
             var parkLeft = _layout.Virtual.Right + 60;

@@ -45,6 +45,11 @@ internal sealed class AppSettings
     /// 全部缩着时再点一下整组还原。默认关闭（关着时点图标和以前完全一样）。台前调度开着时不生效。
     /// </summary>
     public bool ClickIconCollapse { get; set; } = false;
+    /// <summary>
+    /// 最大化也像全屏一样：应用最大化铺满屏幕时，Dock / 顶栏 / 灵动岛自动隐藏，
+    /// 主屏工作区临时放到整屏让窗口真正铺满；鼠标碰屏幕底边（顶栏是右下角）再唤出。默认关闭。
+    /// </summary>
+    public bool MaximizeAsFullscreen { get; set; } = false;
 
     // ---- 顶栏 ----
     /// <summary>

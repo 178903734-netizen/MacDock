@@ -319,6 +319,7 @@ public partial class SettingsWindow : Window
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
             ClickCollapseSwitch.IsChecked = s.ClickIconCollapse;
+            MaximizeFullSwitch.IsChecked = s.MaximizeAsFullscreen;
 
             // 台前调度缩略图列贴哪一侧（开着时切换会带动画滑过去）
             StageSideLeft.IsChecked = !s.StageStackRight;
@@ -625,6 +626,17 @@ public partial class SettingsWindow : Window
         StatusText.Text = on
             ? "已开启「点图标收起窗口」：再点一下最前面应用的 Dock 图标，窗口就缩回去"
             : "已关闭「点图标收起窗口」";
+    }
+
+    private void OnMaximizeFullscreenClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var on = MaximizeFullSwitch.IsChecked == true;
+        AppSettings.Current.MaximizeAsFullscreen = on;
+        Touch(true);
+        StatusText.Text = on
+            ? "已开启「最大化也像全屏一样」：最大化窗口会铺满屏幕，Dock 和顶栏自动隐藏"
+            : "已关闭「最大化也像全屏一样」";
     }
 
     private void OnResetClick(object sender, RoutedEventArgs e)
