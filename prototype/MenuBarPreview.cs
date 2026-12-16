@@ -618,6 +618,8 @@ internal sealed class MenuBarWindow : Window
         _overviewGlyph = Glyph(GDesktopOverview, 16, 1.4, _barIconBrush);
         _overviewItem = Item(_overviewGlyph, OpenDesktopOverview, "桌面总览（所有虚拟桌面）");
         _right.Children.Add(_overviewItem);
+        _right.Children.Add(Item(Glyph("M 10,3 A 7,7 0 1 1 9.99,3 M 15,15 L 21,21",16,1.7,_barIconBrush),
+            () => { ClosePanel(); DockWindow.Current?.ShowSpotlight(); }, "聚焦搜索"));
 
         // WiFi / 蓝牙 / 声音
         _wifiIcon = WifiIconImage(0, 18, _wifiIconColor);
@@ -1048,6 +1050,7 @@ internal sealed class MenuBarWindow : Window
             // 录制项自己管显隐（红点是"只在录制时出现"，而且要走淡入淡出），这里只把它重新算一遍
             if (key == "rec") { ApplyRecorderState(); continue; }
             var show = cfg.BarShown(key);
+            if (cfg.SlimBar && key is "apps" or "bt" or "stage" or "taskbar" or "vol") show = false;
             if (key == "taskbar" && !dockRunning) show = false;
             if (key == "stage" && !dockRunning) show = false;
             // 底部模式（顶栏让到右下角、和 Dock 同一行）：砍掉后台应用那排小图标，
@@ -4087,6 +4090,7 @@ internal sealed class MenuBarWindow : Window
         {
             if (!SystemState.TrySetVolume(v)) return false;
             _volume = v;
+            ActivityIsland.Volume(v);
             UpdateVolumeIcon();
             return true;
         }, enabled: available, hint: "未检测到音频输出设备，请连接后重新打开面板");
@@ -4948,7 +4952,7 @@ internal sealed class MenuBarWindow : Window
             ClosePanel();
             // 真全屏（视频/游戏）时**不要在右下角露一下再消失**（用户 12-05 反馈"会弹起"）：
             // parkDirectly 让顶部滑出后直接落到屏幕外，不播"滑入"那一段。
-            StartBarTransition(wantBottom, parkDirectly: wantBottom && IsTrueFullscreen(fg));
+            StartBarTransition(wantBottom, parkDirectly: wantBottom && SystemState.IsFullscreen(fg));
             if (!wantBottom) _lastTopAtMs = now;
             return;
         }
@@ -4965,7 +4969,7 @@ internal sealed class MenuBarWindow : Window
     void UpdateBottomPark(IntPtr fg)
     {
         if (_barParkBusy) return;
-        var trueFull = IsTrueFullscreen(fg);
+        var trueFull = SystemState.IsFullscreen(fg);
 
         if (!trueFull)
         {
@@ -5048,34 +5052,6 @@ internal sealed class MenuBarWindow : Window
     }
 
     /// <summary>
-    /// 真全屏判定（和 Dock 的 IsFullScreenWindow 一致）：没有标题栏 + 铺满所在显示器。
-    /// 「最大化」有标题栏，不算 —— 那种情况顶栏要一直停在右下角。
-    /// </summary>
-    static bool IsTrueFullscreen(IntPtr hwnd)
-    {
-        if (hwnd == IntPtr.Zero) return false;
-        Native.GetWindowThreadProcessId(hwnd, out var pid);
-        if (pid == 0 || pid == (uint)Environment.ProcessId) return false;
-        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
-
-        var cls = new StringBuilder(64);
-        Native.GetClassName(hwnd, cls, cls.Capacity);
-        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
-
-        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
-        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;   // 有标题栏 = 最大化，不是真全屏
-        if ((style & 0x01000000 /*WS_MAXIMIZE*/) != 0) return false;
-
-        if (!Native.GetWindowRect(hwnd, out var r)) return false;
-        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
-        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
-        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
-        var m = info.rcMonitor;
-        return Math.Abs(r.Left - m.Left) <= 2 && Math.Abs(r.Top - m.Top) <= 2
-            && Math.Abs(r.Right - m.Right) <= 2 && Math.Abs(r.Bottom - m.Bottom) <= 2;
-    }
-
-    /// <summary>
     /// 顶部 ↔ 底部的过渡（用户要"上面隐藏、下面从底下冒出来"）：
     ///   去底部：先在顶部**向上滑出 + 淡出**（140ms），窗口瞬移到底部屏幕外，
     ///           再**从屏幕底边向上滑入 + 淡入**（260ms，ease-out）；
@@ -5113,7 +5089,11 @@ internal sealed class MenuBarWindow : Window
             _barBusy = false;
             Opacity = 1;
             // 动画播完按最新意图收敛（期间用户可能又切了全屏/退出全屏）
-            if (_wantBottom != _bottomMode) { StartBarTransition(_wantBottom); return; }
+            if (_wantBottom != _bottomMode)
+            {
+                StartBarTransition(_wantBottom, _wantBottom && SystemState.IsFullscreen(SystemState.ForegroundWindow()));
+                return;
+            }
             // 过渡期间 SizeChanged 触发的 AlignBar 都被 _barBusy 挡掉了，这里补一次最终对齐
             AlignBar();
             if (_bottomMode) FollowBottomTarget();

@@ -1056,7 +1056,7 @@ internal sealed class LaunchpadWindow : Window
         return PinyinInitials(name).Contains(keyword, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string PinyinInitials(string name)
+    internal static string PinyinInitials(string name)
     {
         var sb = new System.Text.StringBuilder(name.Length);
         foreach (var ch in name)
@@ -1078,6 +1078,12 @@ internal sealed class LaunchpadWindow : Window
         return sb.ToString();
     }
 
+    private static readonly int[] InitialCuts =
+            {
+                0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE, 0xBBF7,
+                0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA, 0xC8BB, 0xC8F6,
+                0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1
+            };
     private static char PinyinFirst(char ch)
     {
         try
@@ -1085,12 +1091,7 @@ internal sealed class LaunchpadWindow : Window
             var bytes = System.Text.Encoding.GetEncoding("GB2312").GetBytes(ch.ToString());
             if (bytes.Length < 2) return ch;
             var code = bytes[0] * 256 + bytes[1];
-            int[] table =
-            {
-                0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE, 0xBBF7,
-                0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA, 0xC8BB, 0xC8F6,
-                0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1
-            };
+            var table=InitialCuts;
             const string letters = "ABCDEFGHJKLMNOPQRSTWXYZ";
             for (var i = table.Length - 1; i >= 0; i--)
                 if (code >= table[i]) return letters[Math.Min(i, letters.Length - 1)];

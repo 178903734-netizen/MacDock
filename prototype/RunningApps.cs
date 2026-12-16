@@ -949,7 +949,7 @@ internal static class RunningApps
     /// <summary>快照最长留多久。读侧本来就只认 30 分钟内的（GetStoredShots），过期留着纯占内存。</summary>
     private static readonly TimeSpan SnapshotMaxAge = TimeSpan.FromMinutes(30);
     /// <summary>快照总字节上限。24 条 × 4K 全屏窗口 = 800MB，1080p 也正好 200MB，必须按字节管住。</summary>
-    private const long SnapshotMaxBytes = 128L * 1024 * 1024;
+    private const long SnapshotMaxBytes = 96L * 1024 * 1024;
 
     private static IntPtr _sampledForeground;
     private static long _nextSnapshot;

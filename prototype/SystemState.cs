@@ -696,12 +696,18 @@ internal static class SystemState
                 return false;
         }
 
-        if (!GetWindowRect(hwnd, out var r)) return false;
-        // 最大化窗口不是全屏：MacDock 隐藏任务栏后最大化窗口同样铺满屏幕，误判会把菜单栏一直藏起来
-        if ((GetWindowLong(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0) return false;
-        var sw = GetSystemMetrics(0);
-        var sh = GetSystemMetrics(1);
-        return r.Left <= 0 && r.Top <= 0 && r.Right >= sw && r.Bottom >= sh;
+        // Chromium 从最大化切换到 F11 后仍可保留 WS_MAXIMIZE。
+        // 以标题栏和所在显示器的物理边界为准，不能仅凭最大化标志排除。
+        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
+        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
+        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
+        if (!Native.GetWindowRect(hwnd, out var r)) return false;
+        var monitor = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(monitor, ref info)) return false;
+        var m = info.rcMonitor;
+        return Math.Abs(r.Left - m.Left) <= 2 && Math.Abs(r.Top - m.Top) <= 2
+            && Math.Abs(r.Right - m.Right) <= 2 && Math.Abs(r.Bottom - m.Bottom) <= 2;
     }
 
     // ================= COM =================
@@ -860,7 +866,7 @@ internal static class SystemState
     static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
 
     const int GWL_STYLE = -16;
-    const int WS_MAXIMIZE = 0x01000000;
+
 
     [DllImport("user32.dll")]
     static extern int GetSystemMetrics(int index);

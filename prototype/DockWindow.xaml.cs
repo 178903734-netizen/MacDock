@@ -1592,7 +1592,7 @@ public partial class DockWindow : Window
         // Dock 保持原位不动 —— 藏/回动画只会让 Dock 在启动台开关前后跳一下。
         if (_launchpad is { IsVisible: true } && fg == new WindowInteropHelper(_launchpad).Handle) return;
 
-        var full = IsFullScreenWindow(fg);
+        var full = SystemState.IsFullscreen(fg);
         // 台前调度：真全屏时只把缩略图列那层收起来（窗口一概不动，不还原、不重排），
         // 退出全屏直接把图层放回来。以前这里是 Suspend→Disable→Resume→EnableAsync，
         // 等于每次全屏都把台前调度整个关掉再重开。
@@ -1661,33 +1661,6 @@ public partial class DockWindow : Window
             _autoSlideBusy = false;
             done?.Invoke();
         });
-    }
-
-    /// <summary>真全屏判定：窗口覆盖它所在显示器的整个屏幕、且没有标题栏。</summary>
-    private static bool IsFullScreenWindow(IntPtr hwnd)
-    {
-        if (hwnd == IntPtr.Zero) return false;
-        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
-
-        var cls = new System.Text.StringBuilder(256);
-        Native.GetClassName(hwnd, cls, 256);
-        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd") return false;
-
-        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
-        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
-
-        var rect = RunningApps.WindowRectPx(hwnd);
-        if (rect == null) return false;
-
-        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
-        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
-        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
-
-        var m = info.rcMonitor;
-        return Math.Abs(rect.Value.Left - m.Left) <= 2
-            && Math.Abs(rect.Value.Top - m.Top) <= 2
-            && Math.Abs(rect.Value.Right - m.Right) <= 2
-            && Math.Abs(rect.Value.Bottom - m.Bottom) <= 2;
     }
 
     // ---------------- 应用条目 ----------------
@@ -1885,8 +1858,11 @@ public partial class DockWindow : Window
                 // AppsFolder 枚举一次要 300ms+：先在后台把缓存填好，回到 UI 线程时
                 // CollectLaunchpadApps 里那步就是命中缓存（0 成本），不会卡住渲染。
                 await Task.Run(() => { try { AppsFolder.Apps(); } catch { /* 枚举失败就只用 .lnk */ } });
-                var apps = LaunchpadAppsCached(force: true);
-                LaunchpadWindow.Prewarm(apps);
+                var apps = await Task.Run(CollectLaunchpadApps);
+                if (_exiting || !IsLoaded) return;
+                _launchpadApps = apps;
+                _launchpadAppsAt = Environment.TickCount64;
+                LaunchpadWindow.Prewarm(apps.Take(16));
                 // 只预热轻量数据。首次打开时再创建全屏窗口，避免空闲时分配全屏渲染面。
                 if (_launchpad == null && !_exiting && _mouseX == null)
                 {
@@ -2165,7 +2141,7 @@ public partial class DockWindow : Window
         _stageProc = (_, _, hwnd, idObject, idChild, _, _) =>
         {
             if (hwnd == IntPtr.Zero || idObject != 0 || idChild != 0) return;
-            Dispatcher.BeginInvoke(new Action(() => _stage?.OnForeground(hwnd)));
+            Dispatcher.BeginInvoke(new Action(() => { RememberForeground(hwnd); _stage?.OnForeground(hwnd); }));
         };
         _stageHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
             IntPtr.Zero, _stageProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
@@ -4605,6 +4581,12 @@ public partial class DockWindow : Window
 
         if (entry.IsLaunchpad)
         {
+            var focus = new MenuItem { Header = "聚焦搜索" };
+            focus.Click += (_,_) => ShowSpotlight();
+            menu.Items.Add(focus);
+            var scenes = new MenuItem { Header = "工作场景" };
+            scenes.Click += (_,_) => WorkScenes.ShowManager();
+            menu.Items.Add(scenes);
             var openLp = new MenuItem { Header = "打开启动台" };
             openLp.Click += (_, _) => ToggleLaunchpad();
             menu.Items.Add(openLp);
@@ -5254,7 +5236,7 @@ public partial class DockWindow : Window
         {
             if (_pendingActivate != null)
             {
-                RunLog.AppendFly($"click: drop (already queued) {entry.Name}");
+                _pendingActivate = entry; // 连点时以最后一次选择为准
                 return;
             }
             _pendingActivate = entry;
@@ -5269,22 +5251,15 @@ public partial class DockWindow : Window
         // 开关关着时下面这里直接返回 false，行为和以前完全一样。
         if (fromIcon && HandleClickCollapse(entry)) return;
 
-        // 多窗口应用：优先把"被最小化"的那个窗口捞回来（以前要求全部最小化才走还原，
-        // 一个可见 + 一个最小化时，被最小化的窗口从 Dock 再也点不出来）。
-        var minimized = entry.Windows.FirstOrDefault(w => w.Minimized);
-        if (minimized != null)
+        var best = ResolveClick(entry, out var holdLaunch);
+        if (best != null)
         {
-            AnimateRestore(entry, minimized);
+            if (Native.IsIconic(best.Hwnd)) AnimateRestore(entry,best);
+            else if (Native.GetForegroundWindow()!=best.Hwnd) RunningApps.Activate(best.Hwnd);
             return;
         }
 
-        var visible = entry.Windows.FirstOrDefault(w => !w.Minimized);
-        if (visible != null)
-        {
-            RunningApps.Activate(visible.Hwnd);
-            return;
-        }
-
+        if (holdLaunch) return;
         if (!string.IsNullOrEmpty(entry.LaunchTarget))
         {
             // python 脚本应用：启动的是"解释器 + 脚本参数"，不走下面的 MSIX 判定
@@ -5428,6 +5403,7 @@ public partial class DockWindow : Window
     /// </summary>
     private bool LaunchFromLaunchpad(string name, string? exe, string path)
     {
+        if (exe != null) exe = Shortcuts.WindowIdentity(exe);
         // 1) UWP/MSIX 应用没有 exe，只有 AUMID：Process.Start 起不来，必须走 Shell 激活。
         if (AppsFolder.IsAumidPath(path) && AppsFolder.Activate(AppsFolder.AumidOf(path)))
         {
@@ -5820,7 +5796,7 @@ public partial class DockWindow : Window
                 _pendingActivate = null;
                 _pendingActivateFromIcon = false;
                 _restoreQueueBusy = false;
-                var win = queued.Windows.FirstOrDefault(w => w.Minimized) ?? queued.Windows.FirstOrDefault();
+                var win = ResolveClick(queued, out _);
                 if (win != null) RunningApps.Activate(win.Hwnd);
                 return;
             }

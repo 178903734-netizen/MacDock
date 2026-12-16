@@ -375,6 +375,7 @@ public partial class App : Application
             MainWindow = win;
             win.Show();
             StartupTrace.Mark("dock window shown");
+            win.StartDesktopFeatures();
 
             // 菜单栏 / 托盘 / 自启对齐：平时立刻起；登录自启时排在"任务栏就绪 → Dock 就位"之后
             var companionsStarted = false;
@@ -3252,6 +3253,7 @@ public partial class App : Application
         if (e.ApplicationExitCode == 0 && Program.IsProductionLaunch && _primaryDock?.TakeoverDone == true
             && Updater.InstalledDir() != null)
             try { Updater.MarkHealthy(); } catch { }
+        try { _primaryDock?.StopDesktopFeatures(); } catch { }
         try { _menuBar?.Close(); } catch { /* 退出路径不抛 */ }
         try { _tray?.Dispose(); } catch { /* 退出路径不抛 */ }
         try { BannerSuppressor.RestoreAll(); } catch { /* 退出路径不抛 */ }

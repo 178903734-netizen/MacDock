@@ -32,6 +32,9 @@ internal sealed class AppSettings
     /// <summary>悬停放大强度 0..1；0 = 关闭放大。</summary>
     public double Magnify { get; set; } = 1.0;
     /// <summary>开机自动启动（写入 HKCU\...\Run，见 AutoStart）。</summary>
+    public bool SlimBar { get; set; } = true;
+    public bool LiveIsland { get; set; } = true;
+    public bool DesktopKeys { get; set; } = true;
     public bool AutoStart { get; set; } = true;
     /// <summary>台前调度：只有一组窗口在舞台上，其余组缩成静态快照排在右侧（见 StageManager）。</summary>
     public bool StageManager { get; set; } = false;

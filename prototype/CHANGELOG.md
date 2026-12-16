@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-16（合并 MacDock 1.1.0.3：微信点击修复 + 极简/聚焦搜索/快速预览/工作场景/灵动岛）
+
+### 来源
+桌面交付的 1.1.0.3 源码（基线 2175f04），做成 `v1.1.0.3` 分支（65c36c6）后三方合并进 main。
+保留 main 独有的应用组 AppSets 与「点图标收起窗口 / 组卡✕解散」改动。
+
+### 合并内容
+- 1.1.0.3：微信图标点击按安装路径重扫窗口（`WeChatActivation.cs`），优先主窗口、排除登录窗/工具窗，
+  同路径进程仍在时不再重复启动（3.5 秒保护期）。
+- 1.1.0.1/1.1.0.2：极简菜单栏（`DesktopFeatures.cs`）、聚焦搜索（`SpotlightWindow`）、
+  快速预览（`QuickLook*`）、工作场景（`WorkScenes*`）、灵动岛（`ActivityIsland*`）、Edge F11 全屏判断修正。
+- 冲突解决（4 文件 7 处）：
+  - `App.xaml.cs`：保留 `AppSets.Load()`；自检返回保留 `setCardOk && setCloseOk`；退出时加 `StopDesktopFeatures()`。
+  - `DockWindow.xaml.cs`：启动台预热取 1.1.0.3 异步版 + `Prewarm(apps.Take(16))`；
+    `ActivateEntry` 先走「点图标收起窗口」再走 1.1.0.3 的 `ResolveClick`（旧的最小化优先分支删除）。
+  - `MenuBarPreview.cs`：补 `ActivityIsland.Volume(v)`。
+  - `RunningApps.cs`：`SnapshotMaxBytes` 取 1.1.0.3 的 96 MiB。
+- `version.txt` 仍为 1.0.0（本地打包版本，发版用 -Version 注入）。
+- 验证：`dotnet build MacDockPrototype.csproj -c Release` 0 error，2 个既有警告（StageManager CS8604、WFAC010）。
+
 ## 2026-12-15（新功能：设置「点图标收起窗口」—— 再点一下最前面应用的 Dock 图标，整组窗口缩回图标）
 
 ### 需求
