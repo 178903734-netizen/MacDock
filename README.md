@@ -8,7 +8,7 @@
 
 [![Version](https://img.shields.io/badge/Version-v1.0.5-0A84FF?style=for-the-badge)](https://macdock.meinb.com/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-5E5CE6?style=for-the-badge)](https://macdock.meinb.com/)
-[![Installer Size](https://img.shields.io/badge/Installer-10.49%20MiB-30D158?style=for-the-badge)](#为什么选-macdock)
+[![Installer Size](https://img.shields.io/badge/Installer-10.81%20MiB-30D158?style=for-the-badge)](#为什么选-macdock)
 [![License](https://img.shields.io/badge/License-MIT-BF5AF2?style=for-the-badge)](LICENSE)
 
 [🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.5.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
