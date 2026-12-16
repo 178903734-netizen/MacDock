@@ -185,6 +185,7 @@ public partial class DockWindow : Window
         public string Name = "";
         /// <summary>应用身份：普通应用 = 进程 exe；python 脚本应用 = 脚本文件的绝对路径（见 RunningApps.AppWindow）。</summary>
         public string? ExePath;
+        public string? LauncherExe;
         public string? LaunchTarget;
         /// <summary>启动参数。只有 python 脚本应用才有：它的 LaunchTarget 是解释器，脚本在参数里。</summary>
         public string? LaunchArgs;
@@ -217,7 +218,6 @@ public partial class DockWindow : Window
         public double CurScale = 1;
         public double CurOffset;
         public double CurTop;
-        public double DragShift, DragShiftVel;            // 保留字段名：拖拽相关旧读点不再使用，避免误删语义
     }
 
     /// <summary>废纸篓的可见部件（渲染成三张纹理上传 GPU：桶身 / 盖子 / 涟漪）。</summary>
@@ -231,7 +231,6 @@ public partial class DockWindow : Window
         public required ScaleTransform BodyScale;
         public required Shapes.Ellipse Ring;
         public required ScaleTransform RingScale;
-        public bool Open;
     }
 
     public DockWindow()
@@ -257,12 +256,10 @@ public partial class DockWindow : Window
         PreviewMouseLeftButtonUp += OnMouseUp;
         // 拖拽中鼠标捕获被系统抢走（切窗口/弹窗/UAC/截图工具）：OnMouseUp 收不到，
         // 不处理就会永久卡在"拖拽中"（用户 12-05 反馈：底座消失、图标散开、只能重启）。
-        // 这里立刻按松手处理，不用等 400ms 的守护定时器。
+        // 抢走捕获属于取消，不能提交删除或排序。
         LostMouseCapture += (_, _) =>
         {
-            if (!_dragging) return;
-            RunLog.AppendFly($"drag: capture lost -> force finish entry={_dragEntry?.Name}");
-            FinishDrag();
+            if (_dragging || _dragArmed) CancelDrag();
         };
         PreviewMouseRightButtonUp += OnMouseRightUp;
         AllowDrop = true;
@@ -303,7 +300,7 @@ public partial class DockWindow : Window
             {
                 _tipWindow?.Warmup();       // 首次 Show() 的建窗/建渲染面要几十毫秒，别落在第一次悬停的动画里
                 _preview?.Warmup();
-                FlyLayer.EnsureHost();      // 切片版兜底，预热避免首次卡顿
+                if (_dcompFly == null) FlyLayer.EnsureHost();
             }
             catch (Exception ex) { RunLog.AppendFly("dock: warmup failed " + ex.Message); }
         }), System.Windows.Threading.DispatcherPriority.Background);
@@ -337,6 +334,7 @@ public partial class DockWindow : Window
         _sliding = true;
         Top = ScreenHeightDip;
 
+        _originalWork = ReadWork();
         _refreshTimer.Tick += (_, _) => RefreshRunning();
         _refreshTimer.Start();
         InstallAppsHook();
@@ -345,7 +343,8 @@ public partial class DockWindow : Window
 
         // Explorer 崩溃/被结束任务后会重建任务栏并广播 TaskbarCreated：新任务栏默认可见，不处理就盖住 Dock。
         // 回调会被调三次（立刻 / 400ms / 1200ms），所以必须幂等：只在任务栏可见时截图 + 隐藏，AppBar 标志只清一次。
-        var appBarStale = true;
+        var lastTaskbar = Taskbar.FindBar();
+        Native.GetWindowThreadProcessId(lastTaskbar, out var lastShellPid);
         ShellReady.WatchTaskbarCreated(_hwnd, () =>
         {
             if (_exiting || _parkedForTaskbar) return;   // 退出中 / 用户主动让位给原生任务栏：别抢
@@ -360,9 +359,12 @@ public partial class DockWindow : Window
                 }
                 Taskbar.SetVisible(false);
             }
-            if (appBarStale)
+            var newTaskbar = Taskbar.FindBar();
+            Native.GetWindowThreadProcessId(newTaskbar, out var explorerPid);
+            if (TaskbarChanged(lastTaskbar,lastShellPid,newTaskbar,explorerPid))
             {
-                appBarStale = false;
+                lastTaskbar = newTaskbar;
+                lastShellPid = explorerPid;
                 _appBarRegistered = false;      // 新 shell 里旧注册已经丢了，标志必须先清
                 _stackBarRegistered = false;    // 缩略图列那一条的注册也一样
             }
@@ -466,6 +468,7 @@ public partial class DockWindow : Window
 
     /// <summary>登录自启时由 App 填入：Dock 接管完任务栏之后再起菜单栏 / 托盘，别让它们顶在接管前面。</summary>
     internal static Action? CompanionsStarter;
+    internal bool TakeoverDone { get; private set; }
 
     /// <summary>接管完成（或启动序列出错）时调用一次，通知 App 可以起菜单栏 / 托盘了。</summary>
     private static void RaiseTakeoverDone()
@@ -579,11 +582,11 @@ public partial class DockWindow : Window
     internal void SetTaskbarVisibleFromSettings(bool visible)
     {
         if (_exiting || _sliding) return;
-        if (Taskbar.IsVisible() == visible) return;
+        if (_parkedForTaskbar == visible) return;
         OnToggleTaskbar(this, null!);
     }
 
-    internal bool TaskbarVisible => Taskbar.IsVisible();
+    internal bool TaskbarVisible => _parkedForTaskbar;
 
     private void PlaceAtScreenBottom()
     {
@@ -724,6 +727,7 @@ public partial class DockWindow : Window
     {
         try
         {
+            _originalWork = ReadWork() ?? _originalWork;
             var bar = Taskbar.FindBar();
             if (bar != IntPtr.Zero)
             {
@@ -745,6 +749,7 @@ public partial class DockWindow : Window
             Top = targetTop;
             _sliding = false;
             PlaceAtScreenBottom();
+            TakeoverDone = !Taskbar.IsVisible() && _appBarRegistered;
             StartupTrace.Mark("taskbar hidden, dock in place");
         }
         finally
@@ -752,9 +757,6 @@ public partial class DockWindow : Window
             RaiseTakeoverDone();   // 菜单栏 / 托盘排在接管之后起
         }
 
-        // 守护进程是第二个冷启动的 .NET 进程，要占一段 CPU/磁盘。它只在"Dock 被强杀"时才有用，
-        // 晚 2 秒起不影响安全（崩溃走的是 UnhandledException 里的 EnsureVisible），但让出开机最忙的那一段。
-        _ = Task.Delay(2000).ContinueWith(_ => Taskbar.StartGuard());
     }
 
     /// <summary>
@@ -814,7 +816,6 @@ public partial class DockWindow : Window
             if (Taskbar.IsVisible())
             {
                 Taskbar.SetVisible(false);
-                Taskbar.StartGuard();
                 UpdateTaskbarMenuText();
             }
 
@@ -838,6 +839,8 @@ public partial class DockWindow : Window
             {
                 _sliding = false;
                 PlaceAtScreenBottom();
+                TakeoverDone = !Taskbar.IsVisible() && _appBarRegistered;
+                RaiseTakeoverDone();
             });
         }
         catch (Exception ex)
@@ -977,7 +980,7 @@ public partial class DockWindow : Window
     /// </summary>
     internal bool ToggleDockTaskbarMode()
     {
-        if (_exiting || _sliding) return Taskbar.IsVisible();
+        if (_exiting || _sliding) return TaskbarVisible;
         if (_parkedForTaskbar) ReturnFromTaskbarMode();
         else EnterTaskbarMode();
         return _parkedForTaskbar;
@@ -1078,6 +1081,7 @@ public partial class DockWindow : Window
 
     private void FinishReturn(double screenH, double targetTop, TaskbarGhostWindow? ghost)
     {
+        if (_exiting) { ghost?.Close(); return; }
         if (Taskbar.IsVisible()) Taskbar.SetVisible(false);
         RegisterAppBar();
         if (ghost != null)
@@ -1144,6 +1148,9 @@ public partial class DockWindow : Window
     }
 
     /// <summary>注册底部 AppBar（Dock 条高度），使工作区让出 Dock。</summary>
+    internal static bool TaskbarChanged(IntPtr previous, uint pid, IntPtr current, uint owner) =>
+        current != IntPtr.Zero && (current != previous || (owner != 0 && owner != pid));
+
     private void RegisterAppBar()
     {
         if (_appBarRegistered || _hwnd == IntPtr.Zero) return;
@@ -1186,6 +1193,7 @@ public partial class DockWindow : Window
 
             _appBarData = data;
             _appBarRegistered = true;
+            RememberWork();
             RunLog.AppendFly($"appbar: registered bottom {barPx}px (workarea gives way to dock bar)");
 
             // 兜底：工作区变化后 Dock 窗口位置若被改（注册宿主窗口后理论上不会），拉回屏幕底
@@ -1209,7 +1217,7 @@ public partial class DockWindow : Window
             if (data.cbSize == 0) data.cbSize = Marshal.SizeOf<Native.APPBARDATA>();
             if (data.hWnd == IntPtr.Zero) data.hWnd = _appBarHost != IntPtr.Zero ? _appBarHost : _hwnd;
             Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
-            RunLog.AppendFly("appbar: removed, workarea restored");
+            RunLog.AppendFly("appbar: removal requested");
             // 注销后工作区复原，shell 也可能再动一次窗口
             Dispatcher.BeginInvoke(new Action(EnsureDockAtScreenBottom),
                 System.Windows.Threading.DispatcherPriority.Background);
@@ -1307,6 +1315,7 @@ public partial class DockWindow : Window
 
         _stackBarData = data;
         _stackBarRegistered = true;
+        RememberWork();
         _stackBarRight = right;
         _stackBarWidth = widthPx;
         RunLog.AppendFly($"stackbar: registered {(right ? "right" : "left")} {widthPx}px " +
@@ -1324,7 +1333,8 @@ public partial class DockWindow : Window
             var data = _stackBarData;
             data.cbSize = Marshal.SizeOf<Native.APPBARDATA>();
             Native.SHAppBarMessage(Native.ABM_REMOVE, ref data);
-            RunLog.AppendFly("stackbar: removed, workarea restored");
+            if (!_exiting && _appBarRegistered) RememberWork();
+            RunLog.AppendFly("stackbar: removal requested");
             ScheduleBoundsCheck();
         }
         catch (Exception ex)
@@ -1411,42 +1421,58 @@ public partial class DockWindow : Window
         catch { /* 只是诊断 */ }
     }
 
-    /// <summary>
-    /// 兜底恢复：AppBar 注册在进程被强杀/异常退出时 shell 不会自动回收
-    ///（实测：注册后直接退出，工作区永久停在 2044）。守护进程和异常处理都要调它。
-    /// 恢复值按"任务栏实际高度"算，不能直接写整屏——任务栏的 AppBar 仍占位，
-    /// 写整屏会被 shell 立即改回任务栏的位置（或让最大化窗口压到任务栏上）。
-    /// </summary>
-    internal static void RestoreWorkAreaIfLeaked()
+    // 严格记录本次接管前后的工作区，不能用屏幕尺寸猜测第三方工具栏的占位。
+    private static Native.RECT? _originalWork;
+    private static string WorkPath(int pid) => Path.Combine(
+        AppSettings.DataDir, $"workarea-{pid}.txt");
+
+    private static Native.RECT? ReadWork()
+    {
+        var rect = new Native.RECT();
+        return Native.SystemParametersInfoW(0x0030 /* SPI_GETWORKAREA */, 0, ref rect, 0) &&
+               rect.Width > 0 && rect.Height > 0 ? rect : null;
+    }
+
+    private static void RememberWork()
     {
         try
         {
-            var screenW = Native.GetSystemMetrics(Native.SM_CXSCREEN);
-            var screenH = Native.GetSystemMetrics(Native.SM_CYSCREEN);
-
-            var barBottom = 0;
-            var bar = Taskbar.FindBar();
-            if (bar != IntPtr.Zero && Native.GetWindowRect(bar, out var barRect))
-            {
-                // 只处理"贴屏幕底边"的任务栏；顶部/侧边任务栏由 shell 自己重算
-                if (barRect.Height > 0 && barRect.Height < screenH / 2 && barRect.Bottom >= screenH - 8)
-                    barBottom = barRect.Height;
-            }
-
-            var rect = new Native.RECT
-            {
-                Left = 0,
-                Top = 0,
-                Right = screenW,
-                Bottom = screenH - barBottom
-            };
-            Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref rect, Native.SPIF_SENDCHANGE);
-            RunLog.AppendFly($"safety: workarea restored to {screenW}x{rect.Bottom} (barH={barBottom})");
+            if (_originalWork is not { } before || ReadWork() is not { } applied) return;
+            var path = WorkPath(Environment.ProcessId);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var values = new[] { Native.GetSystemMetrics(Native.SM_CXSCREEN), Native.GetSystemMetrics(Native.SM_CYSCREEN),
+                before.Left, before.Top, before.Right, before.Bottom, applied.Left, applied.Top, applied.Right, applied.Bottom };
+            File.WriteAllText(path + ".tmp", string.Join(",", values));
+            File.Move(path + ".tmp", path, true);
         }
-        catch
+        catch (Exception ex) { RunLog.AppendFly("workarea: snapshot failed " + ex.Message); }
+    }
+
+    internal static void RestoreWorkAreaIfLeaked(int? dockPid = null)
+    {
+        try
         {
-            // 恢复失败不影响 Dock 本身
+            var path = WorkPath(dockPid ?? Environment.ProcessId);
+            if (!File.Exists(path) || ReadWork() is not { } now) return;
+            var a = File.ReadAllText(path).Split(',').Select(int.Parse).ToArray();
+            if (a.Length != 10 || a[0] != Native.GetSystemMetrics(Native.SM_CXSCREEN) ||
+                a[1] != Native.GetSystemMetrics(Native.SM_CYSCREEN)) return;
+            var before = new Native.RECT { Left = a[2], Top = a[3], Right = a[4], Bottom = a[5] };
+            if (before.Width <= 0 || before.Height <= 0 || before.Left < 0 || before.Top < 0 ||
+                before.Right > a[0] || before.Bottom > a[1]) return;
+            if (now.Equals(before)) { File.Delete(path); return; }
+            // Shell 可能已恢复部分边界。其它软件改过任一边时不覆盖。
+            if ((now.Left != a[6] && now.Left != a[2]) || (now.Top != a[7] && now.Top != a[3]) ||
+                (now.Right != a[8] && now.Right != a[4]) || (now.Bottom != a[9] && now.Bottom != a[5])) return;
+            if (Native.SystemParametersInfoW(Native.SPI_SETWORKAREA, 0, ref before, Native.SPIF_SENDCHANGE) &&
+                ReadWork() is { } actual && actual.Equals(before))
+            {
+                File.Delete(path);
+                RunLog.AppendFly("workarea: restored and verified");
+            }
+            else RunLog.AppendFly("workarea: restore could not be verified");
         }
+        catch (Exception ex) { RunLog.AppendFly("workarea: recovery failed " + ex.Message); }
     }
 
     // ---------------- 全屏应用自动让位 ----------------
@@ -1476,7 +1502,7 @@ public partial class DockWindow : Window
         // Dock 保持原位不动 —— 藏/回动画只会让 Dock 在启动台开关前后跳一下。
         if (_launchpad is { IsVisible: true } && fg == new WindowInteropHelper(_launchpad).Handle) return;
 
-        var full = IsFullScreenWindow(fg);
+        var full = SystemState.IsFullscreen(fg);
         // 台前调度：真全屏时只把缩略图列那层收起来（窗口一概不动，不还原、不重排），
         // 退出全屏直接把图层放回来。以前这里是 Suspend→Disable→Resume→EnableAsync，
         // 等于每次全屏都把台前调度整个关掉再重开。
@@ -1545,33 +1571,6 @@ public partial class DockWindow : Window
             _autoSlideBusy = false;
             done?.Invoke();
         });
-    }
-
-    /// <summary>真全屏判定：窗口覆盖它所在显示器的整个屏幕、且没有标题栏。</summary>
-    private static bool IsFullScreenWindow(IntPtr hwnd)
-    {
-        if (hwnd == IntPtr.Zero) return false;
-        if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd)) return false;
-
-        var cls = new System.Text.StringBuilder(256);
-        Native.GetClassName(hwnd, cls, 256);
-        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd") return false;
-
-        var style = Native.GetWindowLongPtr(hwnd, Native.GWL_STYLE).ToInt64();
-        if ((style & Native.WS_CAPTION) == Native.WS_CAPTION) return false;
-
-        var rect = RunningApps.WindowRectPx(hwnd);
-        if (rect == null) return false;
-
-        var mon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
-        var info = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
-        if (!Native.GetMonitorInfoW(mon, ref info)) return false;
-
-        var m = info.rcMonitor;
-        return Math.Abs(rect.Value.Left - m.Left) <= 2
-            && Math.Abs(rect.Value.Top - m.Top) <= 2
-            && Math.Abs(rect.Value.Right - m.Right) <= 2
-            && Math.Abs(rect.Value.Bottom - m.Bottom) <= 2;
     }
 
     // ---------------- 应用条目 ----------------
@@ -1682,21 +1681,24 @@ public partial class DockWindow : Window
 
         foreach (var p in pinned)
         {
+            var identity = p.TargetExe == null ? null : Shortcuts.WindowIdentity(p.TargetExe);
+            var mapped = identity != p.TargetExe;
             var entry = new DockEntry
             {
                 Name = p.Name,
-                ExePath = p.TargetExe,
+                ExePath = identity,
+                LauncherExe = mapped ? p.TargetExe : null,
                 LaunchTarget = p.ShortcutPath,
                 LaunchArgs = p.Args,
                 WorkDir = p.WorkDir,
-                HostExe = p.ProcessExe,
+                HostExe = mapped ? identity : p.ProcessExe,
                 Icon = p.Icon,
                 Pinned = true
             };
             if (p.TargetExe != null)
             {
                 foreach (var w in windows.Where(w =>
-                             string.Equals(w.ExePath, p.TargetExe, StringComparison.OrdinalIgnoreCase)))
+                             string.Equals(w.ExePath, identity, StringComparison.OrdinalIgnoreCase)))
                 {
                     entry.Windows.Add(w);
                     used.Add(w.Hwnd);
@@ -1766,13 +1768,17 @@ public partial class DockWindow : Window
                 // AppsFolder 枚举一次要 300ms+：先在后台把缓存填好，回到 UI 线程时
                 // CollectLaunchpadApps 里那步就是命中缓存（0 成本），不会卡住渲染。
                 await Task.Run(() => { try { AppsFolder.Apps(); } catch { /* 枚举失败就只用 .lnk */ } });
-                var apps = LaunchpadAppsCached(force: true);
-                LaunchpadWindow.Prewarm(apps);
-                DiagnoseLaunchpadApps(apps);
-                // 启动台窗口也提前建好（不显示）：首次打开那 ~250ms 的"建 hwnd + 算显示器 + 建网格"
-                // 成本在这里先付掉，用户第一次点启动台时也能秒开。
-                _launchpad ??= new LaunchpadWindow(apps, LaunchFromLaunchpad);
-                _launchpad.PrewarmHandle();
+                var apps = await Task.Run(CollectLaunchpadApps);
+                if (_exiting || !IsLoaded) return;
+                _launchpadApps = apps;
+                _launchpadAppsAt = Environment.TickCount64;
+                LaunchpadWindow.Prewarm(apps.Take(16));
+                // 只预热轻量数据。首次打开时再创建全屏窗口，避免空闲时分配全屏渲染面。
+                if (_launchpad == null && !_exiting && _mouseX == null)
+                {
+                    var (x, y, w, h) = PrimaryMonitorRectPx();
+                    LaunchpadWindow.PrewarmBackdrop(x, y, w, h);
+                }
             }
             catch
             {
@@ -1786,6 +1792,7 @@ public partial class DockWindow : Window
         var backdropWarm = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
         backdropWarm.Tick += (_, _) =>
         {
+            PruneThumbCache();
             if (_launchpad is { IsVisible: true }) return;                      // 启动台盖着屏，抓到的是它自己
             if (_dragging || _dragArmed || _busyRestoring || _busyMinAnim) return;  // 动画中画面不是"桌面"
             // 光标在 Dock 上/附近也跳过：4K BitBlt 走的是 DWM 合成管线，和波浪的 vsync 渲染撞车
@@ -1815,6 +1822,9 @@ public partial class DockWindow : Window
         RunningApps.PruneVisibleRects();
         _ = RefreshRunningCore(instant: false);
     }
+
+    internal static bool ShouldDeferEmptyScan(bool switching,int count,bool haveWindows) =>
+        switching && count == 0 && haveWindows;
 
     private async Task RefreshRunningCore(bool instant)
     {
@@ -1869,6 +1879,18 @@ public partial class DockWindow : Window
                 StringComparer.OrdinalIgnoreCase);
 
             var nowMs = _clock.Elapsed.TotalMilliseconds;
+            var instantNow = instant || _desktopSwitchInstant || nowMs < _instantUntilMs;
+            // 空结果保护：切桌面那一轮如果枚举出 0 个窗口、而 Dock 上还有动态图标，说明"还没结算完"
+            // （DWM 尚未解除新桌面窗口的遮蔽）。这时提交会把 Dock 清空，然后得等下一轮才补回来 ——
+            // 实测就是这样"第一次快、后面变空又变慢"。宁可这次不提交，等 uncloak 事件带来的下一次刷新。
+            if (ShouldDeferEmptyScan(instantNow, windows.Count, _entries.Any(e => e.Dynamic || e.Windows.Count != 0)))
+            {
+                _desktopScanWasEmpty = true;
+                RunLog.AppendFly($"dock: 切桌面枚举为空（遮蔽未解除 / 被桌面过滤 {RunningApps.LastDesktopSkipped} 个），跳过这次提交");
+                return;
+            }
+
+            if (_dragging || _dragArmed) { if (instantNow) _desktopSweep = true; return; }
             var runningChanged = false;
             foreach (var e in _entries)
             {
@@ -1921,7 +1943,6 @@ public partial class DockWindow : Window
             if (!VirtualDesktop.SelfOnCurrentDesktop()) _desktopSweep = true;
             // 切桌面后的 800ms 窗口期里，连"补扫"也按一次性替换处理：
             // 否则补扫发现的新图标会走淡入，观感就是"切回来时图标重新加载"。
-            var instantNow = instant || _desktopSwitchInstant || nowMs < _instantUntilMs;
             var sweep = _desktopSweep || instantNow;
             _desktopSweep = false;
             var removed = _entries
@@ -1929,16 +1950,6 @@ public partial class DockWindow : Window
                             !_collapsing.Contains(x) &&      // 收拢动画自己会收尾：这里再删会让它瞬间弹走
                             !x.Running && (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
                 .ToList();
-
-            // 空结果保护：切桌面那一轮如果枚举出 0 个窗口、而 Dock 上还有动态图标，说明"还没结算完"
-            // （DWM 尚未解除新桌面窗口的遮蔽）。这时提交会把 Dock 清空，然后得等下一轮才补回来 ——
-            // 实测就是这样"第一次快、后面变空又变慢"。宁可这次不提交，等 uncloak 事件带来的下一次刷新。
-            if (instantNow && windows.Count == 0 && _entries.Any(e => e.Dynamic))
-            {
-                _desktopScanWasEmpty = true;
-                RunLog.AppendFly($"dock: 切桌面枚举为空（遮蔽未解除 / 被桌面过滤 {RunningApps.LastDesktopSkipped} 个），跳过这次提交");
-                return;
-            }
 
             // 运行小点跟着 Running 状态走：场景快照里带 Running 字段，交给 PublishScene 发布
             // （渲染线程按场景画点，这边不用逐个改可视性）。
@@ -2038,7 +2049,7 @@ public partial class DockWindow : Window
         _stageProc = (_, _, hwnd, idObject, idChild, _, _) =>
         {
             if (hwnd == IntPtr.Zero || idObject != 0 || idChild != 0) return;
-            Dispatcher.BeginInvoke(new Action(() => _stage?.OnForeground(hwnd)));
+            Dispatcher.BeginInvoke(new Action(() => { RememberForeground(hwnd); _stage?.OnForeground(hwnd); }));
         };
         _stageHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
             IntPtr.Zero, _stageProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
@@ -2846,7 +2857,13 @@ public partial class DockWindow : Window
     /// </summary>
     private async void RecycleDroppedFiles(string[] files)
     {
-        var outcome = await Task.Run(() => RecycleBin.MoveToRecycleBin(files, _hwnd));
+        RecycleBin.Outcome outcome;
+        try { outcome = await Task.Run(() => RecycleBin.MoveToRecycleBin(files, _hwnd)); }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("trash: operation failed " + ex.Message);
+            outcome = new RecycleBin.Outcome { Message = "回收结果未知，请核对源位置和回收站。" };
+        }
         RunLog.AppendFly($"trash: drop count={files.Length} :: {outcome}");
         PlayTrashDrop(outcome.Ok);
         SetTrashOpen(false);
@@ -2857,8 +2874,8 @@ public partial class DockWindow : Window
             NotificationBanner.Show(new BannerSpec
             {
                 App = "废纸篓",
-                Title = $"{first} 已移到回收站",
-                Body = "右键废纸篓可以打开回收站还原",
+                Title = $"{first} 已从原位置移走",
+                Body = outcome.Message,
                 Meta = "刚刚",
                 Icon = TrashIconImage(38),
                 OnClick = RecycleBin.Open,
@@ -2870,9 +2887,9 @@ public partial class DockWindow : Window
         NotificationBanner.Show(new BannerSpec
         {
             App = "废纸篓",
-            Title = "没能移到回收站",
+            Title = "请检查回收结果",
             Body = outcome.Message,
-            Meta = "未删除",
+            Meta = outcome.Refused ? "已取消" : "需核对",
             Warn = true,
             OnClick = RecycleBin.Open,
         });
@@ -3245,12 +3262,10 @@ public partial class DockWindow : Window
             //     拖拽只靠 PreviewMouseLeftButtonUp 结束。鼠标捕获一旦被系统抢走（切窗口、弹窗、
             //     UAC、右键菜单、截图工具…），OnMouseUp 永远收不到，_dragging 就一直是 true，
             //     渲染层也停在"拖拽中"。这里每 400ms 用**真实按键状态**核对：
-            //     左键早就松开了却还在拖 → 当作松手处理（按当前落点归位，不移除）。
-            if (_dragging && !IsLeftButtonPhysicallyDown())
+            if ((_dragging || _dragArmed) && !IsLeftButtonPhysicallyDown())
             {
                 _waveWatchdogFixes++;
-                RunLog.AppendFly($"drag: watchdog force-finish (capture lost) entry={_dragEntry?.Name} from={_dragFromIndex} to={_dragToIndex}");
-                FinishDrag();
+                CancelDrag();
                 return;
             }
 
@@ -3389,6 +3404,11 @@ public partial class DockWindow : Window
         _hoverPin = null;    // 光标回到 Dock 上：放大重新跟随真实光标
         gpu?.SetPin(null);
 
+        if (_dragArmed && e.LeftButton != MouseButtonState.Pressed)
+        {
+            CancelDrag();
+            return;
+        }
         if (_dragArmed && !_dragging)
         {
             if (Math.Abs(p.X - _dragStartP.X) > DragStartDip || Math.Abs(p.Y - _dragStartP.Y) > DragStartDip)
@@ -3396,7 +3416,7 @@ public partial class DockWindow : Window
                 _dragging = true;
                 // 捕获鼠标：拖出区在窗口上方外面，不捕获的话鼠标一离开 Dock 窗口就收不到
                 // MouseMove/ButtonUp，松手既不会移除也不会重排（拖出失效的根因）。
-                CaptureMouse();
+                if (!CaptureMouse()) { CancelDrag(); return; }
                 // 拖拽时停掉启动弹跳（弹跳的上浮会和拖拽的上浮冲突）
                 if (_dragEntry != null) StopLaunchBounce(_dragEntry);
                 // 拖拽期间冻结波浪和气泡：渲染线程里 dragActive 会压住波浪，这边清 UI 状态即可
@@ -3996,7 +4016,6 @@ public partial class DockWindow : Window
 
     private void PruneThumbCache()
     {
-        if (_previewThumbCache.Count <= 32) return;
         var now = _clock.Elapsed.TotalSeconds;
         foreach (var key in _previewThumbCache.Where(kv => now - kv.Value.At > PreviewThumbTtl)
                      .Select(kv => kv.Key).ToList())
@@ -4240,6 +4259,16 @@ public partial class DockWindow : Window
     /// <summary>
     /// 拖拽松手：在 Dock 内 → 重排（并固定），动画归位；在拖出区 → 缩小淡出后移除。
     /// </summary>
+    private void CancelDrag()
+    {
+        _dragArmed = _dragging = _dragOut = false;
+        _dragEntry = null;
+        _dragVisual = null;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        _gpu?.UpdateDrag(false, 0, false, -1);
+        LayoutVisuals();
+    }
+
     private void FinishDrag()
     {
         // 防重入：ReleaseMouseCapture() 会同步触发 LostMouseCapture，那边也会调 FinishDrag。
@@ -4262,7 +4291,8 @@ public partial class DockWindow : Window
     {
         var entry = _dragEntry;
         var visual = _dragVisual;
-        var from = _dragFromIndex;
+        var from = entry == null ? -1 : _entries.IndexOf(entry);
+        if (from < 0) { CancelDrag(); return; }
         var to = _dragToIndex;
         var outZone = _dragOut;
         var dropX = _dragX;
@@ -4365,12 +4395,17 @@ public partial class DockWindow : Window
                 {
                     Path = e.LaunchTarget ?? e.ExePath ?? "",
                     Name = e.Name,
-                    Exe = e.ExePath,
+                    Exe = e.LauncherExe ?? e.ExePath,
                     Args = e.LaunchArgs,             // python 脚本应用：没有它启动的就只是光秃秃的解释器
                     WorkDir = e.WorkDir
                 }).ToList()
             };
-            cfg.Save();
+            if (!cfg.Save())
+            {
+                NotificationBanner.Show(new BannerSpec { App = "Dock", Title = "固定项保存失败",
+                    Body = "本次调整可能在重启后丢失，请检查配置文件是否可写。", Warn = true });
+                return;
+            }
             RunLog.AppendFly($"config: saved {cfg.Pinned.Count} pinned");
         }
         catch (Exception ex)
@@ -4454,6 +4489,12 @@ public partial class DockWindow : Window
 
         if (entry.IsLaunchpad)
         {
+            var focus = new MenuItem { Header = "聚焦搜索" };
+            focus.Click += (_,_) => ShowSpotlight();
+            menu.Items.Add(focus);
+            var scenes = new MenuItem { Header = "工作场景" };
+            scenes.Click += (_,_) => WorkScenes.ShowManager();
+            menu.Items.Add(scenes);
             var openLp = new MenuItem { Header = "打开启动台" };
             openLp.Click += (_, _) => ToggleLaunchpad();
             menu.Items.Add(openLp);
@@ -4569,7 +4610,7 @@ public partial class DockWindow : Window
         var hit = HitIndex(p.X);
         var insert = hit >= 0 ? hit + 1 : _entries.Count;
         var added = 0;
-        foreach (var f in files.Take(8))
+        foreach (var f in files)
         {
             var ext = Path.GetExtension(f).ToLowerInvariant();
             if (ext != ".lnk" && ext != ".exe") continue;
@@ -4577,6 +4618,9 @@ public partial class DockWindow : Window
             if (string.IsNullOrEmpty(exe)) continue;
             // 快捷方式指向 Python 解释器（目标 pythonw.exe、参数里带脚本）：按它启动的脚本认，
             // 和"固定运行中的应用"是同一套身份，运行起来的窗口才对得上这个图标。普通快捷方式不进这个分支。
+            var originalExe = exe;
+            exe = Shortcuts.WindowIdentity(exe);
+            var launcher = originalExe != exe ? originalExe : null;
             var shortcutScript = RunningApps.IsScriptHost(exe) ? Shortcuts.ScriptOfShortcut(f) : null;
             if (shortcutScript != null)
             {
@@ -4587,10 +4631,17 @@ public partial class DockWindow : Window
             {
                 // 已在 Dock：拖入只是把它移到插入点
                 var existing = _entries.First(x => string.Equals(x.ExePath, exe, StringComparison.OrdinalIgnoreCase));
+                if (_entries.IndexOf(existing) < insert) insert--;
                 _entries.Remove(existing);
                 insert = Math.Clamp(insert, 0, _entries.Count);
                 _entries.Insert(insert, existing);
                 insert++;
+                if (launcher != null) existing.LauncherExe = launcher;
+                if ((ext == ".lnk" || launcher != null) && string.IsNullOrEmpty(existing.LaunchArgs))
+                {
+                    existing.LaunchTarget = Shortcuts.PreserveLink(f);
+                    existing.HostExe = shortcutScript?.Exe;
+                }
                 existing.Pinned = true;
                 existing.Dynamic = false;
                 continue;
@@ -4600,7 +4651,8 @@ public partial class DockWindow : Window
             {
                 Name = name,
                 ExePath = exe,
-                LaunchTarget = f,
+                LauncherExe = launcher,
+                LaunchTarget = Shortcuts.PreserveLink(f),
                 HostExe = shortcutScript?.Exe,
                 Icon = Shortcuts.IconForPath(exe),
                 Pinned = true,
@@ -4618,6 +4670,7 @@ public partial class DockWindow : Window
             return;
         }
 
+        EnsureTrashLast();
         SavePinned();
         RebuildVisuals();
         LayoutVisuals();
@@ -4899,7 +4952,7 @@ public partial class DockWindow : Window
         {
             if (_pendingActivate != null)
             {
-                RunLog.AppendFly($"click: drop (already queued) {entry.Name}");
+                _pendingActivate = entry; // 连点时以最后一次选择为准
                 return;
             }
             _pendingActivate = entry;
@@ -4909,22 +4962,15 @@ public partial class DockWindow : Window
             return;
         }
 
-        // 多窗口应用：优先把"被最小化"的那个窗口捞回来（以前要求全部最小化才走还原，
-        // 一个可见 + 一个最小化时，被最小化的窗口从 Dock 再也点不出来）。
-        var minimized = entry.Windows.FirstOrDefault(w => w.Minimized);
-        if (minimized != null)
+        var best = ResolveClick(entry, out var holdLaunch);
+        if (best != null)
         {
-            AnimateRestore(entry, minimized);
+            if (Native.IsIconic(best.Hwnd)) AnimateRestore(entry,best);
+            else if (Native.GetForegroundWindow()!=best.Hwnd) RunningApps.Activate(best.Hwnd);
             return;
         }
 
-        var visible = entry.Windows.FirstOrDefault(w => !w.Minimized);
-        if (visible != null)
-        {
-            RunningApps.Activate(visible.Hwnd);
-            return;
-        }
-
+        if (holdLaunch) return;
         if (!string.IsNullOrEmpty(entry.LaunchTarget))
         {
             // python 脚本应用：启动的是"解释器 + 脚本参数"，不走下面的 MSIX 判定
@@ -4965,6 +5011,8 @@ public partial class DockWindow : Window
                 // 以前只写 Debug 输出，fly.log 里看不到：提权程序（任务管理器）被 UAC 拒绝（1223）、
                 // 路径失效这类失败，用户看到的就是"点了没反应"，却没有任何线索。
                 var code = (ex as System.ComponentModel.Win32Exception)?.NativeErrorCode;
+                NotificationBanner.Show(new BannerSpec { App = "Dock", Title = $"无法打开 {entry.Name}",
+                    Body = "请检查快捷方式、程序路径或访问权限。", Warn = true });
                 RunLog.AppendFly($"dock: launch FAILED {entry.Name} target={entry.LaunchTarget} " +
                                  $"err={code?.ToString() ?? ex.GetType().Name} {ex.Message}");
             }
@@ -5065,6 +5113,7 @@ public partial class DockWindow : Window
     /// </summary>
     private bool LaunchFromLaunchpad(string name, string? exe, string path)
     {
+        if (exe != null) exe = Shortcuts.WindowIdentity(exe);
         // 1) UWP/MSIX 应用没有 exe，只有 AUMID：Process.Start 起不来，必须走 Shell 激活。
         if (AppsFolder.IsAumidPath(path) && AppsFolder.Activate(AppsFolder.AumidOf(path)))
         {
@@ -5456,7 +5505,7 @@ public partial class DockWindow : Window
                 RunLog.AppendFly($"click: queue timeout {queued.Name} (still busy) -> system activate");
                 _pendingActivate = null;
                 _restoreQueueBusy = false;
-                var win = queued.Windows.FirstOrDefault(w => w.Minimized) ?? queued.Windows.FirstOrDefault();
+                var win = ResolveClick(queued, out _);
                 if (win != null) RunningApps.Activate(win.Hwnd);
                 return;
             }
@@ -6226,7 +6275,7 @@ public partial class DockWindow : Window
         var idx = _visuals.IndexOf(v);
         var off = gpu?.State.Offsets;
         var scl = gpu?.State.Scales;
-        if (gpu == null || idx < 0 || idx >= off.Length || idx >= scl.Length) return null;
+        if (off == null || scl == null || idx < 0 || idx >= off.Length || idx >= scl.Length) return null;
         var cx = (Left + v.BaseCenter + off[idx] / dpi) * dpi;
         var size = _iconSize * scl[idx] * dpi;
         // 渲染层的公式（DCompDockLayer 波浪循环）：iconBottom = BarTop + (BarHeight - IconSize)/2 + IconSize
@@ -6623,7 +6672,7 @@ public partial class DockWindow : Window
         if (rect == null) return;
         var r = rect.Value;
 
-        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        var dpi = Math.Max(96u, GetDpiForWindow(root)) / 96d;
         var capH = Math.Min(40 * dpi, Math.Max(24 * dpi, r.Height * 0.06));
         if (y < r.Top || y > r.Top + capH) return;           // 只在标题条高度内
         if (x < r.Right - 420 * dpi) return;                 // 只在右侧按钮区
@@ -7106,7 +7155,7 @@ public partial class DockWindow : Window
     {
         // 注意：这里跑在钩子线程上。忙碌（替身层被最小化/还原动画占用）时不拦：放行给系统走默认行为。
         // 拦下却播不了动画 → 点击被吃掉、窗口没反应。
-        if (nCode == 0 && !_busyRestoring && !_animLayerBusy)
+        if (nCode == 0 && ((!_busyRestoring && !_animLayerBusy) || (uint)wParam == Native.WM_LBUTTONUP))
         {
             var msg = (uint)wParam;
             if (msg == Native.WM_MOUSEMOVE)
@@ -7155,7 +7204,7 @@ public partial class DockWindow : Window
     /// <summary>UI 线程上执行：这次左键按下/抬起要不要拦（原来 OnLowLevelMouse 里的判断，逻辑不变）。</summary>
     private bool DecideSwallow(uint msg, Native.MSLLHOOKSTRUCT data)
     {
-        if (_busyRestoring || _animLayerBusy) return false;
+        if ((_busyRestoring || _animLayerBusy) && msg != Native.WM_LBUTTONUP) return false;
         var injected = (data.flags & Native.LLMHF_INJECTED) != 0;
         // 只拦真实鼠标；自检模式的合成事件（SendInput）显式放行
         if (injected && !AllowInjectedForTest) return false;
@@ -7167,8 +7216,12 @@ public partial class DockWindow : Window
     /// <summary>自检模式放行 SendInput 合成点击（LLMHF_INJECTED），供 --test-minimize 走拦截路径。</summary>
     internal static bool AllowInjectedForTest;
 
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
     private bool OnLlButtonDown(int x, int y)
     {
+        _pendingMinClick = null;
         // 快速命中检查（钩子里必须极快返回）：从点下位置拿根窗口，向它发 WM_NCHITTEST
         var hwnd = Native.WindowFromPoint(new Native.POINT { X = x, Y = y });
         var root = hwnd == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hwnd, Native.GA_ROOT);
@@ -7201,20 +7254,10 @@ public partial class DockWindow : Window
         if (AllowInjectedForTest)
             RunLog.AppendFly($"minhook: lldown probe root={root} ht={ht} at={x},{y}");
         var isMinButton = ht == Native.HTMINBUTTON;   // 最大化按钮(HTMAXBUTTON)不拦：交回系统动画
-        var customCaption = false;
         if (!isMinButton && (ht == Native.HTCLIENT || ht == Native.HTCAPTION))
         {
-            // 自绘标题栏（Electron/Qt/自绘 WPF）整块返回 HTCLIENT，永远等不到 HTMINBUTTON，
-            // 于是这些应用的最小化一律漏给系统（日志里 ZCode 10 次最小化 0 次拦截）。
-            // 6683305 原版做法：只认"从右往左第 3 个按钮槽"这一小块几何，命中才吞点击；
-            // 没命中一律放行 + 认领，让 0x16 证明这次点击是不是最小化。不记按钮位置。
-            customCaption = HitCustomCaptionMinButton(root, x, y, out var zone);
-            isMinButton = customCaption;
-            if (!isMinButton && zone)
-            {
-                // 落在"最小化按钮可能的位置"却判定不成：必须留痕，否则这类漏拦永远是静默的
-                RunLog.AppendFly($"minhook: miss hwnd={root} ht={ht} at={x},{y} (caption-right zone, not min-button slot)");
-            }
+            // 自绘标题栏没有可靠按钮边界。放行原始点击，等最小化事件确认后再播动画。
+            if (CoversWholeMonitor(root, RunningApps.VisibleRectPx(root) ?? Rect.Empty)) return false;
         }
         else if (!isMinButton)
         {
@@ -7268,38 +7311,8 @@ public partial class DockWindow : Window
         var screenShot = Native.GetForegroundWindow() == root;
         _pendingMinClick = (root, x, y, Task.Run(() => RunningApps.CaptureWindow(root, screenShot)),
             (long)_clock.Elapsed.TotalMilliseconds);
-        // 日志别再把 ht=9（最大化/还原）写成 "HTMINBUTTON"：排查时会被误导。
-        var downKind = customCaption ? "custom-min-button"
-            : ht == Native.HTMINBUTTON ? "HTMINBUTTON" : $"ht={ht}";
-        RunLog.AppendFly($"minhook: down on {downKind} " +
-                         $"hwnd={root} ht={ht} at={x},{y} foreground={screenShot}");
+        RunLog.AppendFly($"minhook: down on HTMINBUTTON hwnd={root} at={x},{y} foreground={screenShot}");
         return true;
-    }
-
-    /// <summary>
-    /// 自绘标题栏的最小化按钮判定（HTMINBUTTON 拿不到时用）。
-    /// 约定：窗口顶部一条 caption 高度内，从右往左第 3 个按钮槽 = 最小化（最右是关闭、中间是最大化，
-    /// Windows/Electron/Qt 都是这个顺序）。宽度按 DIP*DPI 折算，所以 175% 下也是同一个相对位置。
-    /// 只认这一窄条，避免把标题栏拖拽区、下方标签栏的点击误判成最小化。
-    /// </summary>
-    private bool HitCustomCaptionMinButton(IntPtr root, int x, int y, out bool inCaptionZone)
-    {
-        inCaptionZone = false;
-        if (!TryCustomCaptionRects(root, out var zone, out var minSlot)) return false;
-        inCaptionZone = zone.Contains(new Point(x, y));
-        if (!inCaptionZone) return false;
-
-        // 关键：只有"没有标准窗口按钮"的窗口才用几何猜测。
-        // 标准标题栏在关闭按钮槽会返回 HTCLOSE；这类窗口点标题栏空白处是 HTCAPTION，
-        // 若也套几何判定，用户拖标题栏/点标题栏时窗口会被误最小化
-        // （实测：记事本标题栏 (1818,199) 被误判成最小化按钮，窗口被吃掉）。
-        var closeX = (int)(zone.Right - zone.Width / 6);      // 右起第 1 槽中心
-        var closeY = (int)(zone.Top + zone.Height / 2);
-        var probe = Native.SendMessageTimeoutW(root, Native.WM_NCHITTEST, IntPtr.Zero,
-            Native.MakeLParam(closeX, closeY), Native.SMTO_ABORTIFHUNG, 60, out var closeHit);
-        if (probe != IntPtr.Zero && (int)closeHit == Native.HTCLOSE) return false;
-
-        return minSlot.Contains(new Point(x, y));
     }
 
     /// <summary>自绘标题栏右上角按钮区的几何：zone=三个按钮槽，minSlot=最小化那一个。</summary>
@@ -7314,7 +7327,7 @@ public partial class DockWindow : Window
         // 真全屏 / 无边全屏窗口没有标题栏按钮：把整块显示器都盖住的窗口不能套"右上角三个按钮槽"的几何猜测，
         // 否则用户在全屏应用右上角点一下就被钩子吞掉、窗口还被最小化（12-09 21:09:22 实测 Mini-Code）。
         if (CoversWholeMonitor(root, r)) return false;
-        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        var dpi = Math.Max(96u, GetDpiForWindow(root)) / 96d;
         var capH = Math.Min(40 * dpi, Math.Max(24 * dpi, r.Height * 0.06));   // 标题条高度上限
         if (capH > r.Height) capH = r.Height;
         var bw = 46 * dpi;                                                   // 单个窗口按钮宽度（Win11 惯例）
@@ -7381,21 +7394,20 @@ public partial class DockWindow : Window
         var min = _pendingMinClick;
         if (min == null) return false;
 
-        // 残留的按下记录（比如这次 up 因为动画正忙被跳过）不能再触发最小化，否则会误最小化别的窗口
-        if (_clock.Elapsed.TotalMilliseconds - min.Value.At > 1200)
-        {
-            _pendingMinClick = null;
-            RunLog.AppendFly($"minhook: drop stale pending minimize hwnd={min.Value.Hwnd}");
-            return false;
-        }
-
-        // up 和 down 要在同一个按钮上（约 20px 内），否则当普通点击放行
-        if (Math.Abs(x - min.Value.DownX) > 20 || Math.Abs(y - min.Value.DownY) > 20)
-        {
-            _pendingMinClick = null;
-            return false;
-        }
         _pendingMinClick = null;
+        // 以实际按钮为准。长按不超时，拖出按钮取消，已拦截的按下必须配对处理抬起。
+        var under = Native.WindowFromPoint(new Native.POINT { X = x, Y = y });
+        var target = min.Value.Hwnd;
+        if (under == IntPtr.Zero || Native.GetAncestor(under, Native.GA_ROOT) != target ||
+            Native.IsIconic(target)) return true;
+        if (Native.SendMessageTimeoutW(target, Native.WM_NCHITTEST, IntPtr.Zero, Native.MakeLParam(x, y),
+                Native.SMTO_ABORTIFHUNG, 80, out var hit) == IntPtr.Zero || (int)hit != Native.HTMINBUTTON)
+            return true;
+        if (_busyRestoring || _animLayerBusy || _busyMinAnim)
+        {
+            Native.MinimizeWindow(target);
+            return true;
+        }
 
         // 拦截成立：up 也吞掉，后面自己补动作
         RunLog.AppendFly($"minhook: intercept minimize hwnd={min.Value.Hwnd}");
@@ -7552,32 +7564,19 @@ public partial class DockWindow : Window
 
     private void UpdateTaskbarMenuText()
     {
-        TaskbarMenuItem.Header = Taskbar.IsVisible() ? "隐藏任务栏" : "显示任务栏";
+        TaskbarMenuItem.Header = TaskbarVisible ? "隐藏任务栏" : "显示任务栏";
     }
 
     private void OnToggleTaskbar(object sender, RoutedEventArgs e)
     {
-        var visible = Taskbar.IsVisible();
-        Taskbar.SetVisible(!visible);
-        if (visible)
-        {
-            // 显示任务栏：把底部空间还给任务栏，最大化窗口按系统工作区排
-            UnregisterAppBar();
-        }
-        else
-        {
-            // 再次隐藏任务栏：重新把 Dock 条高度从工作区扣掉
-            RegisterAppBar();
-        }
+        ToggleDockTaskbarMode();
         UpdateTaskbarMenuText();
     }
 
     /// <summary>顶栏「任务栏」开关调用：和右键菜单「显示/隐藏任务栏」同一条路径。返回切换后任务栏是否可见。</summary>
     internal bool ToggleTaskbarFromMenuBar()
     {
-        if (_exiting || _sliding) return Taskbar.IsVisible();
-        OnToggleTaskbar(this, null!);
-        return Taskbar.IsVisible();
+        return ToggleDockTaskbarMode();
     }
 
     private void OnMenuOpened(object sender, RoutedEventArgs e)

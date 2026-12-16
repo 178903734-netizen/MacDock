@@ -313,6 +313,9 @@ public partial class SettingsWindow : Window
             MagMid.IsChecked = s.Magnify > 0.05 && s.Magnify < 0.9;
             MagFull.IsChecked = s.Magnify >= 0.9;
 
+            SlimBarSwitch.IsChecked = s.SlimBar;
+            DesktopKeysSwitch.IsChecked = s.DesktopKeys;
+            LiveIslandSwitch.IsChecked = s.LiveIsland;
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
 
@@ -552,6 +555,17 @@ public partial class SettingsWindow : Window
         RefreshImagePreview();
         Touch(true);
         StatusText.Text = "已清除自定义背景，回到深色";
+    }
+
+    private void OnDesktopFeature(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var cfg = AppSettings.Current;
+        cfg.SlimBar = SlimBarSwitch.IsChecked == true;
+        cfg.LiveIsland = LiveIslandSwitch.IsChecked == true;
+        cfg.DesktopKeys = DesktopKeysSwitch.IsChecked == true;
+        cfg.Apply();
+        StatusText.Text = DockWindow.Current?.ShortcutHint ?? "";
     }
 
     private void OnAutoStartClick(object sender, RoutedEventArgs e)

@@ -57,25 +57,13 @@ internal static class ScreenRecorderBridge
 
     static async Task AcceptLoopAsync()
     {
-        // 同一个管道名只能有一个服务端：第二个 MacDock 进程（手动又开了一次 / 更新器拉起）
-        // 硬抢会一直抛「所有的管道范例都在使用中」，日志刷屏还会让第一个进程的管道没人收。
-        // 用命名互斥体排队：拿不到就老实等着，别每 300ms 撞一次。
-        using var only = new Mutex(false, "MacDock.ScreenRecorderBridge.Server");
+        // 主实例持有进程锁。异步等待可切换线程，不能跨 await 持有线程互斥量。
         var lastBusyLog = DateTime.MinValue;
+        var delay = 300;
         while (true)
         {
-            try
-            {
-                if (!only.WaitOne(TimeSpan.FromSeconds(1)))
-                {
-                    await Task.Delay(500).ConfigureAwait(false); // 另一个进程在服务，本进程只待命
-                    continue;
-                }
-            }
-            catch (AbandonedMutexException) { /* 上一个进程崩了：互斥体归我 */ }
-
             NamedPipeServerStream? server = null;
-            var held = true;
+
             try
             {
                 server = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
@@ -85,6 +73,7 @@ internal static class ScreenRecorderBridge
                 var writer = new StreamWriter(server, new UTF8Encoding(false)) { AutoFlush = true };
                 lock (Sync) { _writer = writer; }
                 _connected = true;
+                delay = 300;
                 RunLog.AppendFly("bridge: 录屏软件已连上");
                 Changed?.Invoke();
 
@@ -92,6 +81,7 @@ internal static class ScreenRecorderBridge
             }
             catch (Exception ex)
             {
+                delay = Math.Min(15000, delay * 2);
                 // 同一类异常最多 15 秒记一条：管道忙/busy 是瞬态，刷屏只会把 fly.log 冲掉
                 if (DateTime.UtcNow - lastBusyLog > TimeSpan.FromSeconds(15))
                 {
@@ -112,11 +102,7 @@ internal static class ScreenRecorderBridge
                     RunLog.AppendFly("bridge: 录屏软件断开，顶栏红点收起");
                     Changed?.Invoke();
                 }
-                if (held)
-                {
-                    try { only.ReleaseMutex(); } catch { /* 不属于本线程 */ }
-                }
-                await Task.Delay(300).ConfigureAwait(false); // 对端秒退时别空转
+                await Task.Delay(delay).ConfigureAwait(false);
             }
         }
     }
@@ -185,17 +171,20 @@ internal static class ScreenRecorderBridge
         StreamWriter? writer;
         lock (Sync) writer = _writer;
         if (writer == null) return;
-        try
+        if (Interlocked.Exchange(ref _stopSending, 1) != 0) return;
+        _ = Task.Run(async () =>
         {
-            writer.WriteLine("{\"type\":\"stop\"}");
-            writer.Flush();
-            RunLog.AppendFly("bridge: 顶栏点了红点，已发 stop");
-        }
-        catch (Exception ex)
-        {
-            RunLog.AppendFly("bridge: 发 stop 失败 " + ex.Message);
-        }
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await writer.BaseStream.WriteAsync("{\"type\":\"stop\"}\n"u8.ToArray(), cts.Token).ConfigureAwait(false);
+                RunLog.AppendFly("bridge: stop sent");
+            }
+            catch (Exception ex) { RunLog.AppendFly("bridge: stop failed " + ex.Message); }
+            finally { Interlocked.Exchange(ref _stopSending, 0); }
+        });
     }
+    static int _stopSending;
 }
 
 /// <summary>录屏软件上报的一条状态。</summary>

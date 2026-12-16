@@ -40,8 +40,9 @@ internal sealed class StageManager : IDisposable
         public int TexKey;              // 0 = 还没有快照纹理（抓不到图的窗口不接管）
         public int StackQuadId;         // 卡片列里那张代理的 id（稳定）
         public int AboveQuadId;         // 过渡层里那张代理的 id（稳定）
-        public bool InStack;            // true = 在左侧卡片列里（真窗口已被挪到屏幕外或用户最小化）
-        public bool Parked;             // true = 被我们挪到了屏幕外面
+        public volatile bool InStack;            // true = 在左侧卡片列里（真窗口已被挪到屏幕外或用户最小化）
+        public int Parking;
+        public volatile bool Parked;             // true = 被我们挪到了屏幕外面
         public bool MovedByUs;
         /// <summary>刚出现的窗口（Dock 打开应用 / 新开窗口）：直接落到舞台矩形，不走"挪走再还原"。</summary>
         public bool Fresh;
@@ -124,7 +125,7 @@ internal sealed class StageManager : IDisposable
     /// <summary>AdoptWindow 记下的"还原动画出发点"（按 hwnd 记账，DiscoverAsync 建 Win 时取走）。</summary>
     private readonly Dictionary<IntPtr, WRect> _adoptFrom = new();
     /// <summary>搬不动（UIPI 丢弃 / 窗口不接受移动）的窗口只记一次日志，别每次交接都刷。</summary>
-    private readonly HashSet<IntPtr> _parkFailLogged = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, byte> _parkFailLogged = new();
 
     // ---------------- 提权让位（12-11d）----------------
     //
@@ -1142,7 +1143,7 @@ internal sealed class StageManager : IDisposable
             // 4) 有窗口：一次性成型（前台组直接落在舞台矩形，其余进卡片列），不演交接动画
             if (fresh is { Count: > 0 }) await ApplyDesktopLayoutInstantAsync(fresh);
             else PushScene(null);
-            _layer.Show(true, false);
+            _layer?.Show(true, false);
             RunLog.AppendFly($"stage: desktop switched (legacy) -> refreshed groups={_groups.Count} wins={_wins.Count}");
         }
         catch (Exception ex)
@@ -3094,33 +3095,10 @@ internal sealed class StageManager : IDisposable
                 toPark.AddRange(toStage.Where(w => w.TexKey != 0 && !w.Fresh && !w.Parked && !Native.IsIconic(w.Hwnd)));
             if (toPark.Count > 0)
             {
-                var parkTask = Task.Run(() => Parallel.ForEach(toPark, new ParallelOptions { MaxDegreeOfParallelism = 4 }, w =>
-                {
-                    try { Park(w); }
-                    catch { /* 单个窗口挪动失败不影响其它 */ }
-                }));
-                // 12-09：一扇无响应窗口的 SetWindowPos 能卡住 800ms+（实测 park=832ms），整次交接都在等它、
-                // 画面完全静止。超过预算就放它留在原地，收尾后再补停一次 —— 它被代理盖着，这几百毫秒看不出来。
-                if (await Task.WhenAny(parkTask, Task.Delay(ParkWaitMs)) != parkTask)
-                {
-                    var stragglers = toPark.Where(w => !w.Parked).ToList();
-                    RunLog.AppendFly($"stage: park timeout {ParkWaitMs}ms, retry {stragglers.Count} later");
-                    var retryEpoch = epoch;
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await Task.Delay(ParkRetryDelayMs);
-                            foreach (var w in stragglers)
-                            {
-                                // 这段时间里它可能又被切回舞台了：只停仍然属于卡片列的
-                                if (retryEpoch != _epoch || !w.InStack || w.Parked) continue;
-                                try { Park(w); } catch { /* 补停失败：下次切换还会再试 */ }
-                            }
-                        }
-                        catch { /* 补停是尽力而为 */ }
-                    });
-                }
+                var jobs = toPark.Select(w => HandleParkAsync(w, epoch)).ToArray();
+                var parked = Task.WhenAll(jobs);
+                if (await Task.WhenAny(parked, Task.Delay(ParkWaitMs)) != parked)
+                    RunLog.AppendFly($"stage: deferred parking {jobs.Count(t => !t.IsCompleted)}");
             }
             if (epoch != _epoch) return;
             tPark = _clock.ElapsedMilliseconds - _switchAt - tMark;
@@ -3222,6 +3200,7 @@ internal sealed class StageManager : IDisposable
             // 90~150ms 的淡出只演了不到一帧就被整层撤掉 —— 用户看到的就是"啪一下换成真窗口"。
             var swFade = Stopwatch.StartNew();
             await WaitAboveIdleAsync(layer, 220);
+            if (epoch != _epoch || layer != _layer) return;
             tFade = swFade.ElapsedMilliseconds;
 
             //    8b) 过渡层清空并收起（同一份 Back 参数：卡片列还在沉位，别把它的排队目标顶掉）
@@ -3297,7 +3276,10 @@ internal sealed class StageManager : IDisposable
             if (layer.AboveSettled(loose)) return;
             await Task.Delay(8);
         }
-        RunLog.AppendFly($"stage: above-idle timeout after {sw.ElapsedMilliseconds}ms loose={loose}");
+        // Recheck after a late dispatcher tick. A submitted frame can settle during the final delay.
+        if (layer.AboveSettled(loose)) return;
+        if (!loose && layer.AboveSettled(true)) return;
+        RunLog.AppendFly($"stage: finish transition with steady scene after {sw.ElapsedMilliseconds}ms loose={loose}");
     }
 
     /// <summary>等入场代理（卡片列→舞台）到位：渲染线程在最后一张 NeedEnter 代理收敛时回调一次。</summary>
@@ -3604,7 +3586,44 @@ internal sealed class StageManager : IDisposable
     /// macOS 台前调度就是这么做的：窗口还"活着"，只是不在视野里 ——
     /// 切回来时不用还原，也就不会有系统的还原动画和"还原后内容错乱"那 1 秒。
     /// </summary>
+    // Never launch a second move while an unresponsive window is still processing the first.
+    private async Task HandleParkAsync(Win w, int epoch)
+    {
+        Native.GetWindowThreadProcessId(w.Hwnd, out var pid);
+        bool Current() => epoch == _epoch && _enabled && !_suspended &&
+            _wins.TryGetValue(w.Hwnd, out var current) && current == w &&
+            Native.GetWindowThreadProcessId(w.Hwnd, out var owner) != 0 && owner == pid;
+        try
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (!Current() || w.Parked || (attempt > 0 && !w.InStack)) return;
+                var stack = w.InStack;
+                await Task.Run(() =>
+                {
+                    if (Native.SendMessageTimeoutW(w.Hwnd, 0, IntPtr.Zero, IntPtr.Zero,
+                        Native.SMTO_ABORTIFHUNG, 80, out _) == IntPtr.Zero) return;
+                    if (epoch == _epoch && stack == w.InStack && _enabled && !_suspended &&
+                        Native.GetWindowThreadProcessId(w.Hwnd, out var owner) != 0 && owner == pid)
+                        Park(w);
+                });
+                if (!Current() || w.Parked || !w.InStack || Native.IsIconic(w.Hwnd)) return;
+                if (attempt == 0) await Task.Delay(ParkRetryDelayMs);
+            }
+            if (Current() && w.InStack && !w.Parked)
+                RunLog.AppendFly($"stage: slow window left visible hwnd={w.Hwnd}");
+        }
+        catch (Exception ex) { RunLog.AppendFly($"stage: park cancelled {ex.GetType().Name}"); }
+    }
+
     private void Park(Win w)
+    {
+        if (Interlocked.CompareExchange(ref w.Parking,1,0) != 0) return;
+        try { ParkCore(w); }
+        finally { Volatile.Write(ref w.Parking,0); }
+    }
+
+    private void ParkCore(Win w)
     {
         if (Native.IsIconic(w.Hwnd)) return;
         // 已经隐藏的窗口不用搬：它本来就不在屏幕上，搬走只会在它重新显示时把它留在屏外。
@@ -3616,7 +3635,7 @@ internal sealed class StageManager : IDisposable
         // 它不是应用主界面，搬走没有任何视觉收益，却正好在提权流程中间。
         if (IsTransientPopup(w.Hwnd))
         {
-            if (_parkFailLogged.Add(w.Hwnd))
+            if (_parkFailLogged.TryAdd(w.Hwnd, 0))
                 RunLog.AppendFly($"stage: skip transient popup hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}（过渡提示小窗不搬）");
             return;
         }
@@ -3626,7 +3645,7 @@ internal sealed class StageManager : IDisposable
         // 宁可让它在屏幕上多待一会儿，也不要挪到屏幕外让用户找不回来。
         if (IsPinnedOverlay(w.Hwnd))
         {
-            if (_parkFailLogged.Add(w.Hwnd))
+            if (_parkFailLogged.TryAdd(w.Hwnd, 0))
                 RunLog.AppendFly($"stage: skip pinned overlay hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)}（置顶/不可激活浮层不搬）");
             return;
         }
@@ -3649,7 +3668,7 @@ internal sealed class StageManager : IDisposable
         var after = RunningApps.WindowRectPx(w.Hwnd);
         if (after == null || Math.Abs(after.Value.Left - (v.Right + 60)) > 8)
         {
-            if (_parkFailLogged.Add(w.Hwnd))
+            if (_parkFailLogged.TryAdd(w.Hwnd, 0))
                 RunLog.AppendFly($"stage: park failed hwnd={w.Hwnd} exe={System.IO.Path.GetFileName(w.ExePath)} " +
                                  $"elevated={Native.IsWindowHigherIntegrity(w.Hwnd)}（窗口没挪走，按未停靠处理）");
             return;
@@ -3660,6 +3679,8 @@ internal sealed class StageManager : IDisposable
 
     private void RestoreWindowTo(Win w, WRect r)
     {
+        var wait = Stopwatch.StartNew();
+        while (Volatile.Read(ref w.Parking) != 0 && wait.ElapsedMilliseconds < 150) Thread.Sleep(4);
         DisableTransitions(w.Hwnd);      // 还原时别让系统播自己的动画（代理已经演完了）
         if (Native.IsZoomed(w.Hwnd)) Native.ShowWindow(w.Hwnd, Native.SW_RESTORE);
         if (Native.IsIconic(w.Hwnd))

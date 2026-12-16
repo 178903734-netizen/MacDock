@@ -653,6 +653,33 @@
                             <!-- ========== 系统 ========== -->
                             <StackPanel x:Name="PanelSystem" Visibility="Collapsed">
                                 <Border Style="{StaticResource Card}">
+                                    <DockPanel>
+                                        <ToggleButton x:Name="SlimBarSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                        <StackPanel Margin="0,0,12,0">
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="极简菜单栏"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="收起后台应用、声音、蓝牙、台前调度与任务栏开关"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource Card}">
+                                    <DockPanel>
+                                        <ToggleButton x:Name="LiveIslandSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                        <StackPanel Margin="0,0,12,0">
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="灵动岛"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="显示媒体、录屏、音量及场景状态，空闲时自动隐藏"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource Card}">
+                                    <DockPanel>
+                                        <ToggleButton x:Name="DesktopKeysSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                        <StackPanel Margin="0,0,12,0">
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="快捷键"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="搜索 Ctrl + Shift + Space，预览 Ctrl + Alt + Space"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource Card}">
                                     <StackPanel>
                                         <Grid>
                                             <Grid.ColumnDefinitions>

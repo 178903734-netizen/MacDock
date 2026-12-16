@@ -221,6 +221,7 @@ internal sealed class LaunchpadWindow : Window
         _search.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Hidden);
         _search.TextChanged += (_, _) =>
         {
+            if (_placeholder == null) return;
             _placeholder.Visibility = _search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             ApplyFilter();
         };
@@ -449,7 +450,7 @@ internal sealed class LaunchpadWindow : Window
             {
                 var sw = Stopwatch.StartNew();
                 var img = CaptureDesktopBlurred(x, y, w, h);
-                lock (BackdropLock) BackdropCache[key] = (img, Environment.TickCount64);
+                StoreBackdrop(x,y,w,h,img);
                 RunLog.AppendFly($"launchpad: backdrop {(img != null ? "ok" : "fail")} {key} " +
                                  $"{sw.ElapsedMilliseconds}ms [{LastCaptureStages}]");
             }
@@ -473,7 +474,11 @@ internal sealed class LaunchpadWindow : Window
     private static void StoreBackdrop(int x, int y, int w, int h, ImageSource? img)
     {
         if (img == null) return;
-        lock (BackdropLock) BackdropCache[BackdropKey(x, y, w, h)] = (img, Environment.TickCount64);
+        lock (BackdropLock)
+        {
+            BackdropCache[BackdropKey(x, y, w, h)] = (img, Environment.TickCount64);
+            if (BackdropCache.Count > 4) BackdropCache.Remove(BackdropCache.MinBy(p => p.Value.At).Key);
+        }
     }
 
     /// <summary>启动台关掉之后屏幕回到桌面，等它重绘完再抓一张新的给下次用。</summary>
@@ -1051,7 +1056,7 @@ internal sealed class LaunchpadWindow : Window
         return PinyinInitials(name).Contains(keyword, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string PinyinInitials(string name)
+    internal static string PinyinInitials(string name)
     {
         var sb = new System.Text.StringBuilder(name.Length);
         foreach (var ch in name)
@@ -1073,6 +1078,12 @@ internal sealed class LaunchpadWindow : Window
         return sb.ToString();
     }
 
+    private static readonly int[] InitialCuts =
+            {
+                0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE, 0xBBF7,
+                0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA, 0xC8BB, 0xC8F6,
+                0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1
+            };
     private static char PinyinFirst(char ch)
     {
         try
@@ -1080,12 +1091,7 @@ internal sealed class LaunchpadWindow : Window
             var bytes = System.Text.Encoding.GetEncoding("GB2312").GetBytes(ch.ToString());
             if (bytes.Length < 2) return ch;
             var code = bytes[0] * 256 + bytes[1];
-            int[] table =
-            {
-                0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE, 0xBBF7,
-                0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA, 0xC8BB, 0xC8F6,
-                0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1
-            };
+            var table=InitialCuts;
             const string letters = "ABCDEFGHJKLMNOPQRSTWXYZ";
             for (var i = table.Length - 1; i >= 0; i--)
                 if (code >= table[i]) return letters[Math.Min(i, letters.Length - 1)];
@@ -1408,19 +1414,20 @@ internal sealed class LaunchpadWindow : Window
         });
     }
 
-    /// <summary>Dock 起来后先在后台把图标全提取一遍，等用户点启动台时直接命中缓存（秒开）。</summary>
+    /// <summary>Dock 起来后只预热前台常用的两批图标，等用户点启动台时直接命中缓存（秒开）。</summary>
     public static void Prewarm(IEnumerable<(string Name, string Path, string? Exe)> apps)
     {
         var keys = apps.Select(a => a.Exe ?? a.Path)
             .Where(k => !string.IsNullOrEmpty(k))
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(32)
             .ToList();
         if (keys.Count == 0) return;
 
         Task.Run(() =>
         {
             var sw = Stopwatch.StartNew();
-            Parallel.ForEach(keys, new ParallelOptions { MaxDegreeOfParallelism = 4 }, key =>
+            Parallel.ForEach(keys, new ParallelOptions { MaxDegreeOfParallelism = 2 }, key =>
             {
                 // 已被别处（Dock/顶栏）提取过就直接复用，不再重复调 SHGetFileInfo。
                 if (Shortcuts.TryGetCachedIcon(key!, out _)) return;

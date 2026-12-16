@@ -79,8 +79,8 @@ internal static class Program
             {
                 try
                 {
-                    using var p = Process.Start(new ProcessStartInfo(mainExe, "--remove-autostart") { UseShellExecute = false });
-                    if (p != null && p.WaitForExit(30000)) log.Add("已移除登录自启计划任务（退出码 " + p.ExitCode + "）");
+                    using var p = Process.Start(new ProcessStartInfo(mainExe, "--cleanup-autostart") { UseShellExecute = false });
+                    if (p != null && p.WaitForExit(30000)) log.Add(p.ExitCode == 0 ? "已移除登录自启计划任务" : $"移除登录自启计划任务失败（退出码 {p.ExitCode}）");
                     else
                     {
                         try { p?.Kill(true); } catch { }

@@ -75,6 +75,8 @@
                         </Style>
                     </ContextMenu.Resources>
                     <!-- Dock 空白处右键：显示任务栏 / 打开设置 / 退出 Dock（用户要求就这三项） -->
+                    <MenuItem Header="聚焦搜索" Click="OnSpotlight" />
+                    <MenuItem Header="工作场景" Click="OnScenes" />
                     <MenuItem x:Name="TaskbarMenuItem" Header="隐藏任务栏" Click="OnToggleTaskbar" />
                     <MenuItem Header="打开设置" Click="OnSettingsClick" />
                     <MenuItem Header="退出 Dock" Click="OnExitClick" />

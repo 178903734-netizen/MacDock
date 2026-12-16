@@ -34,32 +34,52 @@ internal static class BannerSuppressor
     static readonly object Gate = new();
     static State _st = Load();
 
-    static string FilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MacDockPrototype", "banner.json");
+    static string FilePath => Path.Combine(AppSettings.DataDir, "banner.json");
 
     public static bool Enabled { get { lock (Gate) return _st.Enabled; } }
 
+    static bool _loadFailed;
+    public static bool PendingRestore { get { lock (Gate) return _loadFailed || (!_st.Enabled && _st.Saved.Count != 0); } }
+
     static State Load()
     {
+        _loadFailed = false;
         try
         {
-            if (File.Exists(FilePath))
-                return JsonSerializer.Deserialize<State>(File.ReadAllText(FilePath)) ?? new State();
+            var state = JsonSerializer.Deserialize<State>(File.ReadAllText(FilePath));
+            return state?.Saved != null ? state : throw new InvalidDataException();
         }
-        catch { /* 配置损坏就当没有：不改任何东西 */ }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex)
+        {
+            _loadFailed = true;
+            RunLog.AppendFly("banner: invalid recovery data " + ex.GetType().Name);
+        }
         return new State();
     }
 
-    static void Save()
+    static bool Save()
     {
+        if (_loadFailed) return false;
+        string tmp = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(_st, new JsonSerializerOptions { WriteIndented = true }));
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, _st);
+                stream.Flush(true);
+            }
+            File.Move(tmp, FilePath, overwrite: true);
+            return true;
         }
-        catch (Exception ex) { RunLog.AppendFly("banner: save failed " + ex.Message); }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("banner: save failed " + ex.Message);
+            return false;
+        }
+        finally { try { File.Delete(tmp); } catch { } }
     }
 
     /// <summary>MacDock 自己不走系统 toast，不需要动它；其余全部接管。</summary>
@@ -68,15 +88,16 @@ internal static class BannerSuppressor
 
     /// <summary>
     /// 开 / 关。开：立即对所有已知应用生效；关：全部还原。返回受影响的应用数。
-    /// 写失败的应用不计入，也不进 Saved（不会有"改了又没记原值"的半成品）。
+    /// 开启前必须能够保存恢复信息，关闭时优先恢复系统值。
     /// </summary>
     public static int SetEnabled(bool on)
     {
         lock (Gate)
         {
             _st.Enabled = on;
+            if (on && !Save()) { _st.Enabled = false; return 0; }
             var n = on ? SyncLocked() : RestoreLocked();
-            Save();
+            if (!on) Save();
             RunLog.AppendFly($"banner: set enabled={on} affected={n}");
             return n;
         }
@@ -88,9 +109,7 @@ internal static class BannerSuppressor
         lock (Gate)
         {
             if (!_st.Enabled) return 0;
-            var n = SyncLocked();
-            if (n > 0) Save();
-            return n;
+            return SyncLocked();
         }
     }
 
@@ -99,9 +118,10 @@ internal static class BannerSuppressor
     {
         lock (Gate)
         {
+            if (_st.Saved.Count == 0) return;
             var n = RestoreLocked();
-            if (n > 0) Save();
-            RunLog.AppendFly($"banner: restore on exit restored={n}");
+            Save();
+            RunLog.AppendFly($"banner: restored={n}");
         }
     }
 
@@ -112,7 +132,7 @@ internal static class BannerSuppressor
         {
             _st = Load();
             var n = RestoreLocked();
-            if (n > 0) Save();
+            if (n > 0 || _st.Saved.Count == 0 && File.Exists(FilePath)) Save();
             RunLog.AppendFly($"banner: guard restore restored={n}");
         }
     }
@@ -142,28 +162,45 @@ internal static class BannerSuppressor
         {
             using var root = Registry.CurrentUser.OpenSubKey(Root);
             if (root == null) return 0;
+            var plan = new Dictionary<string, int>();
             foreach (var name in root.GetSubKeyNames())
             {
                 if (!ShouldManage(name)) continue;
                 try
                 {
-                    int cur;
-                    using (var ro = root.OpenSubKey(name))
-                        cur = ro?.GetValue(ValueName) is int v ? v : Absent;
-                    if (cur == 0) continue;                       // 已经是关的（本来就关 / 之前已处理）
+                    using var ro = root.OpenSubKey(name);
+                    if (ro == null) continue;
+                    var raw = ro.GetValue(ValueName);
+                    if (raw != null && raw is not int) continue;
+                    var current = raw is int v ? v : Absent;
+                    if (current != 0) plan[name] = current;
+                }
+                catch (Exception ex) { RunLog.AppendFly("banner: read " + ex.GetType().Name); }
+            }
+            if (plan.Count == 0) return 0;
 
+            // 一批原值全部落盘后才能开始改注册表，进程中断时守护进程有完整恢复信息。
+            var previous = _st.Saved;
+            _st.Saved = new Dictionary<string, int>(previous);
+            foreach (var (name, value) in plan) _st.Saved[name] = value;
+            if (!Save())
+            {
+                _st.Saved = previous;
+                _st.Enabled = false;
+                RestoreLocked();
+                Save();
+                return 0;
+            }
+            foreach (var (name, value) in plan)
+            {
+                try
+                {
                     using var rw = root.OpenSubKey(name, writable: true);
-                    if (rw == null) continue;
-                    // 原值只记一次：重复 Sync 不能把"我们改过的 0"当成原值记下来
-                    if (!_st.Saved.ContainsKey(name)) _st.Saved[name] = cur;
+                    if (rw == null || (rw.GetValue(ValueName) is int cur ? cur : Absent) != value) continue;
                     rw.SetValue(ValueName, 0, RegistryValueKind.DWord);
                     changed++;
                 }
-                catch (Exception ex)
-                {
-                    _st.Saved.Remove(name);
-                    RunLog.AppendFly($"banner: skip {name} {ex.GetType().Name}");
-                }
+                catch (Exception ex) { RunLog.AppendFly("banner: skip " + ex.GetType().Name); }
             }
         }
         catch (Exception ex) { RunLog.AppendFly("banner: sync failed " + ex.Message); }
@@ -184,6 +221,8 @@ internal static class BannerSuppressor
                     {
                         using var rw = root.OpenSubKey(name, writable: true);
                         if (rw == null) { _st.Saved.Remove(name); continue; }   // 应用的项已被系统删掉，没东西可还原
+                        // 跳过尚未写入或用户自行调回的项。
+                        if (rw.GetValue(ValueName) is not 0) { _st.Saved.Remove(name); continue; }
                         if (orig == Absent) rw.DeleteValue(ValueName, throwOnMissingValue: false);
                         else rw.SetValue(ValueName, orig, RegistryValueKind.DWord);
                         _st.Saved.Remove(name);

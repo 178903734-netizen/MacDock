@@ -217,7 +217,7 @@ internal static class FlyLayer
         {
             if (_tick != null) CompositionTarget.Rendering -= _tick;
             _tick = null;
-            try { _win.Hide(); } catch { }
+            try { _win?.Hide(); } catch { }
             _busy = false;
         }
 

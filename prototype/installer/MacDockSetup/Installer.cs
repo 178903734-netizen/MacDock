@@ -49,7 +49,7 @@ internal static class Installer
     internal sealed class Options
     {
         public string Dir = InstallInfo.DefaultInstallDir;
-        public bool AutoStart = true;
+        public bool? AutoStart; // 静默升级时保留已有设置
         public bool DesktopShortcut = true;
         public bool StartMenuShortcut = true;
     }
@@ -130,10 +130,15 @@ internal static class Installer
         progress?.Invoke("正在写开机自启…", 88);
         // 开机自启交给主程序自己注册（"用户登录时"计划任务，失败会自动退回 Run 键）。
         // 安装器不再直接写 Run 键：两条路各写一遍会留下"任务 + Run 键"并存，开机两个进程抢单例锁。
-        var autoStartArg = opt.AutoStart ? "--install-autostart" : "--remove-autostart";
+        var autoStartArg = opt.AutoStart switch
+        {
+            true => "--install-autostart",
+            false => "--remove-autostart",
+            null => "--sync-autostart"
+        };
         var autoStartCode = RunMainProgram(exePath, autoStartArg);
         log?.Invoke("开机自启：" + autoStartArg + " 退出码 " + autoStartCode +
-                    (autoStartCode == 0 ? "" : "（主程序会自己退回 Run 键，详见 fly.log）"));
+                    (autoStartCode == 0 ? "" : "（自启设置未确认，详见 fly.log）"));
 
         progress?.Invoke("正在登记卸载信息…", 94);
         WriteUninstallEntry(dir, exePath);

@@ -14,7 +14,8 @@ namespace MacDockPrototype;
 
 public partial class App : Application
 {
-    private Mutex? _single;
+    private bool _ownsDesktop;
+    private DockWindow? _primaryDock;
     private MenuBarWindow? _menuBar;
     private TrayIconHost? _tray;
 
@@ -31,9 +32,6 @@ public partial class App : Application
 
         // 设置中心里的外观/开关：所有窗口（Dock / 顶栏 / 设置中心）都从这里读
         AppSettings.Load();
-
-        // 录屏软件的状态通道（顶栏红点）：先起服务端，顶栏一建好就能补到当前状态
-        ScreenRecorderBridge.Start();
 
         // .NET Core 默认不带 GB2312，启动台的拼音搜索要靠它
         try
@@ -135,14 +133,6 @@ public partial class App : Application
                 Taskbar.EnsureVisible();
                 Shutdown(4);
             }
-            return;
-        }
-
-        // 守护进程模式：等 Dock 退出后恢复任务栏，自身不显示任何窗口
-        if (e.Args.Length >= 2 && e.Args[0] == "--guard")
-        {
-            if (int.TryParse(e.Args[1], out var guardPid)) Taskbar.RunGuard(guardPid);
-            Shutdown(0);
             return;
         }
 
@@ -346,6 +336,15 @@ public partial class App : Application
             return;
         }
 
+        if (!Taskbar.StartGuard())
+        {
+            MessageBox.Show("桌面恢复守护进程未就绪，已取消接管。请检查 fly.log 后重试。", "MacDock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            Shutdown(1);
+            return;
+        }
+        _ownsDesktop = true;
+
         // 任何未处理异常都要先把任务栏放回来，避免桌面被"锁死"
         AppDomain.CurrentDomain.UnhandledException += (_, _) =>
         {
@@ -365,34 +364,15 @@ public partial class App : Application
             catch { /* 日志失败忽略 */ }
         };
 
-        // 安装器钩子：注册 / 移除开机自启（计划任务失败会自动退回 Run 键）。必须放在单实例锁之前：
-        // 装 / 卸的时候主程序可能正在运行，带着锁就进不来了
-        if (e.Args.Length >= 1 && e.Args[0] == "--install-autostart")
-        {
-            Shutdown(AutoStart.Set(true) ? 0 : 1);
-            return;
-        }
-        if (e.Args.Length >= 1 && e.Args[0] == "--remove-autostart")
-        {
-            AutoStart.Set(false);
-            Shutdown(0);
-            return;
-        }
-
-        _single = new Mutex(true, @"Local\MacDockPrototype.SingleInstance", out var createdNew);
-        if (!createdNew)
-        {
-            Shutdown();
-            return;
-        }
-
         try
         {
-            var win = new DockWindow();
+            ScreenRecorderBridge.Start();
+            var win = _primaryDock = new DockWindow();
             StartupTrace.Mark("dock window constructed");
             MainWindow = win;
             win.Show();
             StartupTrace.Mark("dock window shown");
+            win.StartDesktopFeatures();
 
             // 菜单栏 / 托盘 / 自启对齐：平时立刻起；登录自启时排在"任务栏就绪 → Dock 就位"之后
             var companionsStarted = false;
@@ -427,7 +407,7 @@ public partial class App : Application
                 }
 
                 // 开机自启：注册表里的路径可能因为换安装目录而过期，启动时对齐一次
-                AutoStart.Sync();
+                if (Program.IsProductionLaunch && Updater.InstalledDir() != null) AutoStart.Sync();
                 StartupTrace.Mark("autostart synced");
 
                 // 系统托盘常驻入口（设置中心 + 任务栏开关 + 退出），NotifyIcon 拿不到不影响 Dock
@@ -483,7 +463,7 @@ public partial class App : Application
             }
 
             // 自动更新：延迟错峰后再查，绝不和冷启动抢资源
-            StartUpdateWatchdog();
+            if (Program.IsProductionLaunch) StartUpdateWatchdog();
         }
         catch (Exception ex)
         {
@@ -525,9 +505,9 @@ public partial class App : Application
         var healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         healthTimer.Tick += (_, _) =>
         {
+            if (MainWindow is not DockWindow { TakeoverDone: true }) return;
             healthTimer.Stop();
-            try { Updater.MarkHealthy(); } catch { }
-            try { Updater.CleanupBackup(); } catch { }
+            try { if (Updater.MarkHealthy()) Updater.CleanupBackup(); } catch { }
         };
         healthTimer.Start();
 
@@ -1197,7 +1177,7 @@ public partial class App : Application
                             for (var i = 0; i < items.Count; i++)
                                 if (items[i].Minimized) { idx = i; break; }
                         RunLog.AppendFly($"test-preview: VERDICT minimizedCard={(idx >= 0 ? "OK" : "FAIL")} index={idx}");
-                        if (idx < 0)
+                        if (items == null || idx < 0 || idx >= items.Count)
                         {
                             Cleanup("abort-nominicard");
                             return;
@@ -2786,7 +2766,7 @@ public partial class App : Application
                 if (rects[0].Left != rects[1].Left) geom.Add("cards not left aligned");
             }
             if (layout.CardLeft + layout.CardWidth > layout.Stage.Left) geom.Add("card column overlaps stage");
-            if (layout.CardLeft - layout.CardWidth * StageLayout.BadgeRatio * 0.22 < 0) geom.Add("badge off screen");
+            if (layout.CardLeft - layout.BadgeSize * StageLayout.BadgeOverhang < layout.Virtual.Left) geom.Add("badge off screen");
 
             // ---- 两栏（并排）几何：等宽、留 24dip 缝、栏内不越界 ----
             // 用"比栏还宽"的窗口：FitScale 会把它们缩到正好一栏宽，量出来的缝才是栏缝
@@ -2891,7 +2871,7 @@ public partial class App : Application
             RunLog.AppendFly($"stage selftest: ok drawn={drawn} cards={rects.Count} " +
                              $"card={layout.CardWidth:0}x C_{layout.CardLeft:0} -> {path} " +
                              $"({shot.PixelWidth}x{shot.PixelHeight})");
-            return hitOk && clickOk && closeOk && geom.Count == 0 ? 0 : 4;
+            return drawn && hitOk && clickOk && closeOk && geom.Count == 0 ? 0 : 4;
         }
         catch (Exception ex)
         {
@@ -3080,14 +3060,20 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // 正常退出 = 这一版能跑。标记健康，下次启动就不会被回退机制误判成"起不来"
-        try { Updater.MarkHealthy(); } catch { /* 退出路径不抛 */ }
+        if (!_ownsDesktop)
+        {
+            base.OnExit(e);
+            return;
+        }
+        if (e.ApplicationExitCode == 0 && Program.IsProductionLaunch && _primaryDock?.TakeoverDone == true
+            && Updater.InstalledDir() != null)
+            try { Updater.MarkHealthy(); } catch { }
+        try { _primaryDock?.StopDesktopFeatures(); } catch { }
         try { _menuBar?.Close(); } catch { /* 退出路径不抛 */ }
         try { _tray?.Dispose(); } catch { /* 退出路径不抛 */ }
         try { BannerSuppressor.RestoreAll(); } catch { /* 退出路径不抛 */ }
         try { DesktopIcons.RestoreIfHiddenByUs(); } catch { /* 退出路径不抛 */ }
         Taskbar.EnsureVisible();
-        _single?.Dispose();
         base.OnExit(e);
     }
 }

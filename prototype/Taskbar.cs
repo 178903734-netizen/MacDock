@@ -1,3 +1,4 @@
+using System.Threading;
 using System.Diagnostics;
 
 namespace MacDockPrototype;
@@ -5,6 +6,8 @@ namespace MacDockPrototype;
 /// <summary>Windows 任务栏的隐藏/恢复。退出、异常、以及守护进程都会恢复，避免任务栏永久消失。</summary>
 internal static class Taskbar
 {
+    private static EventWaitHandle? _restoreBar;
+
     public static IntPtr FindBar()
     {
         var h = Native.FindWindowW("Shell_TrayWnd", null);
@@ -21,65 +24,73 @@ internal static class Taskbar
     {
         var h = FindBar();
         if (h == IntPtr.Zero) return;
+        if (!visible && Native.IsWindowVisible(h)) _restoreBar?.Set();
         Native.ShowWindow(h, visible ? Native.SW_SHOW : Native.SW_HIDE);
+        if (visible && Native.IsWindowVisible(h)) _restoreBar?.Reset();
     }
 
     /// <summary>只在"确实处于隐藏状态"时恢复，避免用户手动设置被覆盖。</summary>
     public static void EnsureVisible()
     {
-        var h = FindBar();
-        if (h == IntPtr.Zero) return;
-        if (!Native.IsWindowVisible(h)) Native.ShowWindow(h, Native.SW_SHOW);
+        if (_restoreBar?.WaitOne(0) == false) return;
+        if (!IsVisible()) SetVisible(true);
     }
 
-    /// <summary>启动一个同 exe 的看守进程：本进程一旦退出（含崩溃/被强杀），它负责把任务栏放回来。</summary>
-    public static void StartGuard()
+    // 守护程序必须先取得主进程句柄，再允许主进程变更桌面。
+    public static bool StartGuard()
     {
         try
         {
             var exe = Environment.ProcessPath;
-            if (string.IsNullOrEmpty(exe)) return;
-            Process.Start(new ProcessStartInfo(exe, "--guard " + Environment.ProcessId)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+            if (string.IsNullOrEmpty(exe)) return false;
+            var token = Guid.NewGuid().ToString("N");
+            var prefix = @"Local\MacDockPrototype.Guard." + token;
+            using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, prefix);
+            _restoreBar = new EventWaitHandle(false, EventResetMode.ManualReset, prefix + ".bar");
+            var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true };
+            if (string.Equals(System.IO.Path.GetFileName(exe), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+                psi.ArgumentList.Add(typeof(Program).Assembly.Location);
+            psi.ArgumentList.Add("--guard");
+            psi.ArgumentList.Add(Environment.ProcessId.ToString());
+            psi.ArgumentList.Add(token);
+            using var child = Process.Start(psi);
+            if (child != null && ready.WaitOne(TimeSpan.FromSeconds(15)) && !child.HasExited) return true;
+            RunLog.AppendFly("guard: startup timeout or early exit");
         }
-        catch
-        {
-            // 守护进程起不来不影响 Dock 本身
-        }
+        catch (Exception ex) { RunLog.AppendFly("guard: startup failed " + ex.Message); }
+        return false;
     }
 
-    /// <summary>--guard 模式：等 Dock 退出后恢复任务栏，然后自身退出（无窗口、无残留）。</summary>
-    public static void RunGuard(int dockPid)
+    public static int RunGuard(int dockPid, string token)
     {
+        if (!Guid.TryParseExact(token, "N", out _)) return 2;
         try
         {
-            var p = Process.GetProcessById(dockPid);
-            p.WaitForExit();
+            Native.EnsureDpiAware();
+            var prefix = @"Local\MacDockPrototype.Guard." + token;
+            using var ready = EventWaitHandle.OpenExisting(prefix);
+            using var restore = EventWaitHandle.OpenExisting(prefix + ".bar");
+            using var dock = Process.GetProcessById(dockPid);
+            _ = dock.Handle;
+            ready.Set();
+            dock.WaitForExit();
+            // 新一轮已经开始时，旧守护不能再动桌面和新一轮的恢复记录。
+            using var recovery = new Mutex(false, Program.InstanceName, out var acquired);
+            if (!acquired) return 0;
+            for (var i = 0; restore.WaitOne(0) && i < 20 && !IsVisible(); i++)
+            {
+                SetVisible(true);
+                Thread.Sleep(100);
+            }
+            DockWindow.RestoreWorkAreaIfLeaked(dockPid);
+            BannerSuppressor.RestoreFromDisk();
+            DesktopIcons.RestoreIfHiddenByUs();
+            return 0;
         }
-        catch
+        catch (Exception ex)
         {
-            // Dock 已经不在了，直接恢复
+            RunLog.AppendFly("guard: failed " + ex.Message);
+            return 1;
         }
-
-        for (var i = 0; i < 20; i++)
-        {
-            if (IsVisible()) break;
-            SetVisible(true);
-            System.Threading.Thread.Sleep(100);
-            if (IsVisible()) break;
-        }
-
-        // AppBar 注册在进程被强杀/崩溃时 shell 不会自动回收（实测：工作区会永久停在缩小后的值）。
-        // 守护进程是"Dock 已经没了"之后唯一还活着的同源进程，这里必须把工作区恢复。
-        DockWindow.RestoreWorkAreaIfLeaked();
-
-        // 被强杀 / 崩溃时主进程来不及还原的「系统通知横幅」设置，也在这里按磁盘记录还原
-        BannerSuppressor.RestoreFromDisk();
-
-        // 控制中心「桌面文件」隐藏过的那一次也按磁盘标记恢复（用户自己在桌面右键关掉图标则不碰）
-        DesktopIcons.RestoreIfHiddenByUs();
     }
 }

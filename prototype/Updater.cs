@@ -112,7 +112,7 @@ internal static class Updater
         typeof(Updater).Assembly.GetName().Version ?? new Version(0, 0, 0);
 
     internal static string CurrentVersionText =>
-        CurrentVersion.ToString(3);
+        CurrentVersion.ToString(CurrentVersion.Revision > 0 ? 4 : 3);
 
     /// <summary>当前线程可读的最近一次状态。</summary>
     internal static UpdateStatus Status { get; private set; } = new();
@@ -178,6 +178,19 @@ internal static class Updater
         [JsonPropertyName("healthy")] public bool Healthy { get; set; }
     }
 
+    private static bool IsThisInstallation(UpdateState state)
+    {
+        var dir = InstalledDir();
+        if (dir == null || !Path.IsPathFullyQualified(state.InstallDir)) return false;
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.InstallDir))
+            .Equals(Path.TrimEndingDirectorySeparator(dir), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsThisVersion(string text) =>
+        Version.TryParse(text, out var v) && v.Major == CurrentVersion.Major
+        && v.Minor == CurrentVersion.Minor && v.Build == CurrentVersion.Build
+        && Math.Max(v.Revision, 0) == CurrentVersion.Revision;
+
     private static UpdateState? ReadState()
     {
         try
@@ -191,15 +204,23 @@ internal static class Updater
         }
     }
 
-    private static void WriteState(UpdateState st)
+    private static bool WriteState(UpdateState st)
     {
+        var tmp = StatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             Directory.CreateDirectory(AppDir);
-            File.WriteAllText(StatePath, JsonSerializer.Serialize(st,
+            File.WriteAllText(tmp, JsonSerializer.Serialize(st,
                 new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, StatePath, true);
+            return true;
         }
-        catch { /* 写不了状态就别更了，安全起见由调用方判断 */ }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("update: 写状态失败 " + ex.Message);
+            return false;
+        }
+        finally { try { File.Delete(tmp); } catch { } }
     }
 
     private static void ClearState()
@@ -215,7 +236,7 @@ internal static class Updater
     ///   · 没有状态文件           → 正常启动
     ///   · 状态里 toVersion ≠ 当前 → 更新没装上 / 已经回退过 → 清掉状态正常启动
     ///   · 已标记 healthy          → 新版跑通了的下一轮启动 → 清掉状态正常启动
-    ///   · 否则（= 新版的第 N 次启动）：attempts 加一；到 2 就回退。
+    ///   · 否则（= 新版的第 N 次启动）：attempts 加一；前两次都未成功才回退。
     ///
     /// 为什么是 2：一次失败可能是偶发（比如屏幕刚醒、显卡驱动没就绪），
     /// 连续两次起不来才是真的坏了。healthy 会在"窗口显示后 10 秒"或"正常退出"时置位，
@@ -224,12 +245,12 @@ internal static class Updater
     internal static bool HandleStartupRollback()
     {
         var st = ReadState();
-        if (st == null) return false;
+        if (st == null || !IsThisInstallation(st)) return false;
 
         var cur = CurrentVersionText;
 
         // 版本对不上：说明这次启动的是老版本（更新没装成，或已经回退过）
-        if (!string.Equals(st.ToVersion, cur, StringComparison.OrdinalIgnoreCase))
+        if (!IsThisVersion(st.ToVersion))
         {
             ClearState();
             RunLog.AppendFly($"update: 清理过期状态（state.to={st.ToVersion} 当前={cur}）");
@@ -239,6 +260,7 @@ internal static class Updater
         // 上一轮已经确认健康，说明这次是正常重启
         if (st.Healthy)
         {
+            CleanupBackup();
             ClearState();
             RunLog.AppendFly("update: 上一轮已确认健康，清理状态");
             return false;
@@ -248,18 +270,14 @@ internal static class Updater
         WriteState(st);
         RunLog.AppendFly($"update: 新版 {cur} 第 {st.Attempts} 次启动（备份={st.BackupDir}）");
 
-        if (st.Attempts < 2) return false;
+        if (st.Attempts <= 2) return false;
 
         // ── 走到这里：新版连续两次没跑起来，回退 ──
-        RunLog.AppendFly($"update: {cur} 连续 {st.Attempts} 次未能正常运行，开始回退到 {st.FromVersion}");
-        if (TryRollback(st))
-        {
-            ClearState();
-            return true;
-        }
+        RunLog.AppendFly($"update: {cur} 连续 {st.Attempts - 1} 次未能正常运行，开始回退到 {st.FromVersion}");
+        // 保留状态直到下一次启动确认版本确实已经切换。脚本启动成功并不表示还原成功。
+        if (TryRollback(st)) return true;
 
         RunLog.AppendFly("update: 回退失败（备份不存在或还原脚本起不来）");
-        ClearState();
         return false;
     }
 
@@ -271,30 +289,41 @@ internal static class Updater
     {
         try
         {
-            if (!Directory.Exists(st.BackupDir)) return false;
-            var oldExe = Path.Combine(st.BackupDir, "MacDockPrototype.exe");
-            if (!File.Exists(oldExe)) return false;
-            if (!Directory.Exists(st.InstallDir)) return false;
+            if (!Version.TryParse(st.FromVersion, out var from)) return false;
+            var source = Path.Combine(AppDir, "backup", from.ToString());
+            var target = InstalledDir();
+            if (target == null || !Path.TrimEndingDirectorySeparator(Path.GetFullPath(st.InstallDir))
+                    .Equals(Path.TrimEndingDirectorySeparator(target), StringComparison.OrdinalIgnoreCase)
+                || !Path.TrimEndingDirectorySeparator(Path.GetFullPath(st.BackupDir))
+                    .Equals(source, StringComparison.OrdinalIgnoreCase)
+                || !File.Exists(Path.Combine(source, "MacDockPrototype.exe"))) return false;
 
-            var script = Path.Combine(Path.GetTempPath(), "MacDock-rollback.cmd");
-            var log = Path.Combine(AppDir, "rollback.log");
-
-            File.WriteAllText(script, $"""
+            // 固定脚本只含 ASCII。目录经环境变量传递，避免中文路径随 cmd 代码页损坏。
+            var script = Path.Combine(AppDir, $"rollback-{Guid.NewGuid():N}.cmd");
+            File.WriteAllText(script, """
 @echo off
-rem 等到本进程完全退出，文件锁才会释放
-timeout /t 3 /nobreak >nul
-robocopy "{st.BackupDir}" "{st.InstallDir}" /E /IS /IT /NFL /NDL /NJH /NJS /NC /NS >> "{log}" 2>&1
-start "" "{Path.Combine(st.InstallDir, "MacDockPrototype.exe")}"
+"%SystemRoot%\System32\robocopy.exe" "%MD_SOURCE%" "%MD_TARGET%" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> "%MD_LOG%" 2>&1
+if errorlevel 8 goto failed
+start "" "%MD_TARGET%\MacDockPrototype.exe"
+goto done
+:failed
+echo rollback failed with code %errorlevel% >> "%MD_LOG%"
+:done
 del "%~f0"
 """);
-
-            Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{script}\"")
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                $"/d /v:off /c {Path.GetFileName(script)}")
             {
+                WorkingDirectory = AppDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
-            });
-            return true;
+            };
+            psi.Environment["MD_SOURCE"] = source;
+            psi.Environment["MD_TARGET"] = Path.TrimEndingDirectorySeparator(target);
+            psi.Environment["MD_LOG"] = Path.Combine(AppDir, "rollback.log");
+            using var process = Process.Start(psi);
+            return process != null;
         }
         catch (Exception ex)
         {
@@ -304,18 +333,19 @@ del "%~f0"
     }
 
     /// <summary>新版跑通了：标记健康，下次启动会清掉状态文件。</summary>
-    internal static void MarkHealthy()
+    internal static bool MarkHealthy()
     {
         var st = ReadState();
-        if (st == null || st.Healthy) return;
+        if (st == null || st.Healthy || st.Attempts < 1 || !IsThisInstallation(st)) return false;
         // 只有"当前跑的正是这次更新装上去的那一版"才算这版健康。
         // 少这个判断会出现：ApplyUpdate 刚写好 state（healthy=false）、安装器还没接管，
         // 旧版本退出时 OnExit 调用 MarkHealthy 就把 healthy 标成 true，
         // 新版本首次启动看到 healthy 直接清掉状态 —— 一旦新版真的起不来，回退永远不会触发。
-        if (!string.Equals(st.ToVersion, CurrentVersionText, StringComparison.OrdinalIgnoreCase)) return;
+        if (!IsThisVersion(st.ToVersion)) return false;
         st.Healthy = true;
-        WriteState(st);
+        if (!WriteState(st)) return false;
         RunLog.AppendFly($"update: {CurrentVersionText} 运行正常，标记健康");
+        return true;
     }
 
     // ───────────────────────── 检查 ─────────────────────────
@@ -591,8 +621,7 @@ del "%~f0"
             Attempts = 0,
             Healthy = false,
         };
-        WriteState(st);
-        if (!File.Exists(StatePath))
+        if (!WriteState(st))
         {
             SetPhase(UpdatePhase.Failed, "写入更新状态失败，已取消更新");
             return false;
@@ -656,8 +685,12 @@ del "%~f0"
     {
         try
         {
-            var root = Path.Combine(AppDir, "backup");
-            if (Directory.Exists(root)) Directory.Delete(root, true);
+            var state = ReadState();
+            if (state is not { Healthy: true } || !IsThisVersion(state.ToVersion) || !IsThisInstallation(state)
+                || !Version.TryParse(state.FromVersion, out var from)) return;
+            var root = Path.Combine(AppDir, "backup", from.ToString());
+            if (Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.BackupDir)).Equals(root, StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists(root)) Directory.Delete(root, true);
         }
         catch { }
     }

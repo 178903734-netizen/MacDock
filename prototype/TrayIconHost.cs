@@ -27,6 +27,8 @@ internal sealed class TrayIconHost : IDisposable
         };
 
         _menu = new WinForms.ContextMenuStrip { ShowImageMargin = false };
+        _menu.Items.Add("聚焦搜索", null, (_,_) => DockWindow.Current?.ShowSpotlight());
+        _menu.Items.Add("工作场景", null, (_,_) => WorkScenes.ShowManager());
         _menu.Items.Add("设置中心…", null, (_, _) => ShowSettings());
         _menu.Items.Add(new WinForms.ToolStripSeparator());
 

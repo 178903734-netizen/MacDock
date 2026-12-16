@@ -265,7 +265,7 @@ float4 PSMain(VSOut i) : SV_Target
     private int _vertCount;
 
     // Offsets/Scales 双缓冲：UI 读到的一定是上一帧写完的整份，绝不会看到写一半的 double
-    private double[]? _offA, _offB, _sclA, _sclB;
+    private double[] _offA = [], _offB = [], _sclA = [], _sclB = [];
 
     /// <summary>渲染线程每帧发布；UI 线程只读。</summary>
     public DockRenderState State { get; } = new();
@@ -491,7 +491,7 @@ float4 PSMain(VSOut i) : SV_Target
         var w = Math.Max(16, _winW);
         var h = Math.Max(16, _winH);
         if (w == _scW && h == _scH) return;
-        _context.OMSetRenderTargets((ID3D11RenderTargetView?)null);
+        _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         _backRtv?.Dispose();
         _backRtv = null;
         _backBuffer?.Dispose();
@@ -948,7 +948,7 @@ float4 PSMain(VSOut i) : SV_Target
         {
             _hitchCount++;
             RunLog.AppendFly($"frame: hitch gap={gap * 1000:0}ms fps={_fpsLast:0} {_diag} " +
-                             $"prevFrame={_prevFrameMs:0.0}ms prevLock={_prevLockMs:0.0}ms prevDraw={_prevDrawMs:0.0}ms " +
+                             $"prevPresent={_presentMs:0.0}ms prevFrame={_prevFrameMs:0.0}ms prevLock={_prevLockMs:0.0}ms prevDraw={_prevDrawMs:0.0}ms " +
                              $"prevDrew={_prevDrew} lost={(gap * 1000 - _prevFrameMs):0.0}ms " +
                              $"mouse={(_mouseX?.ToString("0.0") ?? "null")} pin={(_pinX?.ToString("0.0") ?? "null")} " +
                              $"gc0={GC.CollectionCount(0) - _gc0Mark} drag={dragActive}");
@@ -1033,7 +1033,7 @@ float4 PSMain(VSOut i) : SV_Target
 
         // ---- 逐图标：波浪缩放/位移 + 弹跳 + 淡入淡出 + 附加缩放 + 拖拽 + 归位 ----
         var n = scene.Items.Length;
-        if (_offA == null || _offA.Length != n)
+        if (_offA.Length != n)
         {
             _offA = new double[n]; _offB = new double[n];
             _sclA = new double[n]; _sclB = new double[n];
@@ -1299,6 +1299,12 @@ float4 PSMain(VSOut i) : SV_Target
             drawLockMs = (sw.Elapsed.TotalSeconds - t0) * 1000;
             try { deviceLost = DrawAndPresent(); }
             finally { Monitor.Exit(_gpuLock); }
+            if (_presentRetry > 0)
+            {
+                drew = false;
+                _forceDirty = true;
+                Thread.Sleep(3);
+            }
         }
 
         // ---- 统计 ----
@@ -1334,6 +1340,11 @@ float4 PSMain(VSOut i) : SV_Target
         // 悬停中改用 8ms 短轮询：光标位置已经改成渲染线程自己读（不等 WPF 事件），
         // 但"光标动了"这件事仍然只有 UI 的 MouseMove 会 Wake 唤醒；UI 线程一忙就等于波浪被卡住。
         // 短轮询只是每 8ms 读一次光标 + 推一下弹簧（纯 CPU、几微秒），没动就照样不出帧。
+        if (nowMoving && _useNonBlocking && drew)
+        {
+            int delay = (int)(9 - (sw.Elapsed.TotalSeconds - frameEnter)*1000);
+            if (delay > 0) Thread.Sleep(delay);
+        }
         if (!nowMoving && !_forceDirty)
             _wake.WaitOne(_mouseX.HasValue ? 8 : 200);
     }
@@ -1358,6 +1369,9 @@ float4 PSMain(VSOut i) : SV_Target
     }
 
     /// <summary>出帧并按 vsync 提交。返回 true 表示设备级失败（DeviceRemoved/Reset），调用方停循环。</summary>
+    private bool _useNonBlocking = true;
+    private int _presentRetry;
+    private double _presentMs;
     private bool DrawAndPresent()
     {
         if (_backRtv == null)
@@ -1405,7 +1419,23 @@ float4 PSMain(VSOut i) : SV_Target
             }
         }
 
-        var hr = _swapChain.Present(1u, PresentFlags.None);
+        // Avoid blocking uploads behind a full presentation queue. Retry the latest scene
+        // outside the GPU lock; always retry the last frame even when motion has stopped.
+        long started = Stopwatch.GetTimestamp();
+        var hr = _swapChain.Present(_useNonBlocking ? 0u : 1u, _useNonBlocking ? PresentFlags.DoNotWait : PresentFlags.None);
+        if (hr.Code == unchecked((int)0x887A000A) && _useNonBlocking) // DXGI_ERROR_WAS_STILL_DRAWING
+        {
+            _presentRetry++;
+            if (_presentRetry < 5) return false;
+            hr = _swapChain.Present(1u, PresentFlags.None);
+        }
+        if (hr.Code == unchecked((int)0x887A0001) && _useNonBlocking)
+        {
+            _useNonBlocking = false;
+            hr = _swapChain.Present(1u, PresentFlags.None);
+        }
+        _presentMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        _presentRetry = 0;
         if (hr.Failure && (hr.Code == Vortice.DXGI.ResultCode.DeviceRemoved.Code ||
                           hr.Code == Vortice.DXGI.ResultCode.DeviceReset.Code))
         {
@@ -1613,18 +1643,11 @@ float4 PSMain(VSOut i) : SV_Target
 
     private void AppendFps(double fps, double costAvg, double maxGap, int hitches, int watchdog, int mouseUpdates, string mouseX)
     {
+        if (fps <= 0 && hitches == 0 && mouseUpdates == 0) return;
         var line = $"renderedFps={fps:0.0} costMs={costAvg * 1000:0.0} maxGapMs={maxGap * 1000:0.0} " +
                    $"hitches(>25ms)={hitches} watchdogFixes={watchdog} mouseUpdates={mouseUpdates} mouseX={mouseX} " +
-                   $"at={DateTime.Now:HH:mm:ss}{Environment.NewLine}";
-        Task.Run(() =>
-        {
-            try
-            {
-                Directory.CreateDirectory(RunLog.Dir);
-                File.AppendAllText(Path.Combine(RunLog.Dir, "fps.log"), line);
-            }
-            catch { /* 统计失败不影响运行 */ }
-        });
+                   $"at={DateTime.Now:HH:mm:ss}";
+        _ = Task.Run(() => RunLog.Append("fps.log",line));
     }
 
     // ---------------- 纹理 key 约定 ----------------

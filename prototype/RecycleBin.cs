@@ -7,17 +7,7 @@ using System.Runtime.InteropServices;
 namespace MacDockPrototype;
 
 /// <summary>
-/// 系统回收站操作（Dock 右侧那个垃圾桶全靠它）。
-///
-/// 关键约束：**只允许进回收站，绝不允许永久删除**。
-///   · SHFileOperationW 用 FO_DELETE + FOF_ALLOWUNDO（= 移到回收站，可在回收站里还原）。
-///   · 故意**不带** FOF_NOCONFIRMATION：正常情况下拖普通文件进来不会有任何弹窗；
-///     只有"这个文件太大，回收站装不下"这种极端情况，系统才会问一句，用户可以取消——
-///     带 NOCONFIRMATION 反而会在同一情形下静默永久删除，那正是要避免的。
-///   · 另外先判驱动器类型：网络位置 / U 盘这类地方 Windows 自己也不保证有回收站，
-///     这类路径直接拒绝并给明确提示，而不是"删了就回不来"。
-///
-/// 每次操作前后都读一次 SHQueryRecycleBin 的条目数，写进日志 —— 这是"真的进了回收站"的硬证据。
+/// 每项单独请求回收。数量仅用于辅助诊断，成功依据是该项对应的 Windows 回收回执。
 /// </summary>
 internal static class RecycleBin
 {
@@ -35,7 +25,7 @@ internal static class RecycleBin
 
     // ---------------- 公开操作 ----------------
 
-    /// <summary>把一批路径移到回收站。UI 线程可调用（小文件是毫秒级），调用方自行决定要不要放后台。</summary>
+    /// <summary>由 Dock 在后台调用。Shell 文件操作须在 STA 上执行。</summary>
     public static Outcome MoveToRecycleBin(IEnumerable<string> paths, IntPtr ownerHwnd)
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -45,8 +35,6 @@ internal static class RecycleBin
             result.Message = "没有可移到回收站的项目";
             return result;
         }
-
-        // ① 驱动器检查：只有固定磁盘才保证有回收站
         foreach (var p in list)
         {
             var why = WhyCannotRecycle(p);
@@ -56,44 +44,47 @@ internal static class RecycleBin
             return result;
         }
 
-        var existing = list.Where(p => File.Exists(p) || Directory.Exists(p)).ToList();
-        if (existing.Count == 0)
+        void Execute()
         {
-            result.Message = "文件已经不在了";
-            return result;
+            try
+            {
+                var roots = list.Select(DriveRoot).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                result.ItemsBefore = roots.Sum(root => QueryItems(root));
+                foreach (var path in list)
+                {
+                    if (!Path.Exists(path))
+                    {
+                        result.Message = $"找不到或无法访问 {Path.GetFileName(path)}。";
+                        break;
+                    }
+                    bool ok = ShellRecycle.TryMove(path, ownerHwnd, out var detail);
+                    RunLog.AppendFly($"trash: item {result.Moved + 1}/{list.Count} {detail}");
+                    if (!ok)
+                    {
+                        result.Message = $"未确认 {Path.GetFileName(path)} 已回收，请核对原位置和回收站。";
+                        break;
+                    }
+                    result.Moved++;
+                }
+                result.ItemsAfter = roots.Sum(root => QueryItems(root));
+                result.Ok = result.Moved == list.Count;
+            }
+            catch (Exception ex)
+            {
+                result.Message = $"回收中断（0x{ex.HResult:X}），请核对原位置和回收站。";
+            }
         }
 
-        var roots = existing.Select(DriveRoot).Where(r => r.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        result.ItemsBefore = roots.Sum(r => QueryItems(r));
-
-        var op = new SHFILEOPSTRUCT
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) Execute();
+        else
         {
-            hwnd = ownerHwnd,
-            wFunc = FO_DELETE,
-            // 多个路径用 '\0' 分隔、末尾再来一个 '\0'（这是 SHFileOperation 的老式约定）
-            pFrom = string.Join("\0", existing) + "\0\0",
-            fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI,
-        };
-        var hr = SHFileOperationW(ref op);
-        result.ItemsAfter = roots.Sum(r => QueryItems(r));
-
-        if (hr != 0 || (op.fAnyOperationsAborted & 0xFFFF) != 0)
-        {
-            result.Message = hr != 0 ? $"系统拒绝了这个操作（错误码 0x{hr:X}）" : "操作被取消了";
-            return result;
+            var worker = new Thread(Execute) { IsBackground = true, Name = "MacDock.Recycle" };
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+            worker.Join();
         }
-
-        // ② 用文件系统的真实状态确认：源文件必须已经不在了
-        var gone = existing.Count(p => !File.Exists(p) && !Directory.Exists(p));
-        result.Moved = gone;
-        if (gone == 0)
-        {
-            result.Message = "文件没有被移走（可能被占用）";
-            return result;
-        }
-        result.Ok = true;
-        result.Message = gone == existing.Count ? "已移到回收站" : $"移到回收站 {gone}/{existing.Count}";
+        result.Message = result.Ok ? $"已逐项确认 {result.Moved} 项进入回收站。" :
+            $"已确认回收 {result.Moved}/{list.Count} 项。{result.Message}";
         return result;
     }
 
@@ -106,10 +97,17 @@ internal static class RecycleBin
             if (path.StartsWith(@"\\", StringComparison.Ordinal))
             {
                 if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
-                    return path.Contains("UNC", StringComparison.OrdinalIgnoreCase) ? "网络位置的文件无法放进回收站，已取消" : null;
+                    return "暂不支持设备路径或扩展路径，已取消";
                 return "网络位置的文件无法放进回收站，已取消";
             }
+            if (!Path.IsPathFullyQualified(path) || path.AsSpan(2).Contains(':'))
+                return "请使用本机文件的完整路径";
             var root = DriveRoot(path);
+            var full = Path.GetFullPath(path);
+            if (full.Length == root.Length ||
+                full.StartsWith(root + @"$Recycle.Bin\", StringComparison.OrdinalIgnoreCase) ||
+                full.Equals(root + "$Recycle.Bin", StringComparison.OrdinalIgnoreCase))
+                return "不能回收磁盘根目录或回收站本身";
             if (root.Length == 0) return "路径不在任何磁盘上";
             var type = new DriveInfo(root).DriveType;
             return type switch
@@ -172,19 +170,6 @@ internal static class RecycleBin
 
     // ---------------- P/Invoke ----------------
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct SHFILEOPSTRUCT
-    {
-        public IntPtr hwnd;
-        public uint wFunc;
-        public string pFrom;
-        public string? pTo;
-        public ushort fFlags;
-        public int fAnyOperationsAborted;
-        public IntPtr hNameMappings;
-        public string? lpszProgressTitle;
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     struct SHQUERYRBINFO
     {
@@ -194,18 +179,11 @@ internal static class RecycleBin
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    static extern int SHFileOperationW(ref SHFILEOPSTRUCT op);
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern int SHQueryRecycleBinW(string? rootPath, ref SHQUERYRBINFO info);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern int SHEmptyRecycleBinW(IntPtr hwnd, string? rootPath, uint flags);
 
-    const uint FO_DELETE = 0x0003;
-    const ushort FOF_ALLOWUNDO = 0x0040;
-    const ushort FOF_SILENT = 0x0004;
-    const ushort FOF_NOERRORUI = 0x0400;
     const uint SHERB_NOCONFIRMATION = 0x00000001;
     const uint SHERB_NOPROGRESSUI = 0x00000002;
     const uint SHERB_NOSOUND = 0x00000004;
