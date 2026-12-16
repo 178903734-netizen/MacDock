@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-15（新功能：设置「点图标收起窗口」—— 再点一下最前面应用的 Dock 图标，整组窗口缩回图标）
+
+### 需求
+非台前调度下，希望点 Dock 图标也能把窗口收进图标里（以前只有点最小化按钮才缩），并且要有开关；
+多窗口应用要有一个说得通的统一做法。
+
+### 做法
+- 设置 → 系统 新增开关「点图标收起窗口」（默认关）。关着时点图标与以前完全一致；
+  台前调度开着时不生效（`_stage` 分支一行未动）。
+- 只在「点 Dock 图标」这条入口（`OnMouseUp` → `ActivateEntry(entry, fromIcon: true)`）生效，
+  启动台和右键菜单不受影响；忙时排队的点击也记住来源。
+- 多窗口整组收放（`HandleClickCollapse` / `CollapseGroup` / `RestoreGroup`）：
+  - 全部在屏幕上且应用在最前面 → 全部最小化：最前面的窗口播 genie（复用 `PlayMinimizeFly`），
+    其余窗口同一时刻静默最小化（先关系统过渡、登记 `_selfMinimizing`，`EndMinAnim` 统一还回去）。
+  - 全部缩着 → 整组还原：列表第一个窗口走原有 `AnimateRestore`，其余直接 `RestoreWindow` 出现。
+  - 只缩了一部分 → 保持原行为只还原那一个；不在最前面 → 保持原激活；没运行 → 保持原启动。
+  - 「应用在最前面」用 `_lastExternalForeground` 兜底：点 Dock 时前台可能先变成 Dock 自己。
+- 代码：`AppSettings.cs`（ClickIconCollapse）、`SettingsWindow.xaml` / `.xaml.cs`、`DockWindow.xaml.cs`。
+
+### 验证（2026-12-15，Release 构建 0 error；用临时 3 窗口 WinForms 探针实测）
+- 开关关闭 + 应用在前台：点图标窗口全部不动（无 `collapse:` 日志）；不在前台时照旧激活。
+- 开关开启：全在屏幕 + 前台 → `collapse: play ... silent=2` → 3 窗全部最小化；
+  再点 → `collapse: group restore ... direct=2` + `restore: ... source=snapshot` → 3 窗全部还原。
+- 只缩一个 → `collapse: partial ... -> 只还原那一个`，只还原那一个。
+- 不在前台 → `collapse: not front ... -> activate`，只激活不收起。
+- 台前调度开启 → 仍走 `stage: dock click ...`，无 `collapse:` 行为。
+
 ## 2026-12-14（晚：应用组组卡常驻 —— 点了成员卡不再丢掉整组入口）
 
 ### 需求

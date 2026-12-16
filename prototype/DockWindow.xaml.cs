@@ -100,6 +100,9 @@ public partial class DockWindow : Window
     private double? _mouseX;
     private double _barBaseLeft, _barBaseRight;   // 静止时底座左右边界（窗口坐标，DIP）
     private IntPtr _hwnd;
+    /// <summary>最近一个别的前台顶层窗口（不含本进程）。点 Dock 图标时前台可能先变成 Dock 自己，
+    /// 判断"这个应用在最前面"要用它兜底（见 ForegroundRootForCollapse）。</summary>
+    private IntPtr _lastExternalForeground;
 
     /// <summary>
     /// 屏幕右侧被顶栏（底部模式）占用的宽度（DIP），0 = 没被占用，Dock 照常居中。
@@ -2145,6 +2148,8 @@ public partial class DockWindow : Window
         {
             if (hwnd == IntPtr.Zero) return;
             if (idObject != 0 || idChild != 0) return;   // OBJID_WINDOW=0：只看顶层窗口本身
+            // 最近一个别的前台窗口（这条钩子带 SKIPOWNPROCESS，不会记到 Dock 自己）
+            if (evt == Native.EVENT_SYSTEM_FOREGROUND) _lastExternalForeground = hwnd;
             // 台前调度：新窗口一出现就立刻通知它（别等 150ms 合并刷新后的 300ms 轮询）——
             // 晚一步就是"窗口先在桌面上闪一下，然后再被挪上舞台"。
             if (evt == Native.EVENT_OBJECT_CREATE || evt == Native.EVENT_OBJECT_SHOW ||
@@ -4357,7 +4362,7 @@ public partial class DockWindow : Window
         // 单个动作失败只写日志，绝不能让桌面上的任务栏被"顺手恢复"（表现为 Dock 突然消失）。
         try
         {
-            ActivateEntry(_visuals[idx].Entry);
+            ActivateEntry(_visuals[idx].Entry, fromIcon: true);
         }
         catch (Exception ex)
         {
@@ -5030,7 +5035,199 @@ public partial class DockWindow : Window
         try { _stage.PreemptStageForLaunch(); } catch { /* 抢先失败不影响启动 */ }
     }
 
-    private void ActivateEntry(DockEntry entry)
+    // ---------------- 点图标收起窗口 / 整组还原（设置「点图标收起窗口」，默认关）----------------
+    //
+    // 开关开着且台前调度关着时，再点一下"最前面那个应用"的 Dock 图标 = 把这一组窗口整组收起：
+    //   · 全部在屏幕上 且 应用在最前面 → 全部最小化（最前面那个播 genie，其余同一时刻静默最小化）
+    //   · 全部缩着 → 整组还原（一个窗口播从图标长回来的动画，其余直接出现）
+    //   · 只缩了一部分 → 不接管，保持原来的"只还原那一个"
+    //   · 应用不在最前面 → 不接管，保持原来的激活；没运行 → 不接管，保持原来的启动
+    // 台前调度开着时调用方已经先走 _stage 分支，这里再兜一层，绝不碰它。
+
+    private bool HandleClickCollapse(DockEntry entry)
+    {
+        if (!AppSettings.Current.ClickIconCollapse) return false;      // 开关关着：和以前完全一样
+        if (StageManagerOn) return false;                              // 台前调度开着不生效
+        if (entry.IsLaunchpad || entry.IsTrash) return false;
+        var wins = entry.Windows;
+        if (wins.Count == 0) return false;                             // 没运行 → 走原来的启动
+
+        var iconic = wins.Where(w => Native.IsIconic(w.Hwnd)).Select(w => w.Hwnd).ToList();
+        var shown = wins.Where(w => !Native.IsIconic(w.Hwnd)).Select(w => w.Hwnd).ToList();
+        if (iconic.Count > 0 && shown.Count > 0)
+        {
+            RunLog.AppendFly($"collapse: partial {entry.Name} shown={shown.Count} minimized={iconic.Count} -> 只还原那一个");
+            return false;                                              // 只缩了一部分：保持原行为
+        }
+        if (shown.Count == 0)
+        {
+            RestoreGroup(entry, iconic);                               // 全部缩着 → 整组还原
+            return true;
+        }
+
+        // 全部在屏幕上：只有应用窗口在最前面时点图标才收起；不在最前面 → 不接管（走原来的激活）
+        var fgRoot = ForegroundRootForCollapse();
+        var front = shown.FirstOrDefault(h => h == fgRoot);
+        if (front == IntPtr.Zero)
+        {
+            RunLog.AppendFly($"collapse: not front {entry.Name} fg={fgRoot} -> activate");
+            return false;
+        }
+        CollapseGroup(entry, front, shown);
+        return true;
+    }
+
+    /// <summary>
+    /// 判断"哪个窗口在最前面"用的根窗口。点 Dock 图标时前台可能先变成了 Dock 自己（同进程），
+    /// 那种情况用最近一个别的前台窗口兜底 —— 否则"应用本来在最前面"会被误判成不在前台。
+    /// </summary>
+    private IntPtr ForegroundRootForCollapse()
+    {
+        var fg = Native.GetForegroundWindow();
+        if (fg != IntPtr.Zero)
+        {
+            Native.GetWindowThreadProcessId(fg, out var pid);
+            if (pid == (uint)Environment.ProcessId) fg = _lastExternalForeground;
+        }
+        if (fg == IntPtr.Zero) return IntPtr.Zero;
+        var root = Native.GetAncestor(fg, Native.GA_ROOT);
+        return root != IntPtr.Zero ? root : fg;
+    }
+
+    /// <summary>整组收起：最前面那个窗口播 genie 缩回图标，其余窗口同一时刻静默最小化（系统过渡先关掉）。</summary>
+    private void CollapseGroup(DockEntry entry, IntPtr frontHwnd, List<IntPtr> hwnds)
+    {
+        var others = hwnds.Where(h => h != frontHwnd).ToList();
+        var iconPx = IconScreenRectPx(entry);
+        (BitmapSource Shot, Rect RectPx)? state = null;
+        if (iconPx != null)
+        {
+            try { state = RunningApps.CaptureWindow(frontHwnd); } catch { state = null; }
+        }
+        RunLog.AppendFly($"collapse: click {entry.Name} windows={hwnds.Count} front={frontHwnd} " +
+                         $"icon={iconPx != null} shot={state != null}");
+
+        // 系统过渡全关：替身演 genie 时系统不能再播一段；其余窗口要"同一时刻静默"缩走
+        foreach (var h in hwnds) DisableTransitions(h);
+        // 收走过程中系统会发 MINIMIZESTART：先全部登记成"自己收的"，
+        // 事件路径（AnimateMinimize）就不会再补动画/抢拍 —— 否则会多播或存到坏快照
+        foreach (var h in hwnds) _selfMinimizing.Add(h);
+
+        if (iconPx == null || state == null || ShotTooDark(state.Value.Shot, frontHwnd, "collapse"))
+        {
+            // 没画面/没图标/黑帧：不演 genie，整组静默最小化（不叠系统动画，也不闪黑帧）
+            RunLog.AppendFly($"collapse: no anim -> silent minimize all windows={hwnds.Count}");
+            foreach (var h in hwnds) Native.MinimizeWindow(h);
+            _selfMinimizing.Remove(frontHwnd);
+            EnableTransitions(frontHwnd);
+            ReleaseGroupSilentLater(others, 250);
+            RefreshRunning();
+            return;
+        }
+
+        var (shot, rectPx) = state.Value;
+        RunningApps.StoreSnapshot(frontHwnd, shot, rectPx);   // 还原时复用同一对（画面+落点）
+
+        if (!BeginMinAnim(frontHwnd))
+        {
+            // 去重/忙挡住这段动画：点击已经发生，窗口必须真的收回去
+            RunLog.AppendFly($"collapse: anim skipped (busy/dedupe) -> silent minimize all");
+            foreach (var h in hwnds) Native.MinimizeWindow(h);
+            _selfMinimizing.Remove(frontHwnd);
+            EnableTransitions(frontHwnd);
+            ReleaseGroupSilentLater(others, 250);
+            RefreshRunning();
+            return;
+        }
+
+        var icon = iconPx.Value;
+        RunLog.AppendFly($"collapse: play {entry.Name} front={frontHwnd} from={rectPx.Left:0},{rectPx.Top:0} " +
+                         $"{rectPx.Width:0}x{rectPx.Height:0} to={icon.Left:0},{icon.Top:0} {icon.Width:0}x{icon.Height:0} " +
+                         $"shot={shot.PixelWidth}x{shot.PixelHeight} silent={others.Count}");
+
+        // 静默窗口的标记/系统过渡由 EndMinAnim → ReleaseGroupSilent 一起还回去（外加安全网定时器）
+        _groupSilentMin.AddRange(others);
+        ArmGroupSilentSafety();
+
+        // 替身先盖住最前面那个窗口 → 真窗口最小化（系统过渡已关）→ 同一时刻其余窗口静默最小化 → 播 genie
+        PlayMinimizeFly(frontHwnd, shot, rectPx, icon,
+            () => Native.MinimizeWindow(frontHwnd),
+            () =>
+            {
+                foreach (var h in others)
+                {
+                    try { if (!Native.MinimizeWindow(h)) RunLog.AppendFly($"collapse: silent minimize failed hwnd={h}"); }
+                    catch (Exception ex) { RunLog.AppendFly($"collapse: silent minimize err hwnd={h} {ex.Message}"); }
+                }
+            });
+    }
+
+    /// <summary>整组还原：一个窗口播"从图标长回来"的动画（沿用原有 AnimateRestore 的全部兜底），其余直接出现。</summary>
+    private void RestoreGroup(DockEntry entry, List<IntPtr> iconicHwnds)
+    {
+        var wins = entry.Windows.Where(w => iconicHwnds.Contains(w.Hwnd)).ToList();
+        if (wins.Count == 0) return;
+        var primary = wins[0];
+        var others = wins.Skip(1).Select(w => w.Hwnd).ToList();
+        RunLog.AppendFly($"collapse: group restore {entry.Name} windows={wins.Count} anim={primary.Hwnd} direct={others.Count}");
+
+        // 先直接把其余窗口放出来（系统过渡临时关掉：直接出现，不和动画叠两段）
+        foreach (var h in others)
+        {
+            try
+            {
+                DisableTransitions(h);
+                if (!Native.RestoreWindow(h)) RunLog.AppendFly($"collapse: direct restore failed hwnd={h}");
+                Native.DwmFlush();
+            }
+            catch (Exception ex) { RunLog.AppendFly($"collapse: direct restore err hwnd={h} {ex.Message}"); }
+            finally { EnableTransitions(h); }
+        }
+
+        // 主窗口走原来的还原动画；它内部遇到忙/高权限/没画面都会自己退回系统还原，
+        // 不会把已经放出来的窗口再收回去
+        AnimateRestore(entry, primary);
+    }
+
+    /// <summary>整组收起时被"静默最小化"的其它窗口（等动画收尾/延时后清标记并还回系统过渡）。</summary>
+    private readonly List<IntPtr> _groupSilentMin = new();
+
+    private void ReleaseGroupSilent()
+    {
+        if (_groupSilentMin.Count == 0) return;
+        foreach (var h in _groupSilentMin)
+        {
+            _selfMinimizing.Remove(h);
+            EnableTransitions(h);
+        }
+        RunLog.AppendFly($"collapse: silent windows released count={_groupSilentMin.Count}");
+        _groupSilentMin.Clear();
+    }
+
+    private void ReleaseGroupSilentLater(List<IntPtr> hwnds, int delayMs)
+    {
+        if (hwnds.Count == 0) return;
+        foreach (var h in hwnds) if (!_groupSilentMin.Contains(h)) _groupSilentMin.Add(h);
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(delayMs) };
+        timer.Tick += (_, _) => { timer.Stop(); ReleaseGroupSilent(); };
+        timer.Start();
+    }
+
+    /// <summary>安全网：genie 动画异常没回调 EndMinAnim 时，别让静默窗口的过渡一直关着。</summary>
+    private void ArmGroupSilentSafety()
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (_groupSilentMin.Count == 0) return;
+            RunLog.AppendFly("collapse: safety release silent windows");
+            ReleaseGroupSilent();
+        };
+        timer.Start();
+    }
+
+    private void ActivateEntry(DockEntry entry, bool fromIcon = false)
     {
         // 点了就算看过了：这个应用在 Dock 上的未读角标整条清空（含被下面"排队重试"分支挡住的点击）
         ClearAppBadge(entry);
@@ -5061,11 +5258,16 @@ public partial class DockWindow : Window
                 return;
             }
             _pendingActivate = entry;
+            _pendingActivateFromIcon = fromIcon;
             _restoreQueueBusy = true;
             RunLog.AppendFly($"click: queued {entry.Name} busy=(restore={_busyRestoring},min={_busyMinAnim},layer={_animLayerBusy})");
             RetryQueuedActivate(1);
             return;
         }
+
+        // 「点图标收起窗口」开关（默认关）：只接管点 Dock 图标这一条入口，台前调度开着时不生效。
+        // 开关关着时下面这里直接返回 false，行为和以前完全一样。
+        if (fromIcon && HandleClickCollapse(entry)) return;
 
         // 多窗口应用：优先把"被最小化"的那个窗口捞回来（以前要求全部最小化才走还原，
         // 一个可见 + 一个最小化时，被最小化的窗口从 Dock 再也点不出来）。
@@ -5154,6 +5356,7 @@ public partial class DockWindow : Window
     }
 
     private DockEntry? _pendingActivate;
+    private bool _pendingActivateFromIcon;
     private bool _restoreQueueBusy;
 
     // ---------------- 启动台（Launchpad）----------------
@@ -5615,6 +5818,7 @@ public partial class DockWindow : Window
                 }
                 RunLog.AppendFly($"click: queue timeout {queued.Name} (still busy) -> system activate");
                 _pendingActivate = null;
+                _pendingActivateFromIcon = false;
                 _restoreQueueBusy = false;
                 var win = queued.Windows.FirstOrDefault(w => w.Minimized) ?? queued.Windows.FirstOrDefault();
                 if (win != null) RunningApps.Activate(win.Hwnd);
@@ -5622,9 +5826,11 @@ public partial class DockWindow : Window
             }
 
             _pendingActivate = null;
+            var fromIcon = _pendingActivateFromIcon;
+            _pendingActivateFromIcon = false;
             _restoreQueueBusy = false;
             RunLog.AppendFly($"click: queue replay {queued.Name} attempt={attempt}");
-            ActivateEntry(queued);
+            ActivateEntry(queued, fromIcon);
         };
         timer.Start();
     }
@@ -6626,6 +6832,7 @@ public partial class DockWindow : Window
         _animLayerBusy = false;
         _selfMinimizing.Remove(hwnd);
         EnableTransitions(hwnd);      // 替身演完了，系统过渡要还给这个窗口（最大化还要用系统动画）
+        ReleaseGroupSilent();         // 整组收起时静默最小化的其它窗口：一起清标记、还过渡
         RefreshRunning();
     }
 

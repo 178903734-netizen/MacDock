@@ -315,6 +315,7 @@ public partial class SettingsWindow : Window
 
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
+            ClickCollapseSwitch.IsChecked = s.ClickIconCollapse;
 
             // 台前调度缩略图列贴哪一侧（开着时切换会带动画滑过去）
             StageSideLeft.IsChecked = !s.StageStackRight;
@@ -599,6 +600,17 @@ public partial class SettingsWindow : Window
         TaskbarSwitch.IsChecked = !dock.TaskbarVisible;
         _loading = false;
         StatusText.Text = hide ? "已隐藏 Windows 任务栏" : "已把 Windows 任务栏放回来";
+    }
+
+    private void OnClickCollapseClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var on = ClickCollapseSwitch.IsChecked == true;
+        AppSettings.Current.ClickIconCollapse = on;
+        Touch(true);
+        StatusText.Text = on
+            ? "已开启「点图标收起窗口」：再点一下最前面应用的 Dock 图标，窗口就缩回去"
+            : "已关闭「点图标收起窗口」";
     }
 
     private void OnResetClick(object sender, RoutedEventArgs e)

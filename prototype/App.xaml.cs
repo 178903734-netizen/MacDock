@@ -2830,6 +2830,10 @@ public partial class App : Application
                 ShadowPx = 16 * dpi, ShadowAlpha = 0.30,
                 Z = 20,              // 画在普通卡之后
                 HitTest = true,
+                // 和正式运行一致：组卡右上角也有 ✕（解散组合）
+                CloseTexKey = closeTex,
+                CloseHotTexKey = closeHotTex,
+                CloseRatio = Math.Max(0.04, 19 * dpi / Math.Max(1, setCard.Width)),
                 Decals = setDecals.ToArray(),
             });
             layer.Show(true, false);
@@ -2919,12 +2923,51 @@ public partial class App : Application
             cardClicks = 0;
             Native.SendMessageW(layer.BackHwnd, 0x0201, new IntPtr(1),
                 Lp(cc.X - backRect.Left, cc.Y - backRect.Top));
-            var closeClickOk = closeFired == 10 && cardClicks == 0;
+            var closeClickFired = closeFired;      // 后面组卡 ✕ 会复用 closeFired，日志要留这一拍的 id
+            var closeClickOk = closeClickFired == 10 && cardClicks == 0;
 
             // (e) 指针移开：✕ 要淡出、不再可点
             layer.NotifyPointer(emptyX, emptyY);
             Thread.Sleep(500);
             var closeGone = layer.HitCloseId(cc.X, cc.Y) == 0;
+
+            // ---- 应用组卡片右上角 ✕（解散组合）：和普通卡同一套通用逻辑 ----
+            // 平时不显示 → 指针挪到组卡右上角淡入 → 点它发 CloseRequested(组卡 id=30，不是普通卡点击)
+            var scc = layer.CloseBadgeCenterOf(30) ?? (0, 0);
+            var setCornerOk = scc.X > setCard.Right - setCard.Width * 0.30 && scc.X < setCard.Right &&
+                              scc.Y > setCard.Top && scc.Y < setCard.Top + setCard.Height * 0.30;
+            // (a) 指针在普通卡中间：组卡 ✕ 不该出现
+            layer.NotifyPointer(insideX, insideY);
+            Thread.Sleep(260);
+            var setCloseIdle = layer.HitCloseId(scc.X, scc.Y);
+            // (b) 指针挪到组卡右上角：✕ 淡入，命中 id=30
+            layer.NotifyPointer(scc.X, scc.Y);
+            Thread.Sleep(420);
+            var setCloseShown = layer.HitCloseId(scc.X, scc.Y);
+            Native.DwmFlush();
+            Thread.Sleep(120);
+            // (c) 截图留证据：组卡 ✕ 显出来的样子
+            BitmapSource? setShot = null;
+            try
+            {
+                var sLeft = Math.Max(0, setCard.Left - 16 * dpi);
+                var sTop = Math.Max(0, setCard.Top - 16 * dpi);
+                setShot = RunningApps.CaptureScreen(new Rect(sLeft, sTop,
+                    setCard.Width + 32 * dpi, setCard.Height + 32 * dpi));
+            }
+            catch { /* 截图失败只影响留证，不影响断言 */ }
+            // (d) 点组卡 ✕：CloseRequested(30)，且不能当成"点组卡切换整组"
+            cardClicks = 0;
+            closeFired = 0;
+            Native.SendMessageW(layer.BackHwnd, 0x0201, new IntPtr(1),
+                Lp(scc.X - backRect.Left, scc.Y - backRect.Top));
+            var setCloseClickOk = closeFired == 30 && cardClicks == 0;
+            // (e) 指针移开：组卡 ✕ 淡出、不再可点
+            layer.NotifyPointer(emptyX, emptyY);
+            Thread.Sleep(520);
+            var setCloseGone = layer.HitCloseId(scc.X, scc.Y) == 0;
+            var setCloseOk = setCornerOk && setCloseIdle == 0 && setCloseShown == 30 &&
+                             setCloseClickOk && setCloseGone;
 
             layer.Show(false, false);
             if (shot == null)
@@ -2939,6 +2982,18 @@ public partial class App : Application
                 var enc = new PngBitmapEncoder();
                 enc.Frames.Add(BitmapFrame.Create(shot));
                 enc.Save(fs);
+            }
+            var setShotPath = Path.Combine(RunLog.Dir, "stage-selftest-set.png");
+            if (setShot != null)
+            {
+                try
+                {
+                    using var fs2 = File.Create(setShotPath);
+                    var enc2 = new PngBitmapEncoder();
+                    enc2.Frames.Add(BitmapFrame.Create(setShot));
+                    enc2.Save(fs2);
+                }
+                catch { /* 留证失败不影响断言 */ }
             }
             var hitOk = htInside == 1 && htOutside == -1;
             // ---- 应用组卡片像素检查：深色底板 + 里面有内容（不是一块纯色）----
@@ -2990,12 +3045,17 @@ public partial class App : Application
             var closeOk = inCorner && closeIdle == 0 && closeShown == 10 && closeClickOk && closeGone;
             RunLog.AppendFly($"stage selftest: close badge at=({cc.X},{cc.Y}) corner dx={cornerDx:0} dy={cornerDy:0} " +
                              $"inCorner={inCorner} idleHit={closeIdle}(want 0) shownHit={closeShown}(want 10) " +
-                             $"click={closeFired}(want 10) cardClicksOnBadge={cardClicks}(want 0) " +
+                             $"click={closeClickFired}(want 10) cardClicksOnBadge={cardClicks}(want 0) " +
                              $"gone={closeGone} VERDICT closeBadge={(closeOk ? "OK" : "FAIL")}");
+            RunLog.AppendFly($"stage selftest: set close badge at=({scc.X},{scc.Y}) " +
+                             $"setCard={setCard.Left:0},{setCard.Top:0} {setCard.Width:0}x{setCard.Height:0} " +
+                             $"inCorner={setCornerOk} idleHit={setCloseIdle}(want 0) shownHit={setCloseShown}(want 30) " +
+                             $"click={setCloseClickOk} gone={setCloseGone} " +
+                             $"VERDICT setCloseBadge={(setCloseOk ? "OK" : "FAIL")} shot={setShotPath}");
             RunLog.AppendFly($"stage selftest: ok drawn={drawn} cards={rects.Count} " +
                              $"card={layout.CardWidth:0}x C_{layout.CardLeft:0} -> {path} " +
                              $"({shot.PixelWidth}x{shot.PixelHeight})");
-            return drawn && hitOk && clickOk && closeOk && setCardOk && geom.Count == 0 ? 0 : 4;
+            return drawn && hitOk && clickOk && closeOk && setCardOk && setCloseOk && geom.Count == 0 ? 0 : 4;
         }
         catch (Exception ex)
         {

@@ -37,6 +37,11 @@ internal sealed class AppSettings
     public bool StageManager { get; set; } = false;
     /// <summary>台前调度缩略图列贴哪一侧：true = 右侧（舞台在左），false = 左侧（macOS 默认）。</summary>
     public bool StageStackRight { get; set; } = false;
+    /// <summary>
+    /// 点图标收起窗口：应用窗口在最前面时，再点一下它的 Dock 图标，整组窗口缩回图标里；
+    /// 全部缩着时再点一下整组还原。默认关闭（关着时点图标和以前完全一样）。台前调度开着时不生效。
+    /// </summary>
+    public bool ClickIconCollapse { get; set; } = false;
 
     // ---- 顶栏 ----
     /// <summary>

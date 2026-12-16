@@ -690,6 +690,21 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="点图标收起窗口" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="应用窗口在最前面时，再点一下它的 Dock 图标，窗口就缩回图标里；再点一下拉出来。台前调度开着时不生效。" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="ClickCollapseSwitch" Grid.Column="1" Style="{StaticResource Switch}"
+                                                          VerticalAlignment="Center" Click="OnClickCollapseClick" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
                                                 <TextBlock Style="{StaticResource RowLabel}" Text="台前调度缩略图位置" />
                                                 <TextBlock Style="{StaticResource RowHint}" Text="缩略图列贴屏幕左侧还是右侧（开着时切换会带动画滑过去）" />
                                             </StackPanel>

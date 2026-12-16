@@ -3540,6 +3540,20 @@ internal sealed class StageManager : IDisposable
     private void OnCardCloseRequested(int quadId)
     {
         if (!_enabled || _suspended) return;
+        // 应用组组卡右上角的 ✕：解散整个组合（只删组定义，成员窗口不关），
+        // 和右键菜单「解散应用组」走同一条 DissolveSet。
+        var setGroup = _groups.FirstOrDefault(g => g.IsSet && g.CardQuadId == quadId);
+        if (setGroup != null)
+        {
+            if (_busy || _mode != Mode.Idle)
+            {
+                RunLog.AppendFly($"stage: group close ignored (busy mode={_mode}) setId={setGroup.SetId}");
+                return;
+            }
+            RunLog.AppendFly($"stage: group close card quad={quadId} setId={setGroup.SetId}");
+            DissolveSet(setGroup.SetId);
+            return;
+        }
         var win = _wins.Values.FirstOrDefault(w => w.StackQuadId == quadId);
         if (win == null) return;
         if (_busy || _mode != Mode.Idle)
@@ -4511,7 +4525,7 @@ internal sealed class StageManager : IDisposable
     /// 应用组卡片（方案 A · 错开叠放）：成员窗口像一叠卡错开叠起来，最上层是活动成员，
     /// 后两层露边并压暗；右下角一排成员图标（没在运行的那个半透明）。
     /// 不用整块深色底板（那样像"黑板贴纸"）；只留一层很淡的底托，让错开处的缝隙不显得空。
-    /// 没有 ✕ —— 一键把一串软件全关掉不是这个右键菜单该干的事（组要解散走右键菜单）。
+    /// 右上角 ✕ = 解散整个组合（只删组定义，成员窗口不关），和右键菜单「解散应用组」同一条路。
     /// </summary>
     private StageQuad MakeSetCard(Group g, WRect r,
         double omega, double moveDelayMs, ref int z, ref int n, double staggerMs)
@@ -4533,7 +4547,10 @@ internal sealed class StageManager : IDisposable
             Omega = omega,
             MoveDelayMs = moveDelayMs + (staggerMs > 0 ? Math.Min(n++, 6) * staggerMs : 0),
             IconTexKey = 0,
-            CloseTexKey = 0,
+            // 右上角 ✕：悬停显隐 / 命中 / 点击全走 StageLayer 的通用逻辑（同普通窗口卡）
+            CloseTexKey = _closeTex,
+            CloseHotTexKey = _closeHotTex,
+            CloseRatio = _layout.CardWidth > 1 ? CloseBadgeDip * _layout.Dpi / _layout.CardWidth : 0.17,
             Decals = BuildSetDecals(g, r),
         };
     }
