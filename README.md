@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="docs/hero.webp" alt="MacDock v1.0.1 封面：Windows 秒变 Mac? —— 自研原生 Dock，装完就有 Mac 手感" width="100%" />
+<img src="docs/hero.webp" alt="MacDock v1.0.5 封面：Windows 秒变 Mac? —— 自研原生 Dock，装完就有 Mac 手感" width="100%" />
 
-# MacDock v1.0.1 — 让 Windows 也有一条像 macOS 的 Dock
+# MacDock v1.0.5 — 让 Windows 也有一条像 macOS 的 Dock
 
-**原生 C# / WPF · .NET 8 · DirectComposition GPU 合成 · 零 Electron · 安装包 10.49 MiB（11,003,506 字节） · 免管理员权限装进用户目录**
+**原生 C# / WPF · .NET 8 · DirectComposition GPU 合成 · 零 Electron · 安装包 10.81 MiB（11,337,842 字节） · 免管理员权限装进用户目录**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.1-0A84FF?style=for-the-badge)](https://macdock.meinb.com/)
+[![Version](https://img.shields.io/badge/Version-v1.0.5-0A84FF?style=for-the-badge)](https://macdock.meinb.com/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-5E5CE6?style=for-the-badge)](https://macdock.meinb.com/)
 [![Installer Size](https://img.shields.io/badge/Installer-10.49%20MiB-30D158?style=for-the-badge)](#为什么选-macdock)
 [![License](https://img.shields.io/badge/License-MIT-BF5AF2?style=for-the-badge)](LICENSE)
 
-[🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.1.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
+[🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.5.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
 
 <img src="docs/shot-desktop.webp" alt="MacDock 整屏界面示意：顶栏 + 桌面 + 居中排版的 Dock" width="100%" />
 
@@ -27,7 +27,7 @@
 
 市面上的桌面美化软件常见两类问题：一类是套壳浏览器，一个「桌面挂件」背后塞着整套 Chromium，开机就吃掉几百 MB 内存；另一类动辄上百 MB 安装包，还要往系统目录写文件、要求管理员权限，卸载后桌面残留一堆改动。
 
-**MacDock** 是**原生 .NET 8 + WPF** 桌面程序，直接和 Windows 的窗口管理器、DWM、DirectComposition 打交道，**没有 Electron、没有内嵌浏览器**；安装包 **10.49 MiB（11,003,506 字节）**，装进当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop`，**全程不需要管理员权限**；不注入其它进程、**不修改任何系统文件**，所有快捷方式与开机自启都写在 HKCU；正常退出、崩溃、甚至被任务管理器强杀，都会把任务栏与桌面工作区**还原成原样**。
+**MacDock** 是**原生 .NET 8 + WPF** 桌面程序，直接和 Windows 的窗口管理器、DWM、DirectComposition 打交道，**没有 Electron、没有内嵌浏览器**；安装包 **10.81 MiB（11,337,842 字节）**，装进当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop`，**全程不需要管理员权限**；不注入其它进程、**不修改任何系统文件**，所有快捷方式与开机自启都写在 HKCU；正常退出、崩溃、甚至被任务管理器强杀，都会把任务栏与桌面工作区**还原成原样**。
 
 ---
 
@@ -44,6 +44,7 @@
 - 🗑️ **常驻废纸篓**：拖文件进去 = 移入系统回收站（可还原，绝不永久删除），拖过来时盖子掀开、松手合上压扁回弹。
 - 🔁 **自动更新**：每 6 小时查一次更新清单，新版本弹横幅（每版只提示一次），下载后先校验 `sha256`，静默安装，新版本起不来自动回退上一版。
 - 🛡️ **任务栏随开随关、退出即还原**：默认隐藏 Windows 任务栏，右键 Dock 或顶栏一键切回原生任务栏；Dock 以 AppBar 注册，最大化窗口底边正好停在 Dock 上沿。
+- 🖥️ **最大化也像全屏一样**：在设置 → 系统里打开开关后，普通应用最大化铺满主屏时自动隐藏 Dock、顶栏与灵动岛，鼠标碰到屏幕边缘再唤出；默认关闭，开启后真正全屏的行为保持不变。
 - ⚙️ **设置中心改完即生效**：外观（深色 / 浅色 / 石墨 / 自定义背景图、不透明度、图标大小、放大强度）、顶栏逐项开关、开机自启与卡片列位置，改一项当场重画，写盘有防抖。
 
 ---
@@ -89,11 +90,11 @@
 | 架构 | 64 位 x64 |
 | 依赖 | .NET 8 Desktop Runtime（x64），**不随安装包附带**，安装程序会检查并提示 |
 | 权限 | 免管理员，装到当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop` |
-| 安装包 | v1.0.1 · 11,003,506 字节（10.49 MiB） |
-| SHA-256 | `3888e95e2fbdc12fd854a543ba72b4df80ccc7edd4baee9d6b0b5757ba63c2ea` |
+| 安装包 | v1.0.5 · 11,337,842 字节（10.81 MiB） |
+| SHA-256 | `99d1e1decc092df8d667ab1ed8b36d75404a0b15d8d54866cd2710b37e8878b8` |
 
 1. **装好 .NET 8 桌面运行时**：到微软官网下载 .NET 8 Desktop Runtime（x64），已经装过可跳过。
-2. **运行安装包**：[下载 MacDock-Setup-1.0.1.exe](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.1.exe)（装之前可以先核对上面的 sha256），可选安装位置，可勾选「开机自动启动」「桌面快捷方式」「开始菜单快捷方式」，全程不需要管理员权限。
+2. **运行安装包**：[下载 MacDock-Setup-1.0.5.exe](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.5.exe)（装之前可以先核对上面的 sha256），可选安装位置，可勾选「开机自动启动」「桌面快捷方式」「开始菜单快捷方式」，全程不需要管理员权限。
 3. **Dock 出现在屏幕底边**。
 
 **退出**：右键 Dock →「退出 Dock」，Windows 任务栏立刻恢复原样。
@@ -131,7 +132,7 @@ cd prototype
 dotnet build MacDockPrototype.csproj -c Release -r win-x64
 
 # 打安装包（产物：installer\dist\MacDock-Setup-<Version>.exe）
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.0.1
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.0.5
 ```
 
 `prototype\version.txt` 里的 `1.0.0` 是本地打包时的固定版本号；对外发布版本由 `-Version` 参数注入三个工程，不改这个文件。
