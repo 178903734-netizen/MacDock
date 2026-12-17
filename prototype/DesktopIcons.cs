@@ -16,6 +16,7 @@ namespace MacDockPrototype;
 /// </summary>
 internal static class DesktopIcons
 {
+    public static event Action? VisibilityChanged;
     /// <summary>"这次隐藏是 MacDock 干的"标记文件：退出 / 守护进程据此决定要不要恢复。</summary>
     static string Marker => Path.Combine(RunLog.Dir, "desktop-icons-hidden.by-macdock");
 
@@ -81,6 +82,7 @@ internal static class DesktopIcons
             // 标记写不了只影响"崩溃后能不能自动恢复"，不影响本次切换
         }
         RunLog.AppendFly($"deskicons: set visible={visible} -> now={now} hwnd=0x{list.ToInt64():X}");
+        VisibilityChanged?.Invoke();
         return now;
     }
 

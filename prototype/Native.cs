@@ -180,6 +180,13 @@ internal static class Native
         return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
+    internal static bool SendMediaKey(int direction)
+    {
+        ushort key = direction switch { -1 => 0xB1, 1 => 0xB0, _ => 0xB3 };
+        var inputs = new[] { KeyInput(key, false), KeyInput(key, true) };
+        return SendInput(2, inputs, Marshal.SizeOf<INPUT>()) == 2;
+    }
+
     /// <summary>
     /// 把窗口标成"工具窗"：系统任务视图（Win+Tab）、Alt+Tab、任务栏都不会再把 MacDock 自己的面板
     /// （Dock 条、顶栏、启动台、窗口预览、气泡、通知横幅）当成一个应用窗口列进去。

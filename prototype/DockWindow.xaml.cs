@@ -202,6 +202,7 @@ public partial class DockWindow : Window
         public bool Dynamic;
         public bool Pinned;               // 用户固定（拖拽/右键/配置文件），应用退出后仍保留
         public bool IsLaunchpad;          // 启动台入口（固定在最左边，不参与拖拽/持久化）
+        public bool IsDesktop;
         public bool IsTrash;              // 废纸篓（常驻最右边，不参与拖拽/持久化）
         /// <summary>动态项"第一次出现"的序号：重排时按它排，应用回来还是原来的位置。</summary>
         public long Order;
@@ -552,6 +553,7 @@ public partial class DockWindow : Window
         {
             // 台前调度缩略图列换边（设置页左/右）：相同值时 SetStackSide 自己会短路
             try { _stage?.SetStackSide(AppSettings.Current.StageStackRight); } catch { }
+            _stage?.SetOpenMode(AppSettings.Current.StageMode);
             if (!IsLoaded || _visuals.Count == 0)
             {
                 ReadSettingsIntoFields();     // 还没建图标：只记下参数，OnLoaded 布局时用
@@ -1023,6 +1025,20 @@ public partial class DockWindow : Window
                 };
                 menu.Items.Add(mi);
             }
+            menu.Items.Add(MenuSeparator());
+            foreach (var (mode, label) in new[] { (StageOpenMode.Classic, "经典模式"),
+                (StageOpenMode.Smart, "智能模式"), (StageOpenMode.Free, "自由模式") })
+            {
+                var item = new MenuItem { Header = AppSettings.Current.StageMode == mode ? label + "  ✓" : label,
+                    ToolTip = AppSettings.StageModeHint(mode) };
+                item.Click += (_, _) =>
+                {
+                    if (AppSettings.Current.StageMode == mode) return;
+                    AppSettings.Current.StageMode = mode;
+                    AppSettings.Current.Apply();
+                };
+                menu.Items.Add(item);
+            }
             menu.Closed += (_, _) =>
             {
                 // 点菜单项、Esc……WPF 自己关的也算数：钩子线程要立刻知道菜单已经没了
@@ -1101,6 +1117,7 @@ public partial class DockWindow : Window
             _dockRevealedInFullscreen = false;
         }
         _parkedForTaskbar = true;
+        CloseDesktopOverlays();
         _sliding = true;
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         if (dpi <= 0) dpi = 1;
@@ -1778,6 +1795,7 @@ public partial class DockWindow : Window
             RunLog.AppendFly("workarea: native taskbar reappeared during max-fill -> hide again");
         }
         if (_sliding || _exiting || _autoSlideBusy || _parkedForTaskbar) return;
+        if (_desktopPanel != null || _desktopDrag.IsEnabled) return;
 
         var fg = Native.GetForegroundWindow();
         // 启动台开着时前台就是它自己（全屏、无标题栏）：不算"全屏应用"，
@@ -1917,7 +1935,7 @@ public partial class DockWindow : Window
         for (var i = _entries.Count - 1; i >= 0; i--)
         {
             var e = _entries[i];
-            if (e.IsTrash) { insertAt = i; continue; }
+            if (e.IsTrash || e.IsDesktop) { insertAt = i; continue; }
             if (!e.Dynamic) break;                        // 固定区结束，插入点就在这里
             if (!e.Pinned && e.Order < entry.Order) break; // 已按序号排好
             insertAt = i;
@@ -2036,6 +2054,7 @@ public partial class DockWindow : Window
 
         // 废纸篓固定在最右边（用户要求：Dock 右侧常驻，拖任意文件进去 = 进系统回收站）
         _entries.Add(new DockEntry { Name = "废纸篓", IsTrash = true });
+        if (_desktopEntry != null) _entries.Insert(_entries.Count - 1, _desktopEntry);
 
         // 启动台图标预热：等 Dock 启动动画走完再慢慢抓，用户点启动台时就不用等图标了。
         // 顺手把应用列表也扫好（那次扫描 150ms，放这里比放在点击路径上好得多）。
@@ -2342,6 +2361,8 @@ public partial class DockWindow : Window
             if (idObject != 0 || idChild != 0) return;   // OBJID_WINDOW=0：只看顶层窗口本身
             // 最近一个别的前台窗口（这条钩子带 SKIPOWNPROCESS，不会记到 Dock 自己）
             if (evt == Native.EVENT_SYSTEM_FOREGROUND) _lastExternalForeground = hwnd;
+            if (evt is 0x000A or 0x000B) // EVENT_SYSTEM_MOVESIZESTART / MOVESIZEEND
+                Dispatcher.BeginInvoke(new Action(() => _stage?.OnTileMove(hwnd, evt == 0x000A)));
             // 台前调度：新窗口一出现就立刻通知它（别等 150ms 合并刷新后的 300ms 轮询）——
             // 晚一步就是"窗口先在桌面上闪一下，然后再被挪上舞台"。
             if (evt == Native.EVENT_OBJECT_CREATE || evt == Native.EVENT_OBJECT_SHOW ||
@@ -2443,6 +2464,7 @@ public partial class DockWindow : Window
     private void OnExternalDesktopSwitch()
     {
         if (_exiting || !IsLoaded) return;
+        CloseDesktopOverlays();
         _desktopSweep = true;
         _desktopSwitchInstant = true;
         _instantUntilMs = _clock.Elapsed.TotalMilliseconds + 800;
@@ -2702,6 +2724,7 @@ public partial class DockWindow : Window
         var gpu = _gpu;
         foreach (var e in gone)
         {
+            if (e.IsDesktop && _desktopEntry == null) ClearDesktopCards();
             if (!_gpuKeys.TryGetValue(e, out var key)) continue;
             gpu?.DropTexture(key);
             gpu?.DropTexture(key + 500000);    // 角标纹理（BadgeKeyFor）
@@ -2901,6 +2924,7 @@ public partial class DockWindow : Window
                 Key = GpuKeyFor(v.Entry),
                 BaseCenterPx = v.BaseCenter * dpi,
                 IsTrash = v.Entry.IsTrash,
+                IsDesktop = v.Entry.IsDesktop,
                 Running = v.Entry.Running,
                 IconTexKey = v.Entry.IsTrash ? -1 : GpuKeyFor(v.Entry),
                 Badge = BadgeOf(v.Entry),
@@ -3651,6 +3675,7 @@ public partial class DockWindow : Window
             }
             _gpu = layer;
             _gpu.WatchdogFixes = 0;
+            if (_desktopCards.Length > 0) PaintDesktopStack();
             RunLog.AppendFly("dock: gpu layer ready (dcomp dock render)");
         }
         catch (Exception ex)
@@ -3668,7 +3693,7 @@ public partial class DockWindow : Window
         var idx = HitIndex(p.X);
         if (idx < 0) return;
         if (_visuals[idx].Entry.IsLaunchpad) return;   // 启动台是入口，不参与拖拽
-        if (_visuals[idx].Entry.IsTrash) return;       // 废纸篓常驻末位，不参与拖拽排序
+        if (_visuals[idx].Entry.IsTrash || _visuals[idx].Entry.IsDesktop) return;
         // 先只"武装"：移动超过阈值才算拖拽，短按仍是点击
         _dragEntry = _visuals[idx].Entry;
         _dragVisual = _visuals[idx];
@@ -3698,7 +3723,7 @@ public partial class DockWindow : Window
         for (var i = 1; i < n; i++)
         {
             var v = _visuals[i];
-            if (i == _dragFromIndex || v.Entry.IsTrash) continue;
+            if (i == _dragFromIndex || v.Entry.IsTrash || v.Entry.IsDesktop) continue;
             // 用静止槽位中心（BaseCenter），不是当前视觉位置 —— 拖拽期间别的图标正在让位滑动
             if (xInBar > v.BaseCenter) target++;
         }
@@ -3760,6 +3785,7 @@ public partial class DockWindow : Window
     /// </summary>
     private void UpdateTip(double now)
     {
+        if (_desktopPanel != null) return;
         if (_mouseX == null) return;     // 离开 Dock 由 OnMouseLeave 处理
         var mx = _mouseX.Value;
         var idx = HitIndex(mx, loose: true);
@@ -3909,7 +3935,7 @@ public partial class DockWindow : Window
     /// </summary>
     private static bool IsPreviewCandidate(DockEntry entry)
     {
-        if (entry.IsTrash || entry.IsLaunchpad) return false;
+        if (entry.IsTrash || entry.IsLaunchpad || entry.IsDesktop) return false;
         foreach (var w in entry.Windows)
         {
             if (w.Hwnd == IntPtr.Zero) continue;
@@ -3923,6 +3949,7 @@ public partial class DockWindow : Window
     /// <summary>每帧调用：悬停计时 + 该收该弹。真正的收起判定在跟踪定时器里（光标可能已经不在 Dock 上）。</summary>
     private void UpdatePreview(double now)
     {
+        if (_desktopPanel != null) return;
         if (_mouseX == null) return;    // 光标已离开 Dock：预览的收放交给跟踪定时器
         if (_dragging || _busyRestoring || _busyMinAnim || _animLayerBusy)
         {
@@ -4465,7 +4492,8 @@ public partial class DockWindow : Window
             // 角标/通知联动失败不影响切换窗口
         }
         // 台前调度开着：点预览卡片 = 切到那一组（最小化的由它还原上舞台，别播 genie）
-        if (StageManagerOn && _stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath)) return;
+        if (StageManagerOn && _stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath, win.Hwnd,
+                Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))) return;
         // 台前调度开着时不要播 genie：它和舞台交接会叠成两段动画（界面闪一下）
         if (win.Minimized && !_busyRestoring && !_busyMinAnim && !_animLayerBusy && !StageManagerOn)
             AnimateRestore(entry, win);
@@ -4637,7 +4665,7 @@ public partial class DockWindow : Window
         {
             _entries.RemoveAt(from);
             // 启动台固定占 0 号位，废纸篓固定占末位：插入点只能在 [1, 末位-1] 之间
-            var maxInsert = _entries.Count - (_entries.Any(e => e.IsTrash) ? 1 : 0);
+            var maxInsert = _entries.Count - _entries.Count(e => e.IsTrash || e.IsDesktop);
             var insert = Math.Max(1, Math.Clamp(to, 0, Math.Max(1, maxInsert)));
             _entries.Insert(insert, entry);
             RunLog.AppendFly($"drag: reorder {entry.Name} {from}->{insert} (dropX={dropX:0})");
@@ -4672,9 +4700,13 @@ public partial class DockWindow : Window
     {
         var trash = _entries.FirstOrDefault(e => e.IsTrash);
         if (trash == null) return;
-        if (ReferenceEquals(_entries[^1], trash)) return;
-        _entries.Remove(trash);
-        _entries.Add(trash);
+        if (!ReferenceEquals(_entries[^1], trash))
+        {
+            _entries.Remove(trash);
+            _entries.Add(trash);
+        }
+        if (_desktopEntry != null && _entries[^2] != _desktopEntry && _entries.Remove(_desktopEntry))
+            _entries.Insert(_entries.Count - 1, _desktopEntry);
     }
 
     /// <summary>从 Dock 移除一项：固定的写配置；运行中的应用记住本次会话不再显示（退出后清空）。</summary>
@@ -4760,7 +4792,7 @@ public partial class DockWindow : Window
   </Setter>
 </Style>";
 
-    private ContextMenu CreateMenu()
+    internal static ContextMenu CreateMenu()
     {
         var menu = new ContextMenu
         {
@@ -4810,6 +4842,17 @@ public partial class DockWindow : Window
             return;
         }
 
+        if (entry.IsDesktop)
+        {
+            var open = new MenuItem { Header = "在资源管理器中打开" };
+            open.Click += (_,_) => DesktopStackWindow.OpenPath("shell:Desktop");
+            var show = new MenuItem { Header = "显示桌面图标" };
+            show.Click += (_,_) => RestoreDesktopIcons();
+            menu.Items.Add(open);
+            if (!DesktopIcons.IsVisible()) menu.Items.Add(show);
+            menu.IsOpen = true;
+            return;
+        }
         if (entry.IsTrash)
         {
             menu.Items.Add(new MenuItem { Header = "废纸篓", IsEnabled = false });
@@ -4862,6 +4905,14 @@ public partial class DockWindow : Window
         };
         menu.Items.Add(pin);
 
+        if (StageManagerOn && !string.IsNullOrWhiteSpace(entry.ExePath))
+        {
+            var (label, toggle) = AppSettings.Current.FloatingRuleItem(entry.ExePath);
+            var rule = new MenuItem { Header = label, ToolTip = "下次打开时保留当前布局。点侧边卡片仍可切换。" };
+            rule.Click += (_, _) => toggle();
+            menu.Items.Add(rule);
+        }
+
         // 打开 / 退出放在最底部（用户要求）：这是对"这个应用"最重的动作，和 macOS 一致
         var action = new MenuItem { Header = entry.Running ? "退出应用" : "打开" };
         action.Click += (_, _) =>
@@ -4880,7 +4931,10 @@ public partial class DockWindow : Window
     {
         var hasFiles = e.Data.GetDataPresent(DataFormats.FileDrop);
         var overTrash = hasFiles && IsOverTrash(e.GetPosition(Bar).X);
+        var overStack = hasFiles && OverDesktopStack(e);
+        HoverDesktopStack(overStack);
         e.Effects = !hasFiles ? DragDropEffects.None
+            : overStack ? DesktopStackWindow.TransferEffect(e, DesktopCatalog.Desktop, out _)
             : overTrash ? DragDropEffects.Move
             : DragDropEffects.Copy;
         if (overTrash != _dragOverTrash)
@@ -4894,6 +4948,7 @@ public partial class DockWindow : Window
     /// <summary>拖着东西离开了 Dock 窗口：别再让废纸篓一直掀着盖。</summary>
     private void OnDragLeave(object sender, DragEventArgs e)
     {
+        HoverDesktopStack(false);
         if (!_dragOverTrash) return;
         _dragOverTrash = false;
         SetTrashOpen(false);
@@ -4901,6 +4956,13 @@ public partial class DockWindow : Window
 
     private void OnDrop(object sender, DragEventArgs e)
     {
+        HoverDesktopStack(false);
+        if (OverDesktopStack(e))
+        {
+            DesktopStackWindow.AcceptDrop(e, DesktopCatalog.Desktop, _hwnd);
+            _desktopPanel?.Dismiss();
+            return;
+        }
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
         e.Handled = true;
 
@@ -5427,6 +5489,7 @@ public partial class DockWindow : Window
 
     private void ActivateEntry(DockEntry entry, bool fromIcon = false)
     {
+        if (entry.IsDesktop) { ToggleDesktopStack(); return; }
         // 点了就算看过了：这个应用在 Dock 上的未读角标整条清空（含被下面"排队重试"分支挡住的点击）
         ClearAppBadge(entry);
         // 通知中心那边也要把这个应用的通知算作已读，否则下一次轮询又把角标点亮
@@ -5444,7 +5507,8 @@ public partial class DockWindow : Window
             return;
         }
         // 台前调度开着时点图标 = 把这一组切上舞台（当前组已经在舞台上就是激活它）
-        if (_stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath)) return;
+        if (_stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath,
+                temporary: fromIcon && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))) return;
 
         // 替身层正被上一段动画占用时不能直接 return（用户只会感觉"点了没反应"）：
         // 排队 200ms 后重试，最多 3 次（≈600ms，覆盖一段 380+170ms 的还原动画）。
@@ -6946,6 +7010,8 @@ public partial class DockWindow : Window
     private IntPtr _claimThumbHwnd;
     private Rect _claimRectPx;   // 认领时窗口的屏幕矩形（up 时用它判断窗口有没有被拖动）
     private bool _claimFreshArmed;   // 本次认领已经用"新抓图"预盖过了（预盖用的旧图不能再盖回去）
+    // 台前调度跟踪的窗口：只关系统过渡 + 贴镜像，不走 Dock 的抓图/预盖；0x16 后镜像交给台前调度代理接班。
+    private bool _claimStage;
 
     // 启动/退出序列：任务栏截图替身 + Dock 滑动
     private TaskbarGhostWindow? _taskbarGhost;
@@ -7002,9 +7068,28 @@ public partial class DockWindow : Window
             // 台前调度开着时最小化 = 滑进缩略图列（不再播 genie）；
             // 它接管的同时会把该窗口的系统过渡关掉——认领如果正压在这扇窗口上必须撤掉，
             // 否则镜面替身会一直停在原地（用户 12-05 反馈的"图标消失/割裂"之一）。
-            if (_stage is { Enabled: true } && _stage.OnMinimize(hwnd))
+            // 台前调度轻量认领（自绘标题栏）：镜像不能立刻撤，否则在代理上屏前的这 ~100ms 里
+            // 窗口已经消失、桌面会闪一下；改为把镜像交给台前调度，代理画上第一帧后再撤。
+            var stageClaim = _pendingClaim != null && _pendingClaim.Value.Hwnd == hwnd && _claimStage;
+            if (_stage is { Enabled: true } && _stage.OnMinimize(hwnd, stageClaim ? OnStageMinimizeCovered : null))
             {
-                if (_pendingClaim != null && _pendingClaim.Value.Hwnd == hwnd) DropPendingClaim();
+                if (_pendingClaim != null && _pendingClaim.Value.Hwnd == hwnd)
+                {
+                    if (_claimStage)
+                    {
+                        _pendingClaim = null;
+                        _claimPressPt = null;
+                        _claimToken = null;
+                        _claimStage = false;
+                        _transitionsDisabledAt.Remove(hwnd);   // 过渡开关交给台前调度管
+                        if (_claimThumbHwnd == hwnd)
+                        {
+                            RunSafely(() => _mirror?.BringToTop());
+                            RunLog.AppendFly($"minhook: stage claim hit hwnd={hwnd} (mirror handed to stage)");
+                        }
+                    }
+                    else DropPendingClaim();
+                }
                 return;
             }
             AnimateMinimize(hwnd);
@@ -7088,6 +7173,8 @@ public partial class DockWindow : Window
         {
             _pendingClaim = null;
             _claimToken = null;
+            _claimPressPt = null;
+            _claimStage = false;
             PlayClaimedMinimize(hwnd, claim.Value.Prep);
             return;
         }
@@ -7184,8 +7271,10 @@ public partial class DockWindow : Window
     /// 之后 0x16 真的来了，说明点中的就是最小化——用这张图播 genie；
     /// 超时没来就 DropPendingClaim 把过渡还回去，窗口完全不受影响。
     /// 判据只有"点击在标题条右侧按钮区 + 随后窗口真的最小化了"，不猜按钮长什么样。
+    /// stageLight=true（台前调度跟踪的窗口）：不抓图/不预盖，只关过渡 + 贴镜像，
+    /// 0x16 后由 OnStageMinimizeCovered 在台前调度代理上屏时撤镜像。
     /// </summary>
-    private void TryClaimMinimize(IntPtr root, int x, int y)
+    private void TryClaimMinimize(IntPtr root, int x, int y, bool stageLight = false)
     {
         var rect = RunningApps.VisibleRectPx(root) ?? RunningApps.WindowRectPx(root);
         if (rect == null) return;
@@ -7204,16 +7293,19 @@ public partial class DockWindow : Window
         if (_animLayerBusy || _busyMinAnim || _busyRestoring) return;
 
         var screenShot = Native.GetForegroundWindow() == root;
-        var prep = Task.Run(() => RunningApps.CaptureWindow(root, screenShot));
+        var prep = stageLight ? null : Task.Run(() => RunningApps.CaptureWindow(root, screenShot));
         var token = _claimToken = new object();
         _pendingClaim = (root, prep, _clock.Elapsed.TotalMilliseconds);
+        _claimStage = stageLight;
         _claimRectPx = r;
         _claimPressPt = (x, y);
         // 真最小化时系统别播动画，替身自己播；没最小化就马上还回去。
         // （上一版曾改成"替身盖上之后才关"，结果替身来不及盖的那一类最小化全部退成系统动画，
         //  日志里吸入动画少了三成，已恢复：genie 优先，慢的那一类靠下面的快速兜底把空窗压到最短。）
         DisableTransitions(root);
-        RunLog.AppendFly($"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
+        RunLog.AppendFly(stageLight
+            ? $"minhook: stage claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)"
+            : $"minhook: claim candidate hwnd={root} at={x},{y} (caption-right, waiting 0x16)");
 
         // 镜像窗口紧贴在目标"下面"：窗口还在时被它完整挡住（看不见、也点不到，不影响 hover/按下），
         // 窗口被系统收走的那一帧由 DWM 自动露出 —— 不靠任何事件回调，所以没有空窗。
@@ -7234,19 +7326,22 @@ public partial class DockWindow : Window
         }
 
         _claimFreshArmed = false;
-        // 6683305 的预盖条件（刻意苛刻）：只用"3 秒内刚抓过的前台画面"，且矩形和当前窗口对得上
-        // （±4px）。拿不到合格素材就宁可不预盖——屏幕上不会多出任何东西，鼠标也不被挡，
-        // 点到的一直是真窗口。有合格素材才先盖上：0x16 到来时窗口在替身下面消失，看不到"先闪一下"。
-        var recent = RunningApps.GetFreshForeground(root, TimeSpan.FromSeconds(3));
-        if (recent != null &&
-            Math.Abs(recent.Value.RectPx.Left - r.Left) <= 4 && Math.Abs(recent.Value.RectPx.Top - r.Top) <= 4 &&
-            Math.Abs(recent.Value.RectPx.Width - r.Width) <= 4 && Math.Abs(recent.Value.RectPx.Height - r.Height) <= 4)
+        if (!stageLight && prep != null)
         {
-            WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(recent), token, stale: true);
-        }
+            // 6683305 的预盖条件（刻意苛刻）：只用"3 秒内刚抓过的前台画面"，且矩形和当前窗口对得上
+            // （±4px）。拿不到合格素材就宁可不预盖——屏幕上不会多出任何东西，鼠标也不被挡，
+            // 点到的一直是真窗口。有合格素材才先盖上：0x16 到来时窗口在替身下面消失，看不到"先闪一下"。
+            var recent = RunningApps.GetFreshForeground(root, TimeSpan.FromSeconds(3));
+            if (recent != null &&
+                Math.Abs(recent.Value.RectPx.Left - r.Left) <= 4 && Math.Abs(recent.Value.RectPx.Top - r.Top) <= 4 &&
+                Math.Abs(recent.Value.RectPx.Width - r.Width) <= 4 && Math.Abs(recent.Value.RectPx.Height - r.Height) <= 4)
+            {
+                WarmClaimTexture(root, Task.FromResult<(BitmapSource Shot, Rect RectPx)?>(recent), token, stale: true);
+            }
 
-        // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
-        WarmClaimTexture(root, prep, token);
+            // 新抓图到位后替换成最新画面（stale 逻辑防止旧图晚到盖回去）
+            WarmClaimTexture(root, prep, token);
+        }
         // 按下后 ClaimHoldMaxMs 内一直没等到 0x16 / 没抬起 = 不是最小化（长按、慢拖）：撤替身、还回系统过渡。
         // 抬起之后的 ClaimUpWaitMs 由 ArmClaimUpExpiry 另起一个计时（见 OnLlButtonUp）。
         // 不轮询、不开洞、不记 notmin——拿不准就让给系统，系统动画朴素但永不闪、永不吞点击。
@@ -7268,7 +7363,10 @@ public partial class DockWindow : Window
     {
         var token = _claimToken;
         if (token == null) return;
-        _ = Task.Delay((int)ClaimUpWaitMs).ContinueWith(_ =>
+        // 台前调度轻量认领：镜像要撑到 0x16 后由台前调度代理接班，给事件多留一点余量；
+        // 最大化/关闭/拖动由 8ms 看门狗和拖动取消先撤，不会傻等这段。
+        var waitMs = _claimStage ? 250 : ClaimUpWaitMs;
+        _ = Task.Delay((int)waitMs).ContinueWith(_ =>
         {
             try
             {
@@ -7289,6 +7387,7 @@ public partial class DockWindow : Window
         if (c == null) return;
         _pendingClaim = null;
         _claimPressPt = null;
+        _claimStage = false;
 
         var shown = _claimLayerShown;
         if (shown != null && shown.Value.Hwnd == c.Value.Hwnd)
@@ -7307,6 +7406,32 @@ public partial class DockWindow : Window
 
         EnableTransitions(c.Value.Hwnd);
         RunLog.AppendFly($"minhook: claim expired hwnd={c.Value.Hwnd} (no 0x16)");
+    }
+
+    /// <summary>
+    /// 台前调度代理已经画上第一帧（或明确不播动画）：这时候才撤掉认领镜像——
+    /// 镜像和代理第一帧都在窗口原位且内容相同，切换时肉眼看不出变化。
+    /// 同时把还没清的轻量认领清掉，避免过期定时器半路把系统过渡又打开。
+    /// </summary>
+    private void OnStageMinimizeCovered(IntPtr hwnd)
+    {
+        var touched = false;
+        if (_claimThumbHwnd == hwnd)
+        {
+            _claimThumbHwnd = IntPtr.Zero;
+            RunSafely(() => _mirror?.Disarm());
+            touched = true;
+        }
+        if (_pendingClaim != null && _pendingClaim.Value.Hwnd == hwnd && _claimStage)
+        {
+            _pendingClaim = null;
+            _claimPressPt = null;
+            _claimToken = null;
+            _claimStage = false;
+            _transitionsDisabledAt.Remove(hwnd);   // 过渡开关交给台前调度管
+            touched = true;
+        }
+        if (touched) RunLog.AppendFly($"minhook: stage mirror handed off hwnd={hwnd}");
     }
 
     /// <summary>撤掉某个窗口的缩略图镜像（已显示的要连窗口一起藏起来，否则静态图会停在屏幕上）。</summary>
@@ -7775,6 +7900,7 @@ public partial class DockWindow : Window
         // 快速命中检查（钩子里必须极快返回）：从点下位置拿根窗口，向它发 WM_NCHITTEST
         var hwnd = Native.WindowFromPoint(new Native.POINT { X = x, Y = y });
         var root = hwnd == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hwnd, Native.GA_ROOT);
+        _stage?.OnStagePointerDown(root);
         if (AllowInjectedForTest)
             RunLog.AppendFly($"minhook: lldown chain at={x},{y} hwnd={hwnd} root={root} self={_hwnd} " +
                              $"vis={(root != IntPtr.Zero && Native.IsWindowVisible(root))} " +
@@ -7822,12 +7948,14 @@ public partial class DockWindow : Window
         {
             // 标准按钮和几何都没认出来，但点击确实落在标题条右侧按钮区。
             // 不再猜"是不是最小化"：一律放行 + 认领，等 0x16 事件证明（见 TryClaimMinimize）。
-            // 台前调度跟踪的窗口除外：它的最小化由台前调度接管（MinimizeNow/OnMinimize），
-            // 认领的"后台抓全窗快照 + 预盖镜像"不但用不上，还和拖动打架——
-            // 每次拖动起手（标题栏按下）都白抓一整窗再全撤（12-06 日志 10:49:09：
-            // claim candidate → armed → dropped by window move），拖动起手那一下卡顿就是它。
+            // 台前调度跟踪的窗口（微信这类自绘标题栏）：走轻量认领——只关系统过渡 + 贴镜像，
+            // 不再抓全窗/预盖（拖动起手那一下卡顿就是它）；否则系统会先播一段自己的最小化动画
+            // （窗口向下缩一下），台前调度代理再补滑进缩略图列，看起来就是"向下闪一下"。
             if (StageManagerOn && _stage is { Enabled: true } && _stage.Handles(root))
+            {
+                TryClaimMinimize(root, x, y, stageLight: true);
                 return false;
+            }
             TryClaimMinimize(root, x, y);
             return false;
         }

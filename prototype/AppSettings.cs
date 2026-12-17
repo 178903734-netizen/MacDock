@@ -4,6 +4,8 @@ using System.Text.Json.Serialization;
 
 namespace MacDockPrototype;
 
+internal enum StageOpenMode { Classic, Smart, Free }
+
 /// <summary>
 /// 设置中心持久化（%LOCALAPPDATA%\MacDockPrototype\settings.json）。
 /// 和 DockConfig（固定项）分开放：设置是"外观/开关"，固定项是"用户数据"，
@@ -34,10 +36,54 @@ internal sealed class AppSettings
     /// <summary>开机自动启动（写入 HKCU\...\Run，见 AutoStart）。</summary>
     public bool SlimBar { get; set; } = true;
     public bool LiveIsland { get; set; } = true;
+    public bool IslandMusic { get; set; } = true;
+    public bool IslandRecorder { get; set; } = true;
+    public bool IslandMiniCode { get; set; }
     public bool DesktopKeys { get; set; } = true;
+    public bool DesktopArrivalCard { get; set; }
+    public bool AlwaysShowDesktopStack { get; set; }
     public bool AutoStart { get; set; } = true;
     /// <summary>台前调度：只有一组窗口在舞台上，其余组缩成静态快照排在右侧（见 StageManager）。</summary>
     public bool StageManager { get; set; } = false;
+    /// <summary>自由模式：新窗口和从 Dock 唤回的窗口临时叠在原布局上，点侧边卡片才切换。</summary>
+    public bool StageFreeMode { get; set; }
+    public bool StageSmartMode { get; set; }
+    // 兼容已发布的自由模式开关，界面和调度器只读写互斥的三档模式。
+    [JsonIgnore]
+    public StageOpenMode StageMode
+    {
+        get => StageFreeMode ? StageOpenMode.Free : StageSmartMode ? StageOpenMode.Smart : StageOpenMode.Classic;
+        set
+        {
+            StageFreeMode = value == StageOpenMode.Free;
+            StageSmartMode = value == StageOpenMode.Smart;
+        }
+    }
+
+    public List<string> StageFloatingApps { get; set; } = new();
+    public static string StageModeHint(StageOpenMode mode) => mode switch
+    {
+        StageOpenMode.Smart => "录屏、计算器等小工具和从工作窗口点开的浏览器会临时悬浮，其他应用正常切换。",
+        StageOpenMode.Free => "打开应用时保留当前布局。点侧边卡片切换工作，按住 Shift 点击可并排。",
+        _ => "打开其他应用时收起当前布局。按住 Alt 点击 Dock 图标可临时打开。"
+    };
+    public bool AlwaysFloat(string exe) => StageFloatingApps.Contains(exe, StringComparer.OrdinalIgnoreCase);
+    public void SetAlwaysFloat(string exe, bool enabled)
+    {
+        if (string.IsNullOrWhiteSpace(exe)) return;
+        StageFloatingApps.RemoveAll(x => string.Equals(x, exe, StringComparison.OrdinalIgnoreCase));
+        if (enabled) StageFloatingApps.Add(exe);
+    }
+
+    public (string Header, Action Invoke) FloatingRuleItem(string exe)
+    {
+        var pinned = AlwaysFloat(exe);
+        return (pinned ? "取消此应用始终悬浮" : "此应用始终悬浮打开", () =>
+        {
+            SetAlwaysFloat(exe, !pinned);
+            Apply();
+        });
+    }
     /// <summary>台前调度缩略图列贴哪一侧：true = 右侧（舞台在左），false = 左侧（macOS 默认）。</summary>
     public bool StageStackRight { get; set; } = false;
     /// <summary>
@@ -166,6 +212,9 @@ internal sealed class AppSettings
         BarOpacity = Math.Clamp(BarOpacity, 0.55, 1.0);
         IconScale = Math.Clamp(IconScale, 0.6, 1.1);
         Magnify = Math.Clamp(Magnify, 0, 1);
+        if (StageFreeMode) StageSmartMode = false;
+        StageFloatingApps = (StageFloatingApps ?? new()).Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         // 顶栏隐藏项：只认已知键，手改 JSON 写错不会让整排图标莫名消失
         BarHidden ??= new List<string>();
         BarHidden = BarHidden.Where(k => BarKeys.Any(b => b.Key == k)).Distinct().ToList();

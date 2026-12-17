@@ -16,7 +16,7 @@ namespace MacDockPrototype;
 ///   输入法 —— PostMessage(WM_INPUTLANGCHANGEREQUEST) 给点击前的前台窗口
 ///   全屏   —— 前台窗口矩形是否覆盖整块主屏（用于菜单栏自动隐藏）
 /// </summary>
-internal static class SystemState
+internal static partial class SystemState
 {
     // ================= 音量：CoreAudio =================
 

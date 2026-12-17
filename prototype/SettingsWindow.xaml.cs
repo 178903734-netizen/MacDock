@@ -106,6 +106,7 @@ public partial class SettingsWindow : Window
 
         LoadAppIcon();
         LoadSettingsIntoUi();
+        AppSettings.Changed += RefreshStageMode;
 
         // 自动更新面板：订阅状态变化，并在打开时立刻按当前状态显示一次
         Updater.StatusChanged += OnUpdaterStatusChanged;
@@ -315,7 +316,12 @@ public partial class SettingsWindow : Window
 
             SlimBarSwitch.IsChecked = s.SlimBar;
             DesktopKeysSwitch.IsChecked = s.DesktopKeys;
+            DesktopArrivalSwitch.IsChecked = s.DesktopArrivalCard;
+            DesktopStackSwitch.IsChecked = s.AlwaysShowDesktopStack;
             LiveIslandSwitch.IsChecked = s.LiveIsland;
+            IslandMusicSwitch.IsChecked = s.IslandMusic;
+            IslandRecorderSwitch.IsChecked = s.IslandRecorder;
+            IslandMiniCodeSwitch.IsChecked = s.IslandMiniCode;
             AutoStartSwitch.IsChecked = s.AutoStart;
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
             ClickCollapseSwitch.IsChecked = s.ClickIconCollapse;
@@ -324,6 +330,7 @@ public partial class SettingsWindow : Window
             // 台前调度缩略图列贴哪一侧（开着时切换会带动画滑过去）
             StageSideLeft.IsChecked = !s.StageStackRight;
             StageSideRight.IsChecked = s.StageStackRight;
+            RefreshStageMode();
             StageSideLeft.IsEnabled = StageSideRight.IsEnabled = true;
 
             // 顶栏各项显隐
@@ -425,6 +432,35 @@ public partial class SettingsWindow : Window
         StatusText.Text = AppSettings.Current.StageStackRight
             ? "台前调度缩略图已移到右侧"
             : "台前调度缩略图已移到左侧";
+    }
+
+    private void RefreshStageMode()
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.InvokeAsync(RefreshStageMode); return; }
+        var settings = AppSettings.Current;
+        StageClassic.IsChecked = settings.StageMode == StageOpenMode.Classic;
+        StageSmart.IsChecked = settings.StageMode == StageOpenMode.Smart;
+        StageFree.IsChecked = settings.StageMode == StageOpenMode.Free;
+        StageModeHint.Text = AppSettings.StageModeHint(settings.StageMode);
+        StageRuleList.ItemsSource = settings.StageFloatingApps
+            .Select(exe => new { Label = AppSets.NameOf(exe), PathName = exe }).ToList();
+    }
+
+    private void OnStageModeClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not RadioButton button ||
+            !Enum.TryParse<StageOpenMode>(button.Tag as string, out var mode) || AppSettings.Current.StageMode == mode) return;
+        AppSettings.Current.StageMode = mode;
+        Touch(true);
+        StatusText.Text = $"台前调度已切换到{button.Content}模式";
+    }
+
+    private void OnRemoveStageRule(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not Button { Tag: string exe }) return;
+        AppSettings.Current.SetAlwaysFloat(exe, false);
+        Touch(true);
+        StatusText.Text = $"已移除「{AppSets.NameOf(exe)}」的悬浮规则";
     }
 
     private void OnStyleChecked(object sender, RoutedEventArgs e)
@@ -565,7 +601,12 @@ public partial class SettingsWindow : Window
         var cfg = AppSettings.Current;
         cfg.SlimBar = SlimBarSwitch.IsChecked == true;
         cfg.LiveIsland = LiveIslandSwitch.IsChecked == true;
+        cfg.IslandMusic = IslandMusicSwitch.IsChecked == true;
+        cfg.IslandRecorder = IslandRecorderSwitch.IsChecked == true;
+        cfg.IslandMiniCode = IslandMiniCodeSwitch.IsChecked == true;
         cfg.DesktopKeys = DesktopKeysSwitch.IsChecked == true;
+        cfg.DesktopArrivalCard = DesktopArrivalSwitch.IsChecked == true;
+        cfg.AlwaysShowDesktopStack = DesktopStackSwitch.IsChecked == true;
         cfg.Apply();
         StatusText.Text = DockWindow.Current?.ShortcutHint ?? "";
     }
@@ -839,6 +880,7 @@ public partial class SettingsWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        AppSettings.Changed -= RefreshStageMode;
         _saveTimer.Stop();
         Updater.StatusChanged -= OnUpdaterStatusChanged;
         base.OnClosed(e);

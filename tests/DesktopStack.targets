@@ -1,0 +1,7 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)DesktopStackTest.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)StageFloatingTest.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)StageSplitTest.cs" />
+  </ItemGroup>
+</Project>

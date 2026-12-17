@@ -347,6 +347,12 @@ public partial class App : Application
             return;
         }
         _ownsDesktop = true;
+        if (e.Args.Contains("--enable-minicode", StringComparer.OrdinalIgnoreCase))
+        {
+            AppSettings.Current.LiveIsland = true;
+            AppSettings.Current.IslandMiniCode = true;
+            AppSettings.Current.Save();
+        }
 
         // 任何未处理异常都要先把任务栏放回来，避免桌面被"锁死"
         AppDomain.CurrentDomain.UnhandledException += (_, _) =>
@@ -402,6 +408,7 @@ public partial class App : Application
                     _menuBar = new MenuBarWindow();
                     StartupTrace.Mark("menubar constructed");
                     _menuBar.Show();
+                    ActivityIsland.RaiseAboveMenu();
                     StartupTrace.Mark("menubar shown");
                 }
                 catch (Exception mex)
@@ -2854,15 +2861,12 @@ public partial class App : Application
             if (layout.CardLeft + layout.CardWidth > layout.Stage.Left) geom.Add("card column overlaps stage");
             if (layout.CardLeft - layout.BadgeSize * StageLayout.BadgeOverhang < layout.Virtual.Left) geom.Add("badge off screen");
 
-            // ---- 两栏（并排）几何：等宽、留 24dip 缝、栏内不越界 ----
-            // 用"比栏还宽"的窗口：FitScale 会把它们缩到正好一栏宽，量出来的缝才是栏缝
-            // （用比栏窄的窗口时它在栏内居中，空白会被算进缝里）。
-            var twoSizes = new List<Rect> { new(0, 0, 4000, 1404), new(0, 0, 4000, 800) };
-            var multi = layout.StageRectsMulti(twoSizes, new[] { 0, 1 }, new[] { 0, 1 });
+            // 两栏默认均分，留出可拖动的间隙。
+            var multi = new StageSplitLayout(layout.Stage, dpi, new SplitOptions(), new System.Windows.Size[2]).Cells;
             if (multi.Count == 2)
             {
                 var colGap = multi[1].Left - multi[0].Right;
-                if (Math.Abs(colGap - 24 * dpi) > 1.5) geom.Add($"column gap {colGap:0.0}(want {24 * dpi:0.0})");
+                if (Math.Abs(colGap - 12 * dpi) > 1.5) geom.Add($"column gap {colGap:0.0}(want {12 * dpi:0.0})");
                 if (multi[0].Right > multi[1].Left + 0.5) geom.Add("columns overlap");
                 if (multi[0].Left < layout.Stage.Left - 0.5) geom.Add("column 0 outside stage");
                 if (multi[1].Right > layout.Stage.Right + 0.5) geom.Add("column 1 outside stage");

@@ -439,6 +439,21 @@ internal static class Shortcuts
         get { lock (SharedIconLock) return SharedIconCache.Count; }
     }
 
+    internal static ImageSource? TypeIcon(string path)
+    {
+        var info = new SHFILEINFO();
+        try
+        {
+            const uint useFileAttributes = 0x10;
+            if (SHGetFileInfo(path, FILE_ATTRIBUTE_NORMAL, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(),
+                    SHGFI_ICON | useFileAttributes) == IntPtr.Zero || info.hIcon == IntPtr.Zero) return null;
+            var icon = Imaging.CreateBitmapSourceFromHIcon(info.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            icon.Freeze();
+            return icon;
+        }
+        finally { if (info.hIcon != IntPtr.Zero) DestroyIcon(info.hIcon); }
+    }
+
     public static ImageSource? IconForPath(string path)
     {
         // python 脚本应用是按脚本文件认的，图标要用解释器的；其他路径原样返回（一次后缀判断就出去了）

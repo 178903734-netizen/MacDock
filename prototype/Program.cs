@@ -40,6 +40,7 @@ internal static class Program
         using var single = new System.Threading.Mutex(false, InstanceName, out var created);
         if (!created) return 0;
         IsProductionLaunch = args.All(a => a.Equals(AutoStart.TaskArgs, StringComparison.OrdinalIgnoreCase)
+                                        || a.Equals("--enable-minicode", StringComparison.OrdinalIgnoreCase)
                                         || a.Equals("--settings", StringComparison.OrdinalIgnoreCase));
         try
         {

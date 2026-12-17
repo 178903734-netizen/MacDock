@@ -283,41 +283,6 @@ internal sealed class StageLayout
     public List<WRect> StageRects(IReadOnlyList<WRect> windows, int activeIndex = 0) =>
         StageRectsIn(Stage, windows, activeIndex);
 
-    /// <summary>
-    /// 多栏舞台（并排）：Stage 横向均分成 columnStarts.Count 栏（栏间 24dip），每栏内沿用单栏规则。
-    /// columnStarts = 每栏在 windows 里的起始下标（[0, 2] = 第一栏 0..1、第二栏 2..end）；
-    /// activeInColumn = 每栏的活动窗口下标（相对 windows 的绝对下标）。返回与 windows 等长的矩形。
-    /// 只有一栏时和 StageRects 完全一样，现有调用点不受影响。
-    /// </summary>
-    public List<WRect> StageRectsMulti(IReadOnlyList<WRect> windows,
-        IReadOnlyList<int> columnStarts, IReadOnlyList<int> activeInColumn)
-    {
-        if (windows.Count == 0) return new List<WRect>();
-        var cols = columnStarts.Count;
-        if (cols <= 1) return StageRects(windows, activeInColumn.Count > 0 ? activeInColumn[0] : 0);
-
-        var result = new WRect[windows.Count];
-        var gap = 24 * Dpi;
-        var colW = Math.Max(64, (Stage.Width - gap * (cols - 1)) / cols);
-        for (var c = 0; c < cols; c++)
-        {
-            var start = columnStarts[c];
-            var end = c + 1 < cols ? columnStarts[c + 1] : windows.Count;
-            if (start < 0 || start >= windows.Count || start >= end) continue;
-            end = Math.Min(end, windows.Count);
-            var sub = new List<WRect>(end - start);
-            for (var i = start; i < end; i++) sub.Add(windows[i]);
-            var area = new WRect(Stage.Left + c * (colW + gap), Stage.Top, colW, Stage.Height);
-            var active = c < activeInColumn.Count ? activeInColumn[c] - start : 0;
-            var rects = StageRectsIn(area, sub, active);
-            for (var i = 0; i < rects.Count; i++) result[start + i] = rects[i];
-        }
-        // 兜底：没算到的位置保持窗口原矩形，别给出 0 尺寸（调用方会按它 SetWindowPos）
-        for (var i = 0; i < result.Length; i++)
-            if (result[i].Width <= 0) result[i] = windows[i];
-        return result.ToList();
-    }
-
     /// <summary>单栏排版：area 是这一栏可用的矩形（整块 Stage，或并排时的一栏）。</summary>
     private List<WRect> StageRectsIn(WRect area, IReadOnlyList<WRect> windows, int activeIndex = 0)
     {

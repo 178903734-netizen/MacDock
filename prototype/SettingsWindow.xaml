@@ -662,11 +662,66 @@
                                     </DockPanel>
                                 </Border>
                                 <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <DockPanel>
+                                            <ToggleButton x:Name="LiveIslandSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="灵动岛"/>
+                                                <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="将鼠标移到屏幕顶部中央的细条，展开时钟、专注计时和正在进行的活动"/>
+                                            </StackPanel>
+                                        </DockPanel>
+                                        <StackPanel>
+                                            <StackPanel.Style>
+                                                <Style TargetType="StackPanel">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsChecked, ElementName=LiveIslandSwitch}" Value="False">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </StackPanel.Style>
+                                            <Border Style="{StaticResource Divider}"/>
+                                            <DockPanel>
+                                                <ToggleButton x:Name="IslandMusicSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                                <StackPanel Margin="0,0,12,0">
+                                                    <TextBlock Style="{StaticResource RowLabel}" Text="音乐与媒体"/>
+                                                    <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="显示播放器和浏览器的媒体会话，支持切换来源和系统媒体键"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <Border Style="{StaticResource Divider}"/>
+                                            <DockPanel>
+                                                <ToggleButton x:Name="IslandRecorderSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                                <StackPanel Margin="0,0,12,0">
+                                                    <TextBlock Style="{StaticResource RowLabel}" Text="录屏控制"/>
+                                                    <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="录制时显示计时和停止按钮。关闭后仍可在顶栏控制录屏"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <Border Style="{StaticResource Divider}"/>
+                                            <DockPanel>
+                                                <ToggleButton x:Name="IslandMiniCodeSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                                <StackPanel Margin="0,0,12,0">
+                                                    <TextBlock Style="{StaticResource RowLabel}" Text="MiniCode"/>
+                                                    <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="允许当前用户的本地程序发送进度、快捷回复和单次授权请求。仅在信任接入程序时开启"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                                <Border Style="{StaticResource Card}">
                                     <DockPanel>
-                                        <ToggleButton x:Name="LiveIslandSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                        <ToggleButton x:Name="DesktopStackSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
                                         <StackPanel Margin="0,0,12,0">
-                                            <TextBlock Style="{StaticResource RowLabel}" Text="灵动岛"/>
-                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="显示媒体、录屏、音量及场景状态，空闲时自动隐藏"/>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="始终显示桌面文件入口"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="关闭时，仅在隐藏桌面图标后显示 Dock 文件夹"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource Card}">
+                                    <DockPanel>
+                                        <ToggleButton x:Name="DesktopArrivalSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
+                                        <StackPanel Margin="0,0,12,0">
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="桌面新文件浮卡"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="在 Dock 文件夹上方短暂显示新文件名。关闭后仅用蓝点提示"/>
                                         </StackPanel>
                                     </DockPanel>
                                 </Border>
@@ -759,6 +814,40 @@
                                                 </StackPanel>
                                             </Border>
                                         </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+                                        <DockPanel>
+                                            <Border DockPanel.Dock="Right" Style="{StaticResource SegmentBox}">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <RadioButton x:Name="StageClassic" GroupName="StageMode" Style="{StaticResource Segment}"
+                                                                 Content="经典" Tag="Classic" Click="OnStageModeClick"/>
+                                                    <RadioButton x:Name="StageSmart" GroupName="StageMode" Style="{StaticResource Segment}"
+                                                                 Content="智能" Tag="Smart" Click="OnStageModeClick"/>
+                                                    <RadioButton x:Name="StageFree" GroupName="StageMode" Style="{StaticResource Segment}"
+                                                                 Content="自由" Tag="Free" Click="OnStageModeClick"/>
+                                                </StackPanel>
+                                            </Border>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="台前调度模式" VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                        <TextBlock x:Name="StageModeHint" Style="{StaticResource RowHint}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                        <Border Style="{StaticResource Divider}"/>
+                                        <TextBlock Style="{StaticResource RowLabel}" Text="始终悬浮打开"/>
+                                        <TextBlock Style="{StaticResource RowHint}" TextWrapping="Wrap"
+                                                   Text="开启台前调度后，右键点击 Dock 图标或单个窗口的缩略图即可添加。三种模式下都能保留当前布局。"/>
+                                        <ItemsControl x:Name="StageRuleList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <DockPanel Margin="0,10,0,0" ToolTip="{Binding PathName}">
+                                                        <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Content="移除"
+                                                                Tag="{Binding PathName}" Click="OnRemoveStageRule"/>
+                                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                                            <TextBlock Text="{Binding Label}" Style="{StaticResource RowLabel}" TextTrimming="CharacterEllipsis"/>
+                                                            <TextBlock Text="{Binding PathName}" Style="{StaticResource RowHint}" TextTrimming="CharacterEllipsis"/>
+                                                        </StackPanel>
+                                                    </DockPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

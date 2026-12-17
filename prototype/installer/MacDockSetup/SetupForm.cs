@@ -102,6 +102,7 @@ internal sealed class SetupForm : WinForms.Form
     private readonly WinForms.CheckBox _chkDesktop;
     private readonly WinForms.CheckBox _chkStartMenu;
     private readonly WinForms.CheckBox _chkLaunch;
+    private readonly WinForms.CheckBox _chkMiniCode;
     private readonly WinForms.ProgressBar _bar;
     private readonly WinForms.Label _status;
     private readonly WinForms.Button _btnInstall;
@@ -141,7 +142,7 @@ internal sealed class SetupForm : WinForms.Form
         });
         Controls.Add(new WinForms.Label
         {
-            Text = "macOS 风格 Dock · 含设置中心（Dock 背景 / 透明度 / 图标大小 / 开机自启）",
+            Text = "桌面 Dock · 顶部灵动岛 · 音乐与录屏控制 · MiniCode",
             Location = new Drawing.Point(82, 50),
             AutoSize = true,
             ForeColor = Drawing.Color.FromArgb(0x66, 0x66, 0x70),
@@ -180,6 +181,10 @@ internal sealed class SetupForm : WinForms.Form
         _chkStartMenu.Checked = true;
         _chkLaunch = NewCheck("安装完成后立即启动 MacDock", 226);
         _chkLaunch.Checked = true;
+        _chkMiniCode = NewCheck("启动时开启灵动岛与 MiniCode 联动", 226);
+        _chkMiniCode.Left = 270;
+        _chkMiniCode.Checked = true;
+        _chkLaunch.CheckedChanged += (_, _) => _chkMiniCode.Enabled = _chkLaunch.Checked;
 
         _bar = new WinForms.ProgressBar
         {
@@ -311,7 +316,7 @@ internal sealed class SetupForm : WinForms.Form
         _btnInstall.Enabled = false;
         _btnClose.Enabled = false;
         _dirBox.Enabled = false;
-        foreach (var c in new[] { _chkAutoStart, _chkDesktop, _chkStartMenu, _chkLaunch }) c.Enabled = false;
+        foreach (var c in new[] { _chkAutoStart, _chkDesktop, _chkStartMenu, _chkLaunch, _chkMiniCode }) c.Enabled = false;
 
         var opt = new Installer.Options
         {
@@ -353,7 +358,9 @@ internal sealed class SetupForm : WinForms.Form
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir });
+                    var start = new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir };
+                    if (_chkMiniCode.Checked) start.ArgumentList.Add("--enable-minicode");
+                    Process.Start(start);
                     Log("已启动 MacDock。");
                 }
                 catch (Exception ex)

@@ -26,6 +26,8 @@ internal sealed class AppSets
         public List<string> Members { get; set; } = new();
         /// <summary>点组缩略图时，把没在运行的成员也启动起来（默认开）。</summary>
         public bool LaunchMissing { get; set; } = true;
+        // 关闭一个成员后可以调整剩下的窗口，原组合的布局仍然保留。
+        public Dictionary<int, SplitOptions> Layouts { get; set; } = new();
     }
 
     public List<Set> Sets { get; set; } = new();

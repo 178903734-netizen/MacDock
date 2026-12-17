@@ -12,6 +12,49 @@ internal static class ShellRecycle
     const uint RecycleIfPossible = 0x80;
     const int Cancelled = unchecked((int)0x800704C7);
 
+    // 与回收共用 Shell 的 COM 声明。保留系统的进度、权限和重名询问。
+    internal static Task<bool> Transfer(string[] paths, string folder, bool move, IntPtr owner)
+    {
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Thread(() =>
+        {
+            IFileOperation? op = null;
+            var refs = new List<IShellItem>();
+            IShellItem Item(string path)
+            {
+                var iid = typeof(IShellItem).GUID;
+                SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var item);
+                refs.Add(item);
+                return item;
+            }
+            try
+            {
+                op = (IFileOperation)new FileOperation();
+                op.SetOperationFlags(0x40); // FOF_ALLOWUNDO
+                if (owner != IntPtr.Zero) op.SetOwnerWindow(owner);
+                var target = Item(folder);
+                foreach (var path in paths)
+                {
+                    var source = Item(path);
+                    if (move) op.MoveItem(source, target, null, IntPtr.Zero);
+                    else op.CopyItem(source, target, null, IntPtr.Zero);
+                }
+                int hr = op.PerformOperations();
+                op.GetAnyOperationsAborted(out bool aborted);
+                done.TrySetResult(hr >= 0 && !aborted);
+            }
+            catch (Exception) { done.TrySetResult(false); }
+            finally
+            {
+                foreach (var item in refs) Marshal.ReleaseComObject(item);
+                if (op != null) Marshal.ReleaseComObject(op);
+            }
+        }) { IsBackground = true, Name = "MacDock.DesktopDrop" };
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.Start();
+        return done.Task;
+    }
+
     internal static bool TryMove(string path, IntPtr owner, out string detail)
     {
         IFileOperation? op = null;
@@ -137,9 +180,9 @@ internal static class ShellRecycle
         void ApplyPropertiesToItems();
         void RenameItem();
         void RenameItems();
-        void MoveItem();
+        void MoveItem(IShellItem source, IShellItem target, [MarshalAs(UnmanagedType.LPWStr)] string? name, IntPtr sink);
         void MoveItems();
-        void CopyItem();
+        void CopyItem(IShellItem source, IShellItem target, [MarshalAs(UnmanagedType.LPWStr)] string? name, IntPtr sink);
         void CopyItems();
         void DeleteItem(IShellItem item, [MarshalAs(UnmanagedType.Interface)] IProgressSink sink);
         void DeleteItems();

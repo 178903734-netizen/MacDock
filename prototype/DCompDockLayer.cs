@@ -26,6 +26,7 @@ internal struct DockSceneItem
     public int Key;               // 稳定 id（DockWindow 分配；>=1000 的纹理跟随图标生命周期）
     public double BaseCenterPx;   // 静止时图标中心（宿主窗口物理像素）
     public bool IsTrash;
+    public bool IsDesktop;
     public bool Running;          // 运行指示点
     public int IconTexKey;        // 图标纹理（废纸篓填 -1：它拆成桶身/盖/涟漪三件）
     public int Badge;             // <=0 不显示角标
@@ -72,7 +73,7 @@ internal sealed class DockRenderState
 /// 并每帧发布 DockRenderState 供 UI 侧 HitIndex/气泡/预览/替身落点使用。
 /// 渲染线程空闲（波浪收敛、无动画、无光标）时挂起等待，被鼠标/场景/动画事件唤醒。
 /// </summary>
-internal sealed class DCompDockLayer : IDisposable
+internal sealed partial class DCompDockLayer : IDisposable
 {
     private const string Hlsl = @"
 struct VSIn  { float2 pos : POSITION; float2 uv : TEXCOORD0; float a : TEXCOORD1; };
@@ -94,6 +95,19 @@ float4 PSMain(VSOut i) : SV_Target
 {
     return tex0.Sample(samp0, i.uv) * i.a;
 }
+
+// Only the desktop stack uses this filter. Average the premultiplied colors
+// over a screen pixel, including the transparent margin of each tilted card.
+float4 PSDesktop(VSOut i) : SV_Target
+{
+    float2 dx = ddx(i.uv) * 0.25;
+    float2 dy = ddy(i.uv) * 0.25;
+    float4 sum = 0;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x)
+            sum += tex0.SampleLevel(samp0, i.uv + (x - 1.5) * dx + (y - 1.5) * dy, 0);
+    return sum * (i.a / 16.0);
+}
 ";
 
     [StructLayout(LayoutKind.Sequential)]
@@ -114,6 +128,7 @@ float4 PSMain(VSOut i) : SV_Target
     /// <summary>每个图标的运行期动画状态（按 Key 索引，结构重建后仍可续用）。</summary>
     private sealed class ItemRuntime
     {
+        public double DesktopFan, DesktopVelocity;
         // 淡入淡出
         public double FadeFrom = 1, FadeTo = 1, FadeStart = -1, FadeDur;
         public bool FadeEase;
@@ -224,6 +239,7 @@ float4 PSMain(VSOut i) : SV_Target
     private IDCompositionTarget _target = null!;
     private ID3D11VertexShader _vs = null!;
     private ID3D11PixelShader _ps = null!;
+    private ID3D11PixelShader _desktopPs = null!;
     private ID3D11Buffer _vb = null!;
     private ID3D11SamplerState _sampler = null!;
     private ID3D11BlendState _blend = null!;
@@ -234,7 +250,8 @@ float4 PSMain(VSOut i) : SV_Target
     private int _scW, _scH;
     private bool _loggedPresentFailure;
 
-    private readonly Dictionary<int, TexEntry> _textures = new();
+    // 组装图标顶点时会在 GPU 锁外查询纹理，桌面内容刷新可能同时新增或移除纹理。
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, TexEntry> _textures = new();
     private readonly object _gpuLock = new();
     private readonly object _sceneLock = new();
     private DockScene _scene = new();
@@ -375,6 +392,8 @@ float4 PSMain(VSOut i) : SV_Target
         var psBlob = Compiler.Compile(Hlsl, "PSMain", "dockPS", "ps_4_0");
         _vs = _device.CreateVertexShader(vsBlob.Span);
         _ps = _device.CreatePixelShader(psBlob.Span);
+        var desktopBlob = Compiler.Compile(Hlsl, "PSDesktop", "dockDesktopPS", "ps_4_0");
+        _desktopPs = _device.CreatePixelShader(desktopBlob.Span);
         _layout = _device.CreateInputLayout(new[]
         {
             new InputElementDescription("POSITION", 0, Format.R32G32_Float, 0, 0),
@@ -645,7 +664,7 @@ float4 PSMain(VSOut i) : SV_Target
             {
                 kv.Value.Srv?.Dispose();
                 kv.Value.Tex?.Dispose();
-                _textures.Remove(kv.Key);
+                _textures.TryRemove(kv.Key, out _);
             }
         }
     }
@@ -661,7 +680,7 @@ float4 PSMain(VSOut i) : SV_Target
             if (!_textures.TryGetValue(key, out var t)) return;
             t.Srv?.Dispose();
             t.Tex?.Dispose();
-            _textures.Remove(key);
+            _textures.TryRemove(key, out _);
         }
     }
 
@@ -793,6 +812,35 @@ float4 PSMain(VSOut i) : SV_Target
         rt.CollapseTo = center;
         rt.CollapseStart = _clock.Elapsed.TotalMilliseconds;
         rt.CollapseDone = done;
+        Wake();
+    }
+
+    // 只给桌面入口保留 3 张小卡片。悬停期间仅改变四边形顶点，不重读文件或重传纹理。
+    sealed record DesktopLayers(BitmapSource[] Cards, bool Unread, bool Open, double Arrived);
+    volatile DesktopLayers _desktop = new([], false, false, -1);
+    bool _desktopArtReady;
+    public void SetDesktopLayers(BitmapSource[] cards, bool unread, bool open, bool arrival)
+    {
+        var old = _desktop;
+        if (old.Cards == cards && old.Unread == unread && old.Open == open && !arrival) return;
+        if (cards.Length > 0 && !_desktopArtReady)
+        {
+            UploadTexture(TexDesktopRear, DesktopStackArt.Rear);
+            UploadTexture(TexDesktopCover, DesktopStackArt.Cover);
+            UploadTexture(TexDesktopDot, DesktopStackArt.Dot);
+            _desktopArtReady = true;
+        }
+        if (old.Cards != cards)
+        {
+            for (int i=0; i<cards.Length; i++)
+                if (i >= old.Cards.Length || cards[i] != old.Cards[i])
+                    UploadTexture(TexDesktopCard + i, cards[i]);
+            for (int i=cards.Length; i<old.Cards.Length; i++) DropTexture(TexDesktopCard + i);
+        }
+        _desktop = new(cards, unread, open, arrival ? _clock.Elapsed.TotalMilliseconds :
+            old.Cards == cards && unread ? old.Arrived : -1);
+        // 交给下一帧消费，避免渲染线程已取走旧封面后把本次更新的脏标记清掉。
+        lock (_sceneLock) _sceneDirty = true;
         Wake();
     }
 
@@ -1052,7 +1100,7 @@ float4 PSMain(VSOut i) : SV_Target
         {
             for (var i = 1; i < n; i++)
             {
-                if (i == dragIndex || scene.Items[i].IsTrash) continue;
+                if (i == dragIndex || scene.Items[i].IsTrash || scene.Items[i].IsDesktop) continue;
                 if (dragX > scene.Items[i].BaseCenterPx) dragTarget++;
             }
         }
@@ -1086,7 +1134,7 @@ float4 PSMain(VSOut i) : SV_Target
                     yOff = -8 * scene.Dpi;
                     anyAnim = true;
                 }
-                else if (i != 0 && !item.IsTrash)
+                else if (i != 0 && !item.IsTrash && !item.IsDesktop)
                 {
                     var j = i > dragIndex ? i - 1 : i;
                     var finalIndex = j >= dragTarget ? j + 1 : j;
@@ -1239,6 +1287,11 @@ float4 PSMain(VSOut i) : SV_Target
                 {
                     DrawTrash(scene, item, cx, iconTop, size, alpha, ms, ref anyAnim);
                 }
+                else if (item.IsDesktop && _desktop is { Cards.Length: > 0 } desktop)
+                {
+                    bool hover = inside && _mouseX.HasValue && Math.Abs(cursor!.Value - cx) <= scene.SlotPx * scale / 2;
+                    DrawDesktop(desktop, rt, cx, iconTop, size, alpha, hover, dt, ms, ref anyAnim);
+                }
                 else if (item.IconTexKey >= 0)
                 {
                     TryQuad(item.IconTexKey, cx - half, iconTop, cx + half, iconTop + size, alpha);
@@ -1372,6 +1425,8 @@ float4 PSMain(VSOut i) : SV_Target
     private bool _useNonBlocking = true;
     private int _presentRetry;
     private double _presentMs;
+    // 仅独立渲染测试实现此钩子。生产构建会移除声明和调用，不回读显存。
+    partial void InspectTestFrame(ID3D11Texture2D buffer);
     private bool DrawAndPresent()
     {
         if (_backRtv == null)
@@ -1405,6 +1460,7 @@ float4 PSMain(VSOut i) : SV_Target
             // 按纹理分组出 draw（相邻同纹理的 quad 合并）。纹理 key 存在 _quadTex（按 quad 序），
             // 不用改着色器输入布局。
             var drawn = 0;
+            bool desktopFilter = false;
             while (drawn < _vertCount)
             {
                 var tex = _quadTex[drawn / 6];
@@ -1412,6 +1468,12 @@ float4 PSMain(VSOut i) : SV_Target
                 while (lastIdx + 6 < _vertCount && _quadTex[(lastIdx + 6) / 6] == tex) lastIdx += 6;
                 if (_textures.TryGetValue(tex, out var e) && e.Srv != null)
                 {
+                    bool desktop = tex >= TexDesktopRear && tex < TexDesktopCard + DesktopStackArt.MaxCards;
+                    if (desktop != desktopFilter)
+                    {
+                        _context.PSSetShader(desktop ? _desktopPs : _ps);
+                        desktopFilter = desktop;
+                    }
                     _context.PSSetShaderResource(0, e.Srv);
                     _context.Draw((uint)(lastIdx - drawn + 6), (uint)drawn);
                 }
@@ -1419,6 +1481,7 @@ float4 PSMain(VSOut i) : SV_Target
             }
         }
 
+        InspectTestFrame(_backBuffer!);
         // Avoid blocking uploads behind a full presentation queue. Retry the latest scene
         // outside the GPU lock; always retry the last frame even when motion has stopped.
         long started = Stopwatch.GetTimestamp();
@@ -1515,6 +1578,41 @@ float4 PSMain(VSOut i) : SV_Target
             TryQuad(scene.BarMidTexKey, l + cap, top, r - cap, bottom, 1);
             TryQuad(scene.BarRightTexKey, r - cap, top, r, bottom, 1);
         }
+    }
+
+    void DrawDesktop(DesktopLayers layers, ItemRuntime rt, double cx, double top, double size,
+        double alpha, bool hover, double dt, double ms, ref bool anyAnim)
+    {
+        double target = hover || layers.Open ? 1 : 0;
+        StepSpring(ref rt.DesktopFan, ref rt.DesktopVelocity, target, 27, dt);
+        if (Math.Abs(rt.DesktopFan - target) > .001 || Math.Abs(rt.DesktopVelocity) > .01)
+            anyAnim = true;
+        else { rt.DesktopFan = target; rt.DesktopVelocity = 0; }
+
+        double left = cx - size/2;
+        TryQuad(TexDesktopRear, left, top, left+size, top+size, alpha);
+        for (int i=layers.Cards.Length-1; i>=0; i--)
+        {
+            var m = DesktopStackArt.Pose(i,rt.DesktopFan);
+            var opacity = alpha;
+            if (i == 0 && layers.Arrived >= 0 && ms - layers.Arrived < 260)
+            {
+                var t = EaseOutCubic(Math.Clamp((ms - layers.Arrived)/260,0,1));
+                m.RotateAt(10*(1-t),50,70);
+                m.Translate(0,-17*(1-t));
+                opacity *= .35 + .65*t;
+                anyAnim = true;
+            }
+            m.Scale(size/100,size/100);
+            m.Translate(left,top);
+            var a = m.Transform(new System.Windows.Point(0,0));
+            var b = m.Transform(new System.Windows.Point(DesktopStackArt.TextureWidth,0));
+            var c = m.Transform(new System.Windows.Point(DesktopStackArt.TextureWidth,DesktopStackArt.TextureHeight));
+            var d = m.Transform(new System.Windows.Point(0,DesktopStackArt.TextureHeight));
+            PushQuadTex(TexDesktopCard+i,a.X,a.Y,b.X,b.Y,c.X,c.Y,d.X,d.Y,opacity);
+        }
+        TryQuad(TexDesktopCover, left, top, left+size, top+size, alpha);
+        if (layers.Unread) TryQuad(TexDesktopDot, left, top, left+size, top+size, alpha);
     }
 
     private void DrawTrash(DockScene scene, DockSceneItem item, double cx, double top, double size, double alpha,
@@ -1653,6 +1751,7 @@ float4 PSMain(VSOut i) : SV_Target
     // ---------------- 纹理 key 约定 ----------------
     public const int TexBarLeft = 1, TexBarMid = 2, TexBarRight = 3, TexBarImage = 4, TexDot = 5;
     public const int TexTrashBody = 10, TexTrashLid = 11, TexTrashRing = 12;
+    const int TexDesktopRear = 20, TexDesktopCover = 21, TexDesktopDot = 22, TexDesktopCard = 23;
 
     public void Dispose()
     {
@@ -1673,6 +1772,7 @@ float4 PSMain(VSOut i) : SV_Target
                 _layout?.Dispose();
                 _vb?.Dispose();
                 _ps?.Dispose();
+                _desktopPs?.Dispose();
                 _vs?.Dispose();
                 _target?.Dispose();
                 _visual?.Dispose();

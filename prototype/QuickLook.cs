@@ -21,10 +21,11 @@ internal static class QuickLook
         current = null;
     }
 
-    public static void Show(string path)
+    public static void Show(string path, Window? owner = null)
     {
         Close();
         var window = new QuickLookWindow(path);
+        if (owner != null) window.Owner = owner;
         current = window;
         window.Closed += (_,_) => { if (current == window) current = null; };
         window.Show();

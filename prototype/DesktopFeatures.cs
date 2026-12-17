@@ -7,6 +7,7 @@ namespace MacDockPrototype;
 
 public partial class DockWindow
 {
+    internal IEnumerable<AppWindow> IslandWindows() => _entries.SelectMany(e => e.Windows);
     private readonly LinkedList<IntPtr> recentWindows = new();
     private SpotlightWindow? spotlight;
     private bool searchKey, previewKey, startedDesktop;
@@ -41,6 +42,7 @@ public partial class DockWindow
     {
         if(startedDesktop) return;
         startedDesktop=true;
+        StartDesktopStack();
         keySource=HwndSource.FromHwnd(_hwnd);
         keySource?.AddHook(DesktopMessages);
         AppSettings.Changed+=ApplyDesktopOptions;
@@ -51,6 +53,7 @@ public partial class DockWindow
     void ApplyDesktopOptions()
     {
         if(!startedDesktop)return;
+        SyncDesktopStack();
         if(AppSettings.Current.DesktopKeys)
         {
             if(!searchKey) searchKey=RegisterHotKey(_hwnd,FocusId,0x4006,32);
@@ -71,6 +74,7 @@ public partial class DockWindow
     {
         if(!startedDesktop)return;
         startedDesktop=false;
+        StopDesktopStack();
         AppSettings.Changed-=ApplyDesktopOptions;
         RemoveKeys();
         if(keySource is {IsDisposed:false})keySource.RemoveHook(DesktopMessages);

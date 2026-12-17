@@ -529,33 +529,38 @@ internal static class AppsFolder
     }
 
     private static ImageSource? IconFromShell(string aumid)
+        => ShellImage(AumidPrefix + aumid, 256, false);
+
+    internal static ImageSource? ShellImage(string path, int size, bool thumbnail)
     {
         IntPtr ppv = IntPtr.Zero;
         IntPtr hbm = IntPtr.Zero;
+        IShellItemImageFactory? factory = null;
         try
         {
-            var iid = IID_IShellItem;
-            if (SHCreateItemFromParsingName(AumidPrefix + aumid, IntPtr.Zero, ref iid, out ppv) != 0 || ppv == IntPtr.Zero)
+            var iid = typeof(IShellItemImageFactory).GUID;
+            if (SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out ppv) != 0 || ppv == IntPtr.Zero)
                 return null;
-            if (Marshal.GetObjectForIUnknown(ppv) is not IShellItemImageFactory factory) return null;
+            factory = (IShellItemImageFactory)Marshal.GetObjectForIUnknown(ppv);
 
-            factory.GetImage(new SIZE { cx = 256, cy = 256 }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, out hbm);
+            factory.GetImage(new SIZE { cx = size, cy = size }, thumbnail ? 0 : SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, out hbm);
             if (hbm == IntPtr.Zero) return null;
 
             var src = Imaging.CreateBitmapSourceFromHBitmap(hbm, IntPtr.Zero, Int32Rect.Empty,
                 BitmapSizeOptions.FromEmptyOptions());
-            var trimmed = Shortcuts.TrimTransparent(src);
+            var trimmed = thumbnail ? src : Shortcuts.TrimTransparent(src);
             trimmed.Freeze();
             return trimmed;
         }
         catch (Exception ex)
         {
-            RunLog.AppendFly($"apps: icon fail {aumid} {ex.GetType().Name}: {ex.Message}");
+            if (path.StartsWith(AumidPrefix)) RunLog.AppendFly($"apps: icon fail {path} {ex.GetType().Name}: {ex.Message}");
             return null;
         }
         finally
         {
             if (hbm != IntPtr.Zero) DeleteObject(hbm);
+            if (factory != null) Marshal.ReleaseComObject(factory);
             if (ppv != IntPtr.Zero) Marshal.Release(ppv);
         }
     }

@@ -1,249 +1,375 @@
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using Windows.Media.Control;
-using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
-using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
-using Status = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 namespace MacDockPrototype;
+
+internal enum IslandPage { Clock, Music, Focus, Record, Agent }
+internal sealed record IslandBrief(string Title, string Detail, int? Volume = null);
+internal sealed record IslandFrame(IslandPage Page, bool Expanded, IslandBrief? Brief,
+    IslandTrack? Track, bool CanSwitch, bool Manual, string? Recording, IslandMessage? Agent,
+    bool Focusing, bool Paused, int Minutes, string? Error = null);
 
 internal static class ActivityIsland
 {
     static Host? host;
-    public static void Start() => host ??= new Host();
+    public static void Start() => (host ??= new Host()).Configure();
     public static void Stop() { var old = host; host = null; old?.Dispose(); }
-    public static void Pulse(string title, string detail) => host?.Brief(new("task", title, detail), 2400);
+    internal static void RaiseAboveMenu() => host?.RaiseAboveMenu();
+    public static void Pulse(string title, string detail) => host?.Brief(new(title, detail), 2400);
     public static void Volume(double percent)
     {
-        if (double.IsFinite(percent)) host?.Brief(new("volume", "", "", (int)Math.Clamp(Math.Round(percent),0,100)), 1450);
+        if (double.IsFinite(percent)) host?.Brief(new("", "", (int)Math.Clamp(Math.Round(percent), 0, 100)), 1450);
     }
 
-    // 始终只订阅当前系统媒体会话，录屏状态沿用顶栏的管道。没有活动时不创建窗口或轮询。
-    sealed class Host : IDisposable
+    internal sealed class Host : IDisposable
     {
-        readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
-        readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(420) };
-        Manager? manager;
-        Session? session;
-        Window? window;
-        IslandState? brief, media, shown;
-        long expires, pausedUntil;
-        int revision;
-        bool closed, expanded, busy;
+        readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(450) };
+        readonly DispatcherTimer hover = new() { Interval = TimeSpan.FromMilliseconds(65) };
+        readonly DispatcherTimer leave = new() { Interval = TimeSpan.FromMilliseconds(260) };
+        readonly Window window;
+        readonly IslandView view;
+        IslandMusic? music;
+        MiniCodeBridge? bridge;
+        IslandMessage? agent;
+        IslandBrief? brief;
+        IslandPage? page;
+        long expires, agentUntil, errorUntil, stopUntil;
+        long finish, remaining;
+        int minutes = 25;
+        string? previousRecording, error;
+        string? previousSong;
+        bool expanded, closed, suppressHover;
+        bool stickyBrief;
+        bool editing;
+        bool Focusing => finish > 0 || remaining > 0;
+        static long Now => Environment.TickCount64;
+        static RecorderState? Recording => AppSettings.Current.IslandRecorder && ScreenRecorderBridge.Connected &&
+            ScreenRecorderBridge.Last is { State: "recording" or "stopping" } state ? state : null;
 
-        public Host()
+        internal Host()
         {
+            view = new IslandView(this);
+            window = new Window
+            {
+                Title = "MacDock 灵动岛", Content = view, Width = IslandView.SurfaceWidth, Height = IslandView.SurfaceHeight,
+                AllowsTransparency = true, Background = Brushes.Transparent, WindowStyle = WindowStyle.None,
+                ResizeMode = ResizeMode.NoResize, Topmost = true, ShowInTaskbar = false, ShowActivated = false,
+                Focusable = false, Top = 0, WindowStartupLocation = WindowStartupLocation.Manual
+            };
+            window.SourceInitialized += (_, _) =>
+            {
+                var h = new WindowInteropHelper(window).Handle;
+                Native.MakeToolWindow(h);
+                var style = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE);
+                Native.SetWindowLongPtr(h, Native.GWL_EXSTYLE, new IntPtr(style.ToInt64() | 0x08000000L));
+            };
+            window.MouseEnter += (_, _) =>
+            {
+                leave.Stop();
+                if (!expanded && !suppressHover && Mouse.LeftButton == MouseButtonState.Released) hover.Start();
+            };
+            window.MouseLeave += (_, _) =>
+            {
+                hover.Stop();
+                suppressHover = false;
+                if (expanded) leave.Start();
+            };
+            window.MouseRightButtonUp += (_, e) =>
+            {
+                if (editing) return;
+                suppressHover = true; Collapse();
+            };
+            window.Deactivated += (_, _) => { EndEdit(); if (!window.IsMouseOver) leave.Start(); };
+            hover.Tick += (_, _) =>
+            {
+                hover.Stop();
+                if (window.IsMouseOver && Mouse.LeftButton == MouseButtonState.Released) Expand();
+            };
+            leave.Tick += (_, _) =>
+            {
+                leave.Stop();
+                if (!window.IsMouseOver && !editing) Collapse();
+            };
             tick.Tick += (_, _) => Refresh();
+            tick.Start();
             ScreenRecorderBridge.Changed += RecordingChanged;
-            Refresh();
-            _ = Subscribe();
         }
 
-        void Post(Action a)
+        public void Configure()
         {
-            if (!ui.HasShutdownStarted) ui.BeginInvoke(new Action(() => { if (!closed) a(); }));
-        }
-        void RecordingChanged() => Post(Refresh);
-        void CurrentChanged(Manager sender, CurrentSessionChangedEventArgs args) => Post(Select);
-        void PlaybackChanged(Session sender, PlaybackInfoChangedEventArgs args) => Post(() => _ = Read());
-        void TrackChanged(Session sender, MediaPropertiesChangedEventArgs args) => Post(() => _ = Read());
-
-        async Task Subscribe()
-        {
-            try
+            var cfg = AppSettings.Current;
+            if (cfg.IslandMusic) music ??= new IslandMusic(Refresh, Error);
+            else { music?.Dispose(); music = null; }
+            if (cfg.IslandMiniCode)
             {
-                var m = await Manager.RequestAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(8));
-                if (closed || m == null) return;
-                manager = m;
-                m.CurrentSessionChanged += CurrentChanged;
-                Select();
+                try { bridge ??= new MiniCodeBridge(Message); }
+                catch (Exception ex) { RunLog.AppendFly($"island: bridge unavailable {ex.HResult:X8}"); }
             }
-            catch (Exception ex) { RunLog.AppendFly($"island: media unavailable {ex.HResult:X8}"); }
-        }
-
-        void Detach()
-        {
-            revision++;
-            if (session != null)
-            {
-                try { session.PlaybackInfoChanged -= PlaybackChanged; } catch { }
-                try { session.MediaPropertiesChanged -= TrackChanged; } catch { }
-            }
-            session = null;
-            media = null;
-            pausedUntil = 0;
-        }
-
-        void Select()
-        {
-            Detach();
-            try
-            {
-                session = manager?.GetCurrentSession();
-                if (session != null)
-                {
-                    session.PlaybackInfoChanged += PlaybackChanged;
-                    session.MediaPropertiesChanged += TrackChanged;
-                    _ = Read();
-                }
-            }
-            catch (Exception ex) { Detach(); RunLog.AppendFly($"island: media session {ex.HResult:X8}"); }
+            else { bridge?.Dispose(); bridge = null; agent = null; }
+            brief = null;
+            stickyBrief = false;
             Refresh();
         }
 
-        async Task Read()
+        internal void RaiseAboveMenu()
         {
-            var s = session;
-            if (s == null) return;
-            int token = ++revision;
-            try
+            if (window.IsVisible)
+                Native.SetWindowPos(new WindowInteropHelper(window).Handle, new IntPtr(-1), 0, 0, 0, 0,
+                    Native.SWP_NOACTIVATE | 0x0001 | 0x0002);
+        }
+
+        void RecordingChanged()
+        {
+            if (!window.Dispatcher.HasShutdownStarted) window.Dispatcher.BeginInvoke(new Action(Refresh));
+        }
+
+        void Message(IslandMessage? msg)
+        {
+            if (closed) return;
+            bool update = msg?.Type == "progress" && agent?.Type == "progress" ||
+                msg?.Live == true && agent?.Id == msg.Id;
+            if (!update) EndEdit();
+            agent = msg;
+            agentUntil = msg?.Type switch
             {
-                var info = s.GetPlaybackInfo();
-                bool playing = info.PlaybackStatus == Status.Playing;
-                if (!playing && (info.PlaybackStatus != Status.Paused || media == null))
+                "done" or "error" => Now + 8000,
+                "message" => Now + 20000,
+                _ => long.MaxValue
+            };
+            if (msg == null) { brief = null; stickyBrief = false; Refresh(); return; }
+            if (update)
+            {
+                if (msg!.Live && msg.Type == "computer")
                 {
-                    media = null;
+                    if (brief == null || stickyBrief) { brief = new("MiniCode", msg.Text); expires = long.MaxValue; stickyBrief = true; }
                     Refresh();
                     return;
                 }
-                if (!playing && media?.Playing == true) pausedUntil = Environment.TickCount64 + 6500;
-                var controls = info.Controls;
-                var props = await s.TryGetMediaPropertiesAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
-                if (closed || token != revision) return;
-                media = new("media", string.IsNullOrWhiteSpace(props.Title) ? "系统媒体" : props.Title,
-                    props.Artist, Playing: playing, Prev: controls.IsPreviousEnabled,
-                    Toggle: playing ? controls.IsPauseEnabled : controls.IsPlayEnabled, Next: controls.IsNextEnabled);
+                bool wasSticky = stickyBrief;
+                stickyBrief = false;
+                if (msg.Live && msg.Type == "working") { brief = null; expires = 0; }
+                else if (brief?.Title == "MiniCode" || wasSticky)
+                {
+                    brief = new("MiniCode", msg.Type == "stopped" ? "电脑操作已停止"
+                        : msg.Type == "handoff" ? "键鼠已让给你 · 可补充方向" : msg.Text);
+                    expires = Now + (msg.Pending ? 4200 : 1800);
+                }
+                Refresh();
+                return;
             }
-            catch
+            if ((msg.Pending || msg.Type is "computer" or "handoff" or "returning") && expanded) page = IslandPage.Agent;
+            if (msg.Live && msg.Type == "working") { Refresh(); return; }
+            if (msg.Live && msg.Type == "computer")
             {
-                if (closed || token != revision) return;
-                media = null;
+                brief = new("MiniCode", msg.Text);
+                expires = long.MaxValue;
+                stickyBrief = true;
+                Refresh();
+                return;
             }
+            Brief(new("MiniCode", msg.Pending ? (msg.Type == "question" ? "等待回复" : "等待确认")
+                : msg.Type == "stopped" ? "电脑操作已停止" : msg.Type == "handoff" ? "键鼠已让给你 · 可补充方向" : msg.Text),
+                msg.Pending ? 4200 : 1800);
+        }
+
+        public void Edit(TextBox box)
+        {
+            if (closed || !expanded) return;
+            var h = new WindowInteropHelper(window).Handle;
+            var style = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
+            Native.SetWindowLongPtr(h, Native.GWL_EXSTYLE, new IntPtr(style & ~0x08000000L));
+            editing = true;
+            window.Activate();
+            box.Focus();
+            Keyboard.Focus(box);
+        }
+        public void EndEdit()
+        {
+            if (!editing) return;
+            editing = false;
+            Keyboard.ClearFocus();
+            var h = new WindowInteropHelper(window).Handle;
+            var style = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE).ToInt64();
+            Native.SetWindowLongPtr(h, Native.GWL_EXSTYLE, new IntPtr(style | 0x08000000L));
+            if (!window.IsMouseOver && !closed) leave.Start();
+        }
+        public void Act(IslandMessage card, string action, string? text = null)
+        {
+            if (card.Id != agent?.Id) return;
+            EndEdit();
+            bridge?.Act(card, action, text);
+        }
+        public void Respond(IslandMessage request, string answer) => bridge?.Respond(request, answer);
+        public void Media(int command, double? position = null)
+        {
+            if (music != null) _ = music.Control(command, position);
+        }
+        public void Cycle() => music?.Cycle();
+        public void StopRecording()
+        {
+            if (Recording?.State != "recording" || stopUntil > Now) return;
+            stopUntil = Now + 3500;
+            ScreenRecorderBridge.RequestStop();
+            Refresh();
+        }
+        public void FocusToggle()
+        {
+            if (finish > 0) { remaining = Math.Max(1, finish - Now); finish = 0; }
+            else { finish = Now + (remaining > 0 ? remaining : minutes * 60000L); remaining = 0; }
+            Refresh();
+        }
+        public void FocusReset()
+        {
+            if (Focusing) finish = remaining = 0;
+            else minutes = minutes switch { 25 => 45, 45 => 5, _ => 25 };
+            Refresh();
+        }
+        void Error(string message)
+        {
+            error = message;
+            errorUntil = Now + 2200;
+            Brief(new("音乐", message), 2000);
+        }
+
+        public void Brief(IslandBrief state, int ms)
+        {
+            brief = state;
+            expires = Now + ms;
+            stickyBrief = false;
             Refresh();
         }
 
-        async Task Control(int command)
+        public void Expand()
         {
-            if (session is not { } s || busy || media == null) return;
-            busy = true;
-            try
-            {
-                var operation = command switch
-                {
-                    -1 => s.TrySkipPreviousAsync(),
-                    1 => s.TrySkipNextAsync(),
-                    _ => media.Playing ? s.TryPauseAsync() : s.TryPlayAsync()
-                };
-                bool ok = await operation.AsTask().WaitAsync(TimeSpan.FromSeconds(4));
-                if (closed || session != s) return;
-                if (!ok) Brief(new("task","媒体控制未生效","请在播放器中操作"), 1800);
-                else await Read();
-            }
-            catch { if (!closed && session == s) Brief(new("task","播放器未响应","请稍后重试"),1800); }
-            finally { busy = false; }
+            if (closed) return;
+            expanded = true;
+            brief = null;
+            stickyBrief = false;
+            Refresh();
         }
-
-        public void Brief(IslandState state, int ms)
+        public void Navigate(IslandPage target)
         {
-            brief = state;
-            expires = Environment.TickCount64 + ms;
+            EndEdit();
+            page = target;
+            Refresh();
+        }
+        void Collapse()
+        {
+            hover.Stop();
+            leave.Stop();
+            expanded = false;
+            page = null;
+            brief = null;
+            stickyBrief = false;
             Refresh();
         }
 
         void Refresh()
         {
             if (closed) return;
-            long now = Environment.TickCount64;
+            long now = Now;
             if (now >= expires) brief = null;
-            var record = ScreenRecorderBridge.Connected ? ScreenRecorderBridge.Last : null;
-            var state = IslandState.Choose(brief, record, media, now < pausedUntil || expanded);
-            if (state == null)
+            if (now >= agentUntil) agent = null;
+            if (now >= errorUntil) error = null;
+            // Keep a narrow strip on screen while MiniCode is controlling this computer,
+            // so the current action stays visible after hover collapse and between updates.
+            bool liveComputer = agent is { Live: true, Type: "computer" };
+            if (stickyBrief && !liveComputer) { stickyBrief = false; brief = null; expires = 0; }
+            if (!expanded && liveComputer && (brief == null || stickyBrief))
             {
-                tick.Stop();
-                window?.Hide();
-                expanded = false;
-                shown = null;
+                brief = new("MiniCode", agent!.Text);
+                expires = long.MaxValue;
+                stickyBrief = true;
+            }
+            if (finish > 0 && now >= finish)
+            {
+                finish = 0;
+                brief = new("专注完成", $"{minutes} 分钟 · 休息一下");
+                expires = now + 5000;
+                if (expanded) page = IslandPage.Focus;
+            }
+
+            var fg = SystemState.ForegroundWindow();
+            if (agent is not { Live: true, Stop: true } && SystemState.IsOnPrimaryMonitor(fg) && SystemState.IsFullscreenLike(fg))
+            {
+                if (window.IsVisible)
+                {
+                    hover.Stop();
+                    leave.Stop();
+                    window.Hide();
+                    view.StopMotion();
+                    expanded = suppressHover = false;
+                    page = null;
+                }
                 return;
             }
-            if (!tick.IsEnabled) tick.Start();
-            if (SystemState.IsFullscreenLike(SystemState.ForegroundWindow()))
+
+            music?.ScanLegacy();
+            var record = Recording;
+            if (music?.Track is { Playing: true } track && track.Title != previousSong)
             {
-                window?.Hide();
-                expanded = false;
-                shown = null;
-                return;
+                previousSong = track.Title;
+                if (!expanded && agent == null && record == null && !Focusing && brief == null && track.Title != track.Source)
+                {
+                    brief = new(track.Source, track.Title);
+                    expires = now + 1800;
+                }
             }
-            window ??= Create();
-            if (state.Kind != "media") expanded = false;
-            var view = state with { Expanded = expanded };
-            if (shown != view)
+            if (record?.State != previousRecording)
             {
-                var visual = IslandView.Build(view, command => _ = Control(command));
-                window.Width = visual.Width;
-                window.Height = visual.Height;
-                window.Content = visual;
-                if (shown == null || shown.Kind != view.Kind || shown.Expanded != expanded)
-                    visual.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.35, 1, TimeSpan.FromMilliseconds(155)));
-                shown = view;
+                previousRecording = record?.State;
+                stopUntil = 0;
+                if (record != null && !expanded)
+                {
+                    brief = new("屏幕录制", record.State == "recording" ? "正在录制" : "正在保存");
+                    expires = now + 2000;
+                }
+            }
+            if (stopUntil > 0 && now >= stopUntil)
+            {
+                stopUntil = 0;
+                error = "未收到停止确认，请重试";
+                errorUntil = now + 2200;
+            }
+
+            if ((page == IslandPage.Agent && agent == null) || (page == IslandPage.Music && music == null) ||
+                (page == IslandPage.Record && record == null)) page = null;
+            var active = page ?? (agent?.Pending == true || agent?.Type is "handoff" or "returning" ? IslandPage.Agent :
+                record != null ? IslandPage.Record : agent != null ? IslandPage.Agent :
+                Focusing ? IslandPage.Focus : music?.Track.Playing == true ? IslandPage.Music : IslandPage.Clock);
+            if (expanded) page = active;
+            if (active != IslandPage.Agent || agent == null) EndEdit();
+            var frame = new IslandFrame(active, expanded, expanded ? null : brief, music?.Track,
+                music?.Count > 1 || music?.Manual == true, music?.Manual == true,
+                stopUntil > now ? "stopping" : record?.State, agent, Focusing, remaining > 0, minutes, error);
+            view.Update(frame, window.IsVisible);
+            if (expanded)
+            {
+                double seconds = finish > 0 ? (finish - now) / 1000d : remaining > 0 ? remaining / 1000d : minutes * 60;
+                view.Tick(DateTime.Now, seconds, record?.Elapsed ?? 0,
+                    active == IslandPage.Music && music != null ? music.Timeline() : default);
             }
             double left = Math.Round((SystemParameters.PrimaryScreenWidth - window.Width) / 2);
             if (window.Left != left) window.Left = left;
             if (!window.IsVisible) window.Show();
         }
 
-        Window Create()
-        {
-            var w = new Window
-            {
-                AllowsTransparency=true, Background=Brushes.Transparent, WindowStyle=WindowStyle.None,
-                ResizeMode=ResizeMode.NoResize, Topmost=true, ShowInTaskbar=false, ShowActivated=false,
-                Focusable=false, Top=6, UseLayoutRounding=true, WindowStartupLocation=WindowStartupLocation.Manual
-            };
-            w.SourceInitialized += (_,_) =>
-            {
-                var h = new WindowInteropHelper(w).Handle;
-                Native.MakeToolWindow(h);
-                var style = Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE);
-                Native.SetWindowLongPtr(h, Native.GWL_EXSTYLE, new IntPtr(style.ToInt64() | 0x08000000L));
-            };
-            w.MouseLeftButtonUp += (_,_) =>
-            {
-                if (shown?.Kind == "media") { expanded = !expanded; Refresh(); }
-            };
-            w.MouseLeave += (_,_) => { if (expanded) { expanded = false; Refresh(); } };
-            w.MouseRightButtonUp += (_,_) => { brief = null; expanded = false; Refresh(); };
-            return w;
-        }
-
         public void Dispose()
         {
             closed = true;
+            EndEdit();
+            hover.Stop();
+            leave.Stop();
             tick.Stop();
             ScreenRecorderBridge.Changed -= RecordingChanged;
-            Detach();
-            try { if (manager != null) manager.CurrentSessionChanged -= CurrentChanged; } catch { }
-            window?.Close();
-            window = null;
+            music?.Dispose();
+            bridge?.Dispose();
+            view.StopMotion();
+            window.Close();
         }
-    }
-}
-
-internal sealed record IslandState(string Kind, string Title, string Detail, int Level=0, bool Playing=false,
-    bool Prev=false, bool Toggle=false, bool Next=false, bool Expanded=false)
-{
-    internal static IslandState? Choose(IslandState? brief, RecorderState? record, IslandState? media, bool holdPause)
-    {
-        if (brief != null) return brief;
-        if (record is { State: "recording" or "stopping" })
-        {
-            int seconds = double.IsFinite(record.Elapsed) ? (int)Math.Clamp(record.Elapsed, 0, int.MaxValue) : 0;
-            return new("record", record.State == "recording" ? "录屏中" : "正在保存",
-                seconds >= 3600 ? $"{seconds/3600}:{seconds/60%60:00}:{seconds%60:00}" : $"{seconds/60:00}:{seconds%60:00}");
-        }
-        return media?.Playing == true || holdPause ? media : null;
     }
 }
