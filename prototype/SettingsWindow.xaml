@@ -730,7 +730,7 @@
                                         <ToggleButton x:Name="DesktopKeysSwitch" DockPanel.Dock="Right" Style="{StaticResource Switch}" Click="OnDesktopFeature" VerticalAlignment="Center"/>
                                         <StackPanel Margin="0,0,12,0">
                                             <TextBlock Style="{StaticResource RowLabel}" Text="快捷键"/>
-                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="搜索 Ctrl + Shift + Space，预览 Ctrl + Alt + Space"/>
+                                            <TextBlock TextWrapping="Wrap" Style="{StaticResource RowHint}" Text="搜索 Ctrl + Shift + Space，预览 Ctrl + Alt + Space；退出 Ctrl + Alt + Shift + X（始终生效，被占用时自动换备用键，实际生效键会显示在底部状态栏并记入 fly.log）"/>
                                         </StackPanel>
                                     </DockPanel>
                                 </Border>

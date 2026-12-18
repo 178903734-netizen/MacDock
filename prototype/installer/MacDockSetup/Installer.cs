@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Win32;
 
 namespace MacDockSetup;
@@ -62,7 +63,7 @@ internal static class Installer
     {
         var dir = opt.Dir;
         progress?.Invoke("正在关闭正在运行的 MacDock…", 4);
-        CloseRunning();
+        CloseRunning(log);
         log?.Invoke("运行中的 MacDock 已关闭（如有）");
 
         Directory.CreateDirectory(dir);
@@ -154,7 +155,11 @@ internal static class Installer
     /// </summary>
     private static void ExtractWithRetry(ZipArchiveEntry entry, string target, Action<string>? log)
     {
-        var delay = 250;
+        // 旧进程退出时可能还在还原任务栏/工作区（实测退出序列可拖到 10 秒以上），
+        // 期间 dll 句柄一直锁着；杀毒软件扫描也会让解压短暂失败。
+        // 所以重试窗口给到约 20 秒（250+500+1000+2000+3000+4000+4000+5000），
+        // 每次失败之间再看一眼是不是还有 MacDock 进程没退，有就顺手再关一次。
+        var delays = new[] { 250, 500, 1000, 2000, 3000, 4000, 4000, 5000 };
         for (var attempt = 0; ; attempt++)
         {
             try
@@ -163,11 +168,12 @@ internal static class Installer
                 if (attempt > 0) log?.Invoke($"重试 {attempt} 次后解压成功：{Path.GetFileName(target)}");
                 return;
             }
-            catch (Exception ex) when (attempt < 4 && (ex is IOException || ex is UnauthorizedAccessException))
+            catch (Exception ex) when (attempt < delays.Length && (ex is IOException || ex is UnauthorizedAccessException))
             {
+                var delay = delays[attempt];
                 log?.Invoke($"解压 {Path.GetFileName(target)} 第 {attempt + 1} 次失败（{ex.GetType().Name}），{delay}ms 后重试");
+                if (attempt < 3) CloseRunning(log);
                 Thread.Sleep(delay);
-                delay *= 2;
             }
         }
     }
@@ -230,32 +236,173 @@ internal static class Installer
         return false;
     }
 
-    /// <summary>先礼后兵：发 WM_CLOSE 让它走正常的退场动画（会恢复任务栏），4 秒不走再强杀。</summary>
-    internal static void CloseRunning()
+    /// <summary>
+    /// 先礼后兵：发 WM_CLOSE 让它走正常退场（会恢复任务栏和 AppBar 工作区），
+    /// 等它自己走完（最长 20 秒；实测旧版退出序列能拖到 10 秒以上，以前只等 4 秒，
+    /// 旧进程还活着就去解压 dll，直接 IOException 失败）。
+    /// 还不走的只强杀主进程（不带进程树）：守护进程 --guard 要等主进程退出后恢复任务栏，杀了它任务栏就没人管了。
+    /// 最后等到进程真的消失、单实例锁释放再返回。
+    /// </summary>
+    internal static void CloseRunning(Action<string>? log = null)
     {
         var procs = Process.GetProcessesByName(InstallInfo.ProcessName).ToList();
         if (procs.Count == 0) return;
 
-        foreach (var p in procs)
-        {
-            try { p.CloseMainWindow(); } catch { }
-        }
-
-        var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 4000 && procs.Any(p => !p.HasExited)) Thread.Sleep(120);
-
+        // 有主窗口的才是 Dock 本体；守护进程 --guard 没有窗口，等主进程退出后自己走
         foreach (var p in procs)
         {
             try
             {
-                if (!p.HasExited) p.Kill(true);
+                if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow();
             }
             catch { }
-            p.Dispose();
         }
 
-        // 等单实例锁释放，别让新装的程序一启动就"检测到已运行"而退出
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 20000 && procs.Any(p => !HasExitedSafe(p))) Thread.Sleep(150);
+        var waited = sw.ElapsedMilliseconds;
+
+        foreach (var p in procs)
+        {
+            if (HasExitedSafe(p)) continue;
+            log?.Invoke($"旧进程 pid={p.Id} 在 {waited}ms 内未自行退出，强制结束");
+            try
+            {
+                p.Kill();   // 只杀主进程，守护进程负责恢复任务栏
+                if (!p.WaitForExit(8000) && !HasExitedSafe(p))
+                {
+                    log?.Invoke($"强制结束后 pid={p.Id} 仍未退出");
+                    try { p.Kill(true); } catch { }
+                    p.WaitForExit(3000);
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"结束旧进程 pid={p.Id} 失败：{ex.GetType().Name} {ex.Message}");
+            }
+        }
+        foreach (var p in procs) p.Dispose();
+
+        // 等所有 MacDock 进程（含守护进程恢复任务栏）和单实例锁彻底释放
+        sw.Restart();
+        var remaining = Process.GetProcessesByName(InstallInfo.ProcessName);
+        while (sw.ElapsedMilliseconds < 5000 && remaining.Length > 0)
+        {
+            foreach (var p in remaining) p.Dispose();
+            Thread.Sleep(150);
+            remaining = Process.GetProcessesByName(InstallInfo.ProcessName);
+        }
+        if (remaining.Length > 0)
+            log?.Invoke($"仍有 {remaining.Length} 个 MacDockPrototype 进程未退出：{string.Join(",", remaining.Select(p => p.Id))}");
+        foreach (var p in remaining) p.Dispose();
         Thread.Sleep(400);
+    }
+
+    private static bool HasExitedSafe(Process p)
+    {
+        try { return p.HasExited; }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// 安装失败后的自愈：从 update-state.json 找到更新前的备份目录，还原回安装目录并重新拉起旧版。
+    /// 只在自动更新场景有备份可还原；没有备份时只要原 exe 还在也照常拉起（总比绑定失败后桌面上什么都没有强）。
+    /// 返回是否拉起了程序。
+    /// </summary>
+    internal static bool RecoverFromBackup(string installDir, Action<string>? log)
+    {
+        var appDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacDockPrototype");
+        var statePath = Path.Combine(appDir, "update-state.json");
+        var backupDir = "";
+        try
+        {
+            if (File.Exists(statePath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(statePath));
+                var root = doc.RootElement;
+                var stDir = root.TryGetProperty("installDir", out var a) ? a.GetString() ?? "" : "";
+                var stBackup = root.TryGetProperty("backupDir", out var b) ? b.GetString() ?? "" : "";
+                if (stDir.Length > 0 && SamePath(stDir, installDir)) backupDir = stBackup;
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke("读取更新状态失败：" + ex.Message);
+        }
+
+        var restored = false;
+        if (backupDir.Length > 0 && File.Exists(Path.Combine(backupDir, InstallInfo.ExeName)))
+        {
+            restored = RestoreDirectory(backupDir, installDir, log);
+            log?.Invoke((restored ? "已从备份恢复旧版本：" : "从备份恢复旧版本失败：") + backupDir);
+        }
+        else
+        {
+            log?.Invoke("没有找到可用的旧版本备份（状态：" + (backupDir.Length > 0 ? backupDir : "无") + "）");
+        }
+
+        var exe = Path.Combine(installDir, InstallInfo.ExeName);
+        if ((restored || File.Exists(exe)) && File.Exists(exe))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = installDir });
+                log?.Invoke("已重新拉起旧版本：" + exe);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke("重新拉起失败：" + ex.Message);
+            }
+        }
+        else log?.Invoke("安装目录里没有可拉起的程序：" + exe);
+        return false;
+    }
+
+    private static bool SamePath(string a, string b)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(a))
+                .Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static bool RestoreDirectory(string source, string target, Action<string>? log)
+    {
+        try
+        {
+            Directory.CreateDirectory(target);
+            foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+            {
+                var dest = Path.Combine(target, Path.GetRelativePath(source, file));
+                var parent = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                var ok = false;
+                for (var attempt = 0; attempt < 6 && !ok; attempt++)
+                {
+                    try { File.Copy(file, dest, true); ok = true; }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        log?.Invoke($"恢复 {Path.GetFileName(dest)} 第 {attempt + 1} 次失败（{ex.GetType().Name}），300ms 后重试");
+                        Thread.Sleep(300);
+                    }
+                }
+                if (!ok)
+                {
+                    log?.Invoke("恢复失败：" + dest);
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke("恢复备份异常：" + ex.Message);
+            return false;
+        }
     }
 
     internal static bool DesktopRuntimePresent()

@@ -12,11 +12,23 @@ public partial class DockWindow
     private SpotlightWindow? spotlight;
     private bool searchKey, previewKey, startedDesktop;
     private HwndSource? keySource;
-    private const int FocusId=0x2711, LookId=0x2712;
+    private const int FocusId=0x2711, LookId=0x2712, QuitId=0x2713;
+    // 退出键：Javis 的全局退出是 Ctrl+Alt+Shift+Q，避开它；被占用时依次降级到备选键
+    private static readonly (uint Mods, uint Vk, string Text)[] QuitCandidates =
+    {
+        (0x4007, (uint)'X', "Ctrl + Alt + Shift + X"),
+        (0x4007, 0x7B, "Ctrl + Alt + Shift + F12"),
+        (0x4007, 0x7A, "Ctrl + Alt + Shift + F11"),
+    };
+    private bool quitKey;
+    private string quitKeyText = "";
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd,int id,uint mods,uint vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd,int id);
-    internal string ShortcutHint => !AppSettings.Current.DesktopKeys ? "全局快捷键已关闭" :
-        $"{(searchKey ? "搜索 Ctrl + Shift + Space" : "搜索快捷键已占用")}   /   {(previewKey ? "预览 Ctrl + Alt + Space" : "预览快捷键已占用")}";
+    internal string QuitKeyText => quitKey ? quitKeyText : "退出快捷键已占用";
+    internal string ShortcutHint =>
+        (!AppSettings.Current.DesktopKeys ? "全局搜索/预览已关闭" :
+            $"{(searchKey ? "搜索 Ctrl + Shift + Space" : "搜索快捷键已占用")}   /   {(previewKey ? "预览 Ctrl + Alt + Space" : "预览快捷键已占用")}") +
+        $"   /   退出 {QuitKeyText}";
 
     void RememberForeground(IntPtr h)
     {
@@ -60,9 +72,26 @@ public partial class DockWindow
             if(!previewKey) previewKey=RegisterHotKey(_hwnd,LookId,0x4003,32);
         }
         else RemoveKeys();
+        RegisterQuitKey();
         try { if(AppSettings.Current.LiveIsland) ActivityIsland.Start();else ActivityIsland.Stop(); }
         catch(Exception ex){RunLog.AppendFly("island: "+ex.GetType().Name);}
-        RunLog.AppendFly($"desktop: search={searchKey} preview={previewKey} island={AppSettings.Current.LiveIsland}");
+        RunLog.AppendFly($"desktop: search={searchKey} preview={previewKey} quit={quitKey} quitKey={(quitKey?quitKeyText:"none")} island={AppSettings.Current.LiveIsland}");
+    }
+    /// <summary>退出热键始终注册（不受「快捷键」开关影响）：界面卡住/全屏时还能用它退出并恢复任务栏。</summary>
+    void RegisterQuitKey()
+    {
+        if(quitKey)return;
+        foreach(var c in QuitCandidates)
+        {
+            if(RegisterHotKey(_hwnd,QuitId,c.Mods,c.Vk))
+            {
+                quitKey=true;quitKeyText=c.Text;
+                RunLog.AppendFly("hotkey: quit registered "+c.Text);
+                return;
+            }
+        }
+        quitKeyText="";
+        RunLog.AppendFly("hotkey: quit 所有候选键都被占用，退出快捷键不可用");
     }
     void RemoveKeys()
     {
@@ -77,6 +106,8 @@ public partial class DockWindow
         StopDesktopStack();
         AppSettings.Changed-=ApplyDesktopOptions;
         RemoveKeys();
+        if(quitKey) UnregisterHotKey(_hwnd,QuitId);
+        quitKey=false;
         if(keySource is {IsDisposed:false})keySource.RemoveHook(DesktopMessages);
         ActivityIsland.Stop();spotlight?.Close();QuickLook.Close();WorkScenes.Close();
     }
@@ -85,6 +116,12 @@ public partial class DockWindow
         if(msg!=0x312 || !startedDesktop)return IntPtr.Zero;
         if(wp==FocusId && searchKey){handled=true;Dispatcher.InvokeAsync(ShowSpotlight);}
         if(wp==LookId && previewKey){handled=true;Dispatcher.InvokeAsync(QuickLook.FromExplorer);}
+        if(wp==QuitId && quitKey)
+        {
+            handled=true;
+            RunLog.AppendFly("hotkey: quit "+quitKeyText+" -> RequestExit");
+            Dispatcher.InvokeAsync(RequestExit);
+        }
         return IntPtr.Zero;
     }
     void OnSpotlight(object sender,RoutedEventArgs e)=>ShowSpotlight();

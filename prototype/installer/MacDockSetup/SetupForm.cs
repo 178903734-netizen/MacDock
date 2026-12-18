@@ -40,9 +40,9 @@ internal static class Program
                 catch { /* 连日志都写不了就只能放弃记录 */ }
             }
 
+            var opt = new Installer.Options();
             try
             {
-                var opt = new Installer.Options();
                 var dirArg = ArgValue(args, "--dir");
                 if (!string.IsNullOrWhiteSpace(dirArg)) opt.Dir = dirArg!;
 
@@ -71,6 +71,13 @@ internal static class Program
             catch (Exception ex)
             {
                 Log("FAILED " + ex);
+                // 装坏了不能静默消失：先从备份还原旧版本并重新拉起，再弹一个可见的失败提示。
+                var recovered = false;
+                try { recovered = Installer.RecoverFromBackup(opt.Dir, Log); }
+                catch (Exception rex) { Log("recover failed " + rex); }
+                Log("silent failure handled: recovered=" + recovered);
+                try { ShowSilentFailure(ex, recovered, logPath); }
+                catch (Exception dex) { Log("failure dialog failed: " + dex.Message); }
                 return 1;
             }
         }
@@ -92,6 +99,57 @@ internal static class Program
                 return args[i][(name.Length + 1)..];
         }
         return null;
+    }
+
+    /// <summary>
+    /// --silent 失败时的可见提示（30 秒自动关闭）。
+    /// 以前失败只写 setup.log 就 return 1：用户点了「立即重启更新」，Dock 退掉后什么都没发生。
+    /// </summary>
+    private static void ShowSilentFailure(Exception ex, bool recovered, string logPath)
+    {
+        using var dlg = new WinForms.Form
+        {
+            Text = "MacDock 更新失败",
+            FormBorderStyle = WinForms.FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            StartPosition = WinForms.FormStartPosition.CenterScreen,
+            TopMost = true,
+            ClientSize = new Drawing.Size(520, 220),
+            BackColor = Drawing.Color.White,
+            Font = new Drawing.Font("Microsoft YaHei UI", 9.5F),
+        };
+        dlg.Controls.Add(new WinForms.Label
+        {
+            Text = "MacDock 自动更新失败",
+            Location = new Drawing.Point(20, 16),
+            AutoSize = true,
+            Font = new Drawing.Font("Microsoft YaHei UI", 13F, Drawing.FontStyle.Bold),
+        });
+        dlg.Controls.Add(new WinForms.Label
+        {
+            Text = (recovered
+                       ? "已自动恢复到更新前的版本并重新启动 MacDock。"
+                       : "自动恢复旧版本也失败了，请重新下载安装包手动安装。") +
+                   "\n\n原因：" + ex.Message +
+                   "\n日志：" + logPath,
+            Location = new Drawing.Point(20, 52),
+            Size = new Drawing.Size(480, 110),
+            AutoEllipsis = true,
+        });
+        var ok = new WinForms.Button
+        {
+            Text = "知道了",
+            Location = new Drawing.Point(416, 172),
+            Size = new Drawing.Size(88, 30),
+            FlatStyle = WinForms.FlatStyle.System,
+        };
+        ok.Click += (_, _) => dlg.Close();
+        dlg.Controls.Add(ok);
+        using var timer = new WinForms.Timer { Interval = 30000 };
+        timer.Tick += (_, _) => { timer.Stop(); dlg.Close(); };
+        dlg.Shown += (_, _) => timer.Start();
+        dlg.ShowDialog();
     }
 }
 
