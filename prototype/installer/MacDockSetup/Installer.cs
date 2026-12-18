@@ -238,7 +238,7 @@ internal static class Installer
 
     /// <summary>
     /// 先礼后兵：发 WM_CLOSE 让它走正常退场（会恢复任务栏和 AppBar 工作区），
-    /// 等它自己走完（最长 20 秒；实测旧版退出序列能拖到 10 秒以上，以前只等 4 秒，
+    /// 等它自己走完（最长 25 秒；实测旧版退出序列能拖到 15 秒上下，以前只等 4 秒，
     /// 旧进程还活着就去解压 dll，直接 IOException 失败）。
     /// 还不走的只强杀主进程（不带进程树）：守护进程 --guard 要等主进程退出后恢复任务栏，杀了它任务栏就没人管了。
     /// 最后等到进程真的消失、单实例锁释放再返回。
@@ -248,27 +248,32 @@ internal static class Installer
         var procs = Process.GetProcessesByName(InstallInfo.ProcessName).ToList();
         if (procs.Count == 0) return;
 
-        // 有主窗口的才是 Dock 本体；守护进程 --guard 没有窗口，等主进程退出后自己走
+        // 有主窗口的是 Dock 本体；守护进程 --guard 没有窗口，等 Dock 退出后自己还原任务栏再退出。
+        // 强杀时只能杀 Dock：把守护进程一起杀了，任务栏就没人恢复了。
+        var main = procs.Where(HasWindow).ToList();
+        if (main.Count == 0)
+        {
+            // 窗口句柄读不出来时退回"启动最早的那个是 Dock"
+            var oldest = procs.OrderBy(p => StartTimeSafe(p)).First();
+            main.Add(oldest);
+        }
+
         foreach (var p in procs)
         {
-            try
-            {
-                if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow();
-            }
-            catch { }
+            try { if (HasWindow(p)) p.CloseMainWindow(); } catch { }
         }
 
         var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 20000 && procs.Any(p => !HasExitedSafe(p))) Thread.Sleep(150);
+        while (sw.ElapsedMilliseconds < 25000 && procs.Any(p => !HasExitedSafe(p))) Thread.Sleep(150);
         var waited = sw.ElapsedMilliseconds;
 
-        foreach (var p in procs)
+        foreach (var p in main)
         {
             if (HasExitedSafe(p)) continue;
             log?.Invoke($"旧进程 pid={p.Id} 在 {waited}ms 内未自行退出，强制结束");
             try
             {
-                p.Kill();   // 只杀主进程，守护进程负责恢复任务栏
+                p.Kill();
                 if (!p.WaitForExit(8000) && !HasExitedSafe(p))
                 {
                     log?.Invoke($"强制结束后 pid={p.Id} 仍未退出");
@@ -281,9 +286,19 @@ internal static class Installer
                 log?.Invoke($"结束旧进程 pid={p.Id} 失败：{ex.GetType().Name} {ex.Message}");
             }
         }
+
+        // Dock 退出后守护进程要还原任务栏/工作区，通常 1~3 秒内自己退；给它时间，别抢在它前面杀
+        sw.Restart();
+        while (sw.ElapsedMilliseconds < 12000 && procs.Any(p => !HasExitedSafe(p))) Thread.Sleep(150);
+        foreach (var p in procs)
+        {
+            if (HasExitedSafe(p)) continue;
+            log?.Invoke($"守护进程 pid={p.Id} 12 秒内未退出，强制结束");
+            try { p.Kill(); p.WaitForExit(3000); } catch { }
+        }
         foreach (var p in procs) p.Dispose();
 
-        // 等所有 MacDock 进程（含守护进程恢复任务栏）和单实例锁彻底释放
+        // 等进程和单实例锁彻底释放
         sw.Restart();
         var remaining = Process.GetProcessesByName(InstallInfo.ProcessName);
         while (sw.ElapsedMilliseconds < 5000 && remaining.Length > 0)
@@ -296,6 +311,18 @@ internal static class Installer
             log?.Invoke($"仍有 {remaining.Length} 个 MacDockPrototype 进程未退出：{string.Join(",", remaining.Select(p => p.Id))}");
         foreach (var p in remaining) p.Dispose();
         Thread.Sleep(400);
+    }
+
+    private static bool HasWindow(Process p)
+    {
+        try { return p.MainWindowHandle != IntPtr.Zero; }
+        catch { return false; }
+    }
+
+    private static DateTime StartTimeSafe(Process p)
+    {
+        try { return p.StartTime; }
+        catch { return DateTime.MaxValue; }
     }
 
     private static bool HasExitedSafe(Process p)
