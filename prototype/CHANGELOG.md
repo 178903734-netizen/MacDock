@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-18b（发布 v1.0.12：修自动更新失败、新增全局退出快捷键）
+
+### 自动更新失败修复（现场：1.0.9 → 1.0.10 更新）
+- `installer/MacDockSetup/Installer.cs`
+  - `CloseRunning`：先发 WM_CLOSE 等旧进程自己走完，等待窗口从 4 秒放宽到 **25 秒**（实测旧版退出序列要 15 秒上下）；
+    超时后**只强杀 Dock 主进程**（有主窗口的那个），给守护进程 `--guard` 最多 12 秒自己还原任务栏后退出，不再连带杀守护进程；
+    返回前再等所有进程和单实例锁释放。出错会写进 setup.log（以前 `Kill(true)` 的异常被 `catch { }` 吞了）。
+  - `ExtractWithRetry`：重试从 4 次（3.75 秒）放宽到 **8 次、约 20 秒**（250/500/1000/2000/3000/4000/4000/5000ms），
+    前几次失败间隙再调一次 `CloseRunning`，防止杀软/句柄释放抖动时整包失败。
+  - 新增 `RecoverFromBackup`：安装失败时读 `update-state.json` 找到更新前备份，逐文件带重试还原回安装目录，并重新拉起旧版。
+- `installer/MacDockSetup/SetupForm.cs`（`--silent` 失败路径）
+  - 不再 `return 1` 静默消失：先回滚并拉起旧版，再弹一个置顶可见的「MacDock 自动更新失败」提示窗（30 秒自动关闭），写明原因与 setup.log 路径。
+
+### 全局退出快捷键
+- `DesktopFeatures.cs`：新增退出热键（`QuitId=0x2713`），**不受「快捷键」开关影响、始终注册**：
+  默认 `Ctrl + Alt + Shift + X`（避开 Javis 的 `Ctrl+Alt+Shift+Q`），被占用时依次降级到 `Ctrl + Alt + Shift + F12` / `F11`；
+  触发后走 `RequestExit()`（和托盘退出同一条退场路径，滑出并恢复 Windows 任务栏/AppBar 工作区）。
+  实际生效的键写入 fly.log（`hotkey: quit registered …`、`desktop: … quit=True quitKey=…`）并显示在设置中心状态栏（`ShortcutHint`）。
+- `SettingsWindow.xaml`：快捷键说明同步补上退出键。
+- 验证：dotnet build 0 错误；本机装 1.0.12 后按 `Ctrl+Alt+Shift+X` → fly.log `hotkey: quit … -> RequestExit`、进程退出、`Shell_TrayWnd` 可见；
+  故障注入（锁文件）实测：重试 8 次后 FAILED → 已从备份恢复旧版本 → 已重新拉起旧版本，并弹出失败提示；
+  强杀路径实测：25 秒后只杀 Dock，守护进程 1 秒内还原任务栏并自行退出。
+- 安装包 11,615,348 字节（11.08 MiB），SHA-256 `091f24e89a402a73294bd69f7bf0ab6543a1792f0114fde33781150ad0651e8d`。
+
 ## 2026-12-18（发布 v1.0.10：灵动岛 MiniCode 联动、桌面堆栈、台前调度智能/悬浮/分屏）
 
 - 新增 MiniCode 灵动岛联动：键鼠交还、待办 / 授权 / 提问卡片、电脑控制常驻进度条；详情见 [docs/island.md](island.md)。
