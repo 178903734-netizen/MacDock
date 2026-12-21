@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="docs/hero.webp" alt="MacDock v1.0.12 封面：Windows 秒变 Mac? —— 自研原生 Dock，装完就有 Mac 手感" width="100%" />
+<img src="docs/hero.webp" alt="MacDock v1.0.14 封面：Windows 秒变 Mac? —— 自研原生 Dock，装完就有 Mac 手感" width="100%" />
 
-# MacDock v1.0.12 — 让 Windows 也有一条像 macOS 的 Dock
+# MacDock v1.0.14 — 让 Windows 也有一条像 macOS 的 Dock
 
-**原生 C# / WPF · .NET 8 · DirectComposition GPU 合成 · 零 Electron · 安装包 11.08 MiB（11,615,348 字节） · 免管理员权限装进用户目录**
+**原生 C# / WPF · .NET 8 · DirectComposition GPU 合成 · 零 Electron · 安装包 11.14 MiB（11,681,396 字节） · 免管理员权限装进用户目录**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.12-0A84FF?style=for-the-badge)](https://macdock.meinb.com/)
+[![Version](https://img.shields.io/badge/Version-v1.0.14-0A84FF?style=for-the-badge)](https://macdock.meinb.com/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-5E5CE6?style=for-the-badge)](https://macdock.meinb.com/)
-[![Installer Size](https://img.shields.io/badge/Installer-11.50%20MiB-30D158?style=for-the-badge)](#为什么选-macdock)
+[![Installer Size](https://img.shields.io/badge/Installer-11.14%20MiB-30D158?style=for-the-badge)](#为什么选-macdock)
 [![License](https://img.shields.io/badge/License-MIT-BF5AF2?style=for-the-badge)](LICENSE)
 
-[🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.12.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
+[🌐 官网与下载](https://macdock.meinb.com/) · [⬇️ 直链安装包](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.14.exe) · [💬 交流群 / 反馈](https://macdock.meinb.com/join.html)
 
 <img src="docs/shot-desktop.webp" alt="MacDock 整屏界面示意：顶栏 + 桌面 + 居中排版的 Dock" width="100%" />
 
@@ -27,7 +27,7 @@
 
 市面上的桌面美化软件常见两类问题：一类是套壳浏览器，一个「桌面挂件」背后塞着整套 Chromium，开机就吃掉几百 MB 内存；另一类动辄上百 MB 安装包，还要往系统目录写文件、要求管理员权限，卸载后桌面残留一堆改动。
 
-**MacDock** 是**原生 .NET 8 + WPF** 桌面程序，直接和 Windows 的窗口管理器、DWM、DirectComposition 打交道，**没有 Electron、没有内嵌浏览器**；安装包 **11.08 MiB（11,615,348 字节）**，装进当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop`，**全程不需要管理员权限**；不注入其它进程、**不修改任何系统文件**，所有快捷方式与开机自启都写在 HKCU；正常退出、崩溃、甚至被任务管理器强杀，都会把任务栏与桌面工作区**还原成原样**。
+**MacDock** 是**原生 .NET 8 + WPF** 桌面程序，直接和 Windows 的窗口管理器、DWM、DirectComposition 打交道，**没有 Electron、没有内嵌浏览器**；安装包 **11.14 MiB（11,681,396 字节）**，装进当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop`，**全程不需要管理员权限**；不注入其它进程、**不修改任何系统文件**，所有快捷方式与开机自启都写在 HKCU；正常退出、崩溃、甚至被任务管理器强杀，都会把任务栏与桌面工作区**还原成原样**。
 
 ---
 
@@ -96,11 +96,11 @@
 | 架构 | 64 位 x64 |
 | 依赖 | .NET 8 Desktop Runtime（x64），**不随安装包附带**，安装程序会检查并提示 |
 | 权限 | 免管理员，装到当前用户的 `%LOCALAPPDATA%\Programs\MacDockDesktop` |
-| 安装包 | v1.0.12 · 11,615,348 字节（11.08 MiB） |
-| SHA-256 | `091f24e89a402a73294bd69f7bf0ab6543a1792f0114fde33781150ad0651e8d` |
+| 安装包 | v1.0.14 · 11,681,396 字节（11.14 MiB） |
+| SHA-256 | `3ee42716db50e3c111d279f8071d0a545ba2e8702d64d02220f1bfb72a43977e` |
 
 1. **装好 .NET 8 桌面运行时**：到微软官网下载 .NET 8 Desktop Runtime（x64），已经装过可跳过。
-2. **运行安装包**：[下载 MacDock-Setup-1.0.12.exe](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.12.exe)（装之前可以先核对上面的 sha256），可选安装位置，可勾选「开机自动启动」「桌面快捷方式」「开始菜单快捷方式」，全程不需要管理员权限。
+2. **运行安装包**：[下载 MacDock-Setup-1.0.14.exe](https://macdock-dl.oss-cn-heyuan.aliyuncs.com/MacDock-Setup-1.0.14.exe)（装之前可以先核对上面的 sha256），可选安装位置，可勾选「开机自动启动」「桌面快捷方式」「开始菜单快捷方式」，全程不需要管理员权限。
 3. **Dock 出现在屏幕底边**。
 
 **退出**：右键 Dock →「退出 Dock」，Windows 任务栏立刻恢复原样。
@@ -138,7 +138,7 @@ cd prototype
 dotnet build MacDockPrototype.csproj -c Release -r win-x64
 
 # 打安装包（产物：installer\dist\MacDock-Setup-<Version>.exe）
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.0.12
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.0.14
 ```
 
 `prototype\version.txt` 里的 `1.0.0` 是本地打包时的固定版本号；对外发布版本由 `-Version` 参数注入三个工程，不改这个文件。
