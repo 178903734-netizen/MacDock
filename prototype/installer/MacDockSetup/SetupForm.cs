@@ -41,18 +41,19 @@ internal static class Program
             }
 
             var opt = new Installer.Options();
+            var finalDir = opt.Dir;
             try
             {
                 var dirArg = ArgValue(args, "--dir");
                 if (!string.IsNullOrWhiteSpace(dirArg)) opt.Dir = dirArg!;
 
                 Log($"start dir={opt.Dir} args={string.Join(' ', args)}");
-                Installer.Run(opt, Log);
-                Log("install ok, version=" + InstallInfo.Version);
+                finalDir = Installer.Run(opt, Log);
+                Log("install ok, version=" + InstallInfo.Version + " dir=" + finalDir);
 
                 if (args.Any(a => a.Equals("--launch", StringComparison.OrdinalIgnoreCase)))
                 {
-                    var exe = Path.Combine(opt.Dir, "MacDockPrototype.exe");
+                    var exe = Path.Combine(finalDir, "MacDockPrototype.exe");
                     if (File.Exists(exe))
                     {
                         // 用 ShellExecute 启动：脱离安装器进程树，
@@ -73,7 +74,7 @@ internal static class Program
                 Log("FAILED " + ex);
                 // 装坏了不能静默消失：先从备份还原旧版本并重新拉起，再弹一个可见的失败提示。
                 var recovered = false;
-                try { recovered = Installer.RecoverFromBackup(opt.Dir, Log); }
+                try { recovered = Installer.RecoverFromBackup(finalDir, Log); }
                 catch (Exception rex) { Log("recover failed " + rex); }
                 Log("silent failure handled: recovered=" + recovered);
                 try { ShowSilentFailure(ex, recovered, logPath); }
@@ -384,9 +385,11 @@ internal sealed class SetupForm : WinForms.Form
             StartMenuShortcut = _chkStartMenu.Checked,
         };
 
+        var finalDir = dir;
         try
         {
-            await Task.Run(() => Installer.Run(opt, Log, (text, percent) => Ui(() => SetStatus(text, percent))));
+            finalDir = await Task.Run(() => Installer.Run(opt, Log, (text, percent) => Ui(() => SetStatus(text, percent))));
+            _dirBox.Text = finalDir;   // 可能自动改成子目录了，界面显示真实安装位置
             _installed = true;
             _btnInstall.Enabled = true;
             _btnInstall.Text = "完成";
@@ -411,12 +414,12 @@ internal sealed class SetupForm : WinForms.Form
 
         if (_chkLaunch.Checked)
         {
-            var exe = Path.Combine(dir, InstallInfo.ExeName);
+            var exe = Path.Combine(finalDir, InstallInfo.ExeName);
             if (File.Exists(exe))
             {
                 try
                 {
-                    var start = new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir };
+                    var start = new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = finalDir };
                     if (_chkMiniCode.Checked) start.ArgumentList.Add("--enable-minicode");
                     Process.Start(start);
                     Log("已启动 MacDock。");

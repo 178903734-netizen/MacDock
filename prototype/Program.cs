@@ -14,6 +14,12 @@ namespace MacDockPrototype;
 internal static class Program
 {
     internal const string InstanceName = @"Local\MacDockPrototype.SingleInstance";
+    /// <summary>
+    /// 显式退出通道的命名事件：另一个进程跑 `MacDockPrototype.exe --quit` 就 Set 它，
+    /// 已跑的实例收到后走 RequestExit 正常退场（还原任务栏、桌面图标、台前调度挪走的窗口）。
+    /// 卸载器/安装器不必猜窗口句柄（Process.MainWindowHandle 实测拿到的不是 Dock 主窗口）。
+    /// </summary>
+    internal const string QuitEventName = @"Local\MacDockPrototype.QuitRequest";
     internal static bool IsProductionLaunch { get; private set; }
 
     [STAThread]
@@ -34,6 +40,21 @@ internal static class Program
                 if (!AppSettings.Current.Save()) return 1;
             }
             return AutoStart.Set(role != "--cleanup-autostart" && AppSettings.Current.AutoStart) ? 0 : 1;
+        }
+
+        // 显式退出通道：通知已在跑的实例走正常退场。没人跑就返回 1（调用方自己决定下一步）。
+        if (role == "--quit")
+        {
+            try
+            {
+                using var quit = System.Threading.EventWaitHandle.OpenExisting(QuitEventName);
+                quit.Set();
+                return 0;
+            }
+            catch
+            {
+                return 1;
+            }
         }
 
         // 从回退自检前一直持有到 WPF 清理完毕，重复启动不能干扰桌面或更新状态。

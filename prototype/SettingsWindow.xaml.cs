@@ -222,6 +222,7 @@ public partial class SettingsWindow : Window
                 $"barIme={CenterPx(BarIme)}",
                 $"barWifi={CenterPx(BarWifi)}",
                 $"barClock={CenterPx(BarClock)}",
+                $"addQuickApp={CenterPx(AddQuickAppButton)}",
             };
             RunLog.AppendFly("settings: layout " + string.Join(" ", parts));
         }
@@ -334,6 +335,7 @@ public partial class SettingsWindow : Window
             StageSideLeft.IsEnabled = StageSideRight.IsEnabled = true;
 
             // 顶栏各项显隐
+            RefreshQuickApps();
             BarApps.IsChecked = s.BarShown("apps");
             BarOverview.IsChecked = s.BarShown("overview");
             BarIme.IsChecked = s.BarShown("ime");
@@ -421,6 +423,87 @@ public partial class SettingsWindow : Window
         StatusText.Text = string.IsNullOrEmpty(label)
             ? (shown ? "顶栏已显示该项" : "顶栏已隐藏该项")
             : (shown ? $"顶栏已显示「{label}」" : $"顶栏已隐藏「{label}」");
+    }
+
+    /// <summary>快捷应用的显示名：优先用程序自身的描述名（如 notepad.exe → 记事本），读不到退回文件名。</summary>
+    private static string QuickAppLabel(string path)
+    {
+        try
+        {
+            var desc = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileDescription;
+            if (!string.IsNullOrWhiteSpace(desc)) return desc.Trim();
+        }
+        catch { /* 读不到版本信息就用文件名 */ }
+        return AppSets.NameOf(path);
+    }
+
+    /// <summary>刷新「顶栏快捷图标」列表：图标 + 名称 + 路径，空列表给提示。</summary>
+    private void RefreshQuickApps()
+    {
+        var apps = AppSettings.Current.BarQuickApps;
+        QuickAppList.ItemsSource = apps.Select(path => new
+        {
+            Label = QuickAppLabel(path),
+            PathName = path,
+            Icon = Shortcuts.IconForPathCached(path),
+        }).ToList();
+        QuickAppEmptyHint.Visibility = apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AddQuickAppButton.IsEnabled = apps.Count < AppSettings.MaxBarQuickApps;
+        QuickAppLimitHint.Text = apps.Count >= AppSettings.MaxBarQuickApps
+            ? $"最多 {AppSettings.MaxBarQuickApps} 个（已满）"
+            : $"{apps.Count}/{AppSettings.MaxBarQuickApps}";
+    }
+
+    /// <summary>添加一个顶栏快捷应用：选任意程序（exe 或快捷方式），保存后顶栏那排小图标立刻重画。</summary>
+    private void OnAddQuickApp(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        if (AppSettings.Current.BarQuickApps.Count >= AppSettings.MaxBarQuickApps)
+        {
+            StatusText.Text = $"顶栏最多放 {AppSettings.MaxBarQuickApps} 个快捷图标，先移除一个再添加";
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择要放到顶栏的应用",
+            Filter = "程序(*.exe;*.lnk)|*.exe;*.lnk|所有文件(*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        try
+        {
+            // 默认从开始菜单的程序文件夹里找，选普通应用更省事
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            if (Directory.Exists(programs)) dlg.InitialDirectory = programs;
+        }
+        catch { /* 拿不到默认目录就让对话框自己决定 */ }
+
+        if (dlg.ShowDialog(this) != true) return;
+        var path = dlg.FileName;
+        if (AppSettings.Current.BarQuickApps.Any(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase)))
+        {
+            StatusText.Text = $"「{QuickAppLabel(path)}」已经在顶栏了";
+            return;
+        }
+        if (!AppSettings.Current.AddBarQuickApp(path))
+        {
+            StatusText.Text = $"顶栏最多放 {AppSettings.MaxBarQuickApps} 个快捷图标";
+            return;
+        }
+        Touch(true);
+        RefreshQuickApps();
+        StatusText.Text = $"已添加「{QuickAppLabel(path)}」到顶栏";
+    }
+
+    /// <summary>移除一个顶栏快捷应用：立刻保存，顶栏图标跟着消失。</summary>
+    private void OnRemoveQuickApp(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not Button { Tag: string path }) return;
+        AppSettings.Current.RemoveBarQuickApp(path);
+        Touch(true);
+        RefreshQuickApps();
+        StatusText.Text = $"已从顶栏移除「{QuickAppLabel(path)}」";
     }
 
     /// <summary>台前调度缩略图列换边：立刻保存 + 广播，Dock 收到后整列带动画滑到新的一侧。</summary>

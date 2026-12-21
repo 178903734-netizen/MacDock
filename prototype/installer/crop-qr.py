@@ -10,7 +10,7 @@ from PIL import Image
 
 SRC = [
     ("personal", r"D:\MacDock\.mini-code\uploads\20261210-124647275-1.jpg"),
-    ("group", r"D:\MacDock\.mini-code\uploads\20261210-124647275-2.jpg"),
+    ("group", r"C:\Users\23764\.mini-code\assistant\.mini-code\uploads\20261219-164305895-1.jpg"),
 ]
 OUT_DIR = r"D:\MacDock\.probe-qr"
 os.makedirs(OUT_DIR, exist_ok=True)

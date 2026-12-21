@@ -18,6 +18,7 @@ public partial class App : Application
     private DockWindow? _primaryDock;
     private MenuBarWindow? _menuBar;
     private TrayIconHost? _tray;
+    private EventWaitHandle? _quitEvent;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -376,12 +377,25 @@ public partial class App : Application
         try
         {
             ScreenRecorderBridge.Start();
+            SystemBridge.Start();
             var win = _primaryDock = new DockWindow();
             StartupTrace.Mark("dock window constructed");
             MainWindow = win;
             win.Show();
             StartupTrace.Mark("dock window shown");
             win.StartDesktopFeatures();
+
+            // 显式退出通道：别的进程（卸载器/安装器/脚本）跑 `MacDockPrototype.exe --quit` 会 Set 这个命名事件，
+            // 这里走 RequestExit —— 和托盘「退出 MacDock」完全同一条退场序列（还原任务栏、桌面图标、调度台挪走的窗口）。
+            // 不能再靠 Process.CloseMainWindow()：它按 MainWindowHandle 发 WM_CLOSE，实测拿到的不是 Dock 主窗口。
+            try
+            {
+                _quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.QuitEventName);
+                ThreadPool.RegisterWaitForSingleObject(_quitEvent,
+                    (_, _) => Dispatcher.BeginInvoke(new Action(() => _primaryDock?.RequestExit())),
+                    null, Timeout.Infinite, false);
+            }
+            catch (Exception ex) { RunLog.AppendFly("quit: listener start failed " + ex.Message); }
 
             // 菜单栏 / 托盘 / 自启对齐：平时立刻起；登录自启时排在"任务栏就绪 → Dock 就位"之后
             var companionsStarted = false;

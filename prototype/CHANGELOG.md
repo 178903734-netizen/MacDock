@@ -1,5 +1,95 @@
 # Changelog
 
+## 2026-12-21b（修卸载后不还原：退出请求发错窗口，`--quit` 显式退出通道）
+
+现场反馈 1.0.13 卸载后：Windows 任务栏没回来、桌面图标没恢复、被台前调度挪走的窗口留在原地。
+
+### 根因
+卸载器的 `CloseRunning` 调 `Process.CloseMainWindow()`（按 `MainWindowHandle` 发 WM_CLOSE）。Dock 有多个顶层
+窗口（Dock 本体 / 灵动岛 / 顶栏 / 覆盖层），实测 `MainWindowHandle` 拿到的不是主窗口（986826 关掉后进程还在，
+真正的主窗口是标题 `MacDock Prototype` 的 WPF 窗口，发 WM_CLOSE 才走正常退场）。关不掉 → 等满 25 秒被强杀 →
+`DockWindow.OnClosed` 里的 `_stage?.Dispose()`（把挪走的窗口放回原位）和 `OnExit` 的 `Taskbar.EnsureVisible`、
+`DesktopIcons.RestoreIfHiddenByUs` 都没机会跑。
+
+### 做法
+- `prototype/Program.cs`：新增显式退出通道 `--quit` —— 打开命名事件
+  `Local\MacDockPrototype.QuitRequest` 并 Set；`App.xaml.cs` 启动后 `RegisterWaitForSingleObject` 监听，
+  收到就 `Dispatcher` 上 `RequestExit()`（和托盘「退出 MacDock」同一条退场序列）。
+- `prototype/installer/MacDockUninstall/Program.cs`：`CloseRunning` 先跑 `MacDockPrototype.exe --quit`（新版本）；
+  还不走的老版本按窗口标题 `MacDock Prototype` 找主窗口发 WM_CLOSE；再兜底 `CloseMainWindow()`。
+- `prototype/installer/MacDockSetup/Installer.cs`：安装器 `CloseRunning` 同样改成 `--quit` → 标题找窗口 → 兜底。
+- 卸载器还把兜底恢复（任务栏可见性、桌面图标标记）和「自删排在提示框之后」都保留。
+
+### 验证
+- 真机：装新包到 `D:\MacDock\.probe-final\app` → 启动 Dock（台前调度接管 4 组窗口、2 个进舞台）→
+  卸载器 `/quiet` **4.7 秒**退出码 0（改前 26.8 秒：25 秒等待 + 强杀）。
+- 卸载后：两个进程都没了、`Shell_TrayWnd` 可见 True、桌面图标可见 True、安装目录已删；
+  日志出现 `appbar: removal requested` → `stackbar: removal requested` → `banner: restored=87` →
+  `guard restore`（正常退场链路）。
+- 窗口位置前后对比：试前 3 个窗口（卸载器页、MiniMax Edge、FlClash）收回原位（误差 ≤7px），
+  台前调度被收起的窗口已不在堆叠列（x=2229）；Mini-Code 窗口因测试期间被用户动过，位置不复原属正常。
+- `dotnet build MacDockPrototype.csproj -c Release` 0 错误；`build-installer.ps1` 产出
+  `dist\MacDock-Setup-1.0.0+20261221-0848.exe`；探针目录与本地 8791 模拟更新服务已清理。
+
+## 2026-12-21（修卸载误删：安装位置占用时改装子目录，卸载只删安装清单里的文件）
+
+现场反馈「卸载把同级东西都删了」：卸载器原来把安装目录里所有文件、所有子目录直接删空（`Program.cs` 的
+`GetFiles(dir)` + `Directory.Delete(sub, true)` + `cmd rmdir /s /q`），安装器又允许把程序装进用户已有内容的文件夹。
+
+### 做法
+- `prototype/installer/MacDockSetup/Installer.cs`：新增 `ResolveInstallDir()`，`Run()` 改为返回最终安装目录：
+  目标目录不存在 / 空的 / 里面已有 `MacDockPrototype.exe`（升级、重装）→ 就用它；
+  里面有别的东西（或盘符根目录）→ 改装到 `<目标目录>\MacDockDesktop`（被占就 `-2`…`-9`），日志写明改到的子目录。
+  `Run()` 解压后写安装清单 `installed-files.txt`（相对路径，含上次清单里仍在的条目）；快捷方式、注册表
+  `InstallLocation`、卸载项一律用最终目录。
+- `prototype/installer/MacDockSetup/SetupForm.cs`：界面版「安装后启动」、`--silent --launch`、失败回退都改用最终目录；
+  界面把改过的实际安装位置写回目录输入框。
+- `prototype/installer/MacDockUninstall/Program.cs`：卸载不再清空整个目录 ——
+  目录里找不到 `MacDockPrototype.exe` 直接中止（不再沿当前文件夹删）；只删安装清单 `installed-files.txt` 里列的
+  （并校验路径在安装目录内），没有清单的旧安装只删 `MacDock*` 开头的文件；清单涉及的子目录空了才删；
+  目录里还有别人的东西就保留并提示；退出后 cmd 只 `del` 自己 + `rmdir`（不带 `/s`，只删空目录）。
+- 验证：`dotnet build` 两个工程 0 错误；用 `build-installer.ps1` 打出的包真机走完整流程：
+  `--silent --dir` 指向放着别人文件的文件夹 → 自动装到其 `MacDockDesktop` 子目录、清单 20 项、别人的文件未动；
+  再跑卸载器 `/quiet` → MacDock 文件与卸载器自己都删掉、空的 `MacDockDesktop` 删掉，别人的 `someone-else.txt` / `notes\important.txt` 完好；
+  只放卸载器 + 用户文件的非安装目录跑卸载器 → 一个文件都不删；空目录自删连测 3 次均成功（0.8~1.2 秒）；
+  测试动过的桌面快捷方式 / 开始菜单 / 注册表卸载项 / 计划任务已按快照还原。
+
+## 2026-12-20（顶栏那排小图标改成设置里可自定义的快捷打开图标）
+
+### 做法
+- `prototype/AppSettings.cs`：新增 `BarQuickApps`（应用路径列表，最多 8 个；`Clamp` 去空去重）+ `AddBarQuickApp/RemoveBarQuickApp`；
+  顶栏键 `apps` 改叫「快捷应用图标」。
+- `prototype/MenuBarPreview.cs`：`RebuildAppIcons()` 不再取真实托盘前 3 个，改为按 `BarQuickApps` 顺序画图标（点击 → `OpenBackgroundApp`，
+  运行中唤到前台、没运行则启动）；有通知在闪的应用不在列表里时仍照旧补一个进这排（最多再补 4 个），
+  `MenuBarAppIcon` 的弹跳/呼吸/蓝点逻辑原样保留；`OnSettingsChanged` 里列表签名变了就立刻重画；
+  `AppDisplayName` 对未运行的快捷应用优先取程序描述名（如 notepad.exe → 记事本）。
+- `prototype/SettingsWindow.xaml(.cs)`：「顶栏」页新增「顶栏快捷图标」区：列表（图标 + 名称 + 路径 + 移除）、「添加应用…」文件对话框
+  （exe/lnk，默认从开始菜单程序目录打开，去重、上限 8 个）、空列表提示与计数。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误；隔离配置起新版（`--settings`）用 UIAutomation 真实操作设置窗口：
+  添加 `C:\Windows\System32\notepad.exe` → `settings.json` 写入、设置列表显示「记事本」/1/8、顶栏布局日志出现 `app0=…:记事本`；
+  点「移除」→ 列表清空、顶栏恢复；反射探针驱动真实 `MenuBarWindow`：对图标元素触发 `MouseLeftButtonUp` 后记事本进程 0→1，
+  闪动应用（不在列表）仍被补到这排（带蓝点+动画），列表内应用闪动也带蓝点，闪动结束后恢复只剩快捷图标。
+
+## 2026-12-19（新功能：Javis 系统控制通道 —— 本机命名管道开放音量/亮度/蓝牙/Wi-Fi/勿扰/通知/后台应用/媒体）
+
+### 做法
+- 新增 `prototype/SystemBridge.cs`：命名管道 `MacDock.System.v1`（`PipeOptions.CurrentUserOnly`，仅当前用户可连）的只读+控制服务端，
+  UTF-8 JSON 一行一问一答：`{"action":"volume.set","value":30}` → `{"ok":true,"action":"volume.set","text":"音量已调到 30%","data":{"percent":30}}`，
+  失败 `{"ok":false,"action":"...","error":"..."}`。**只认白名单动作**，不提供任意命令执行：
+  `status`、`volume.get/set`、`brightness.get/set`、`bluetooth.get/set/devices/connect`、`wifi.get/set/list/connect/disconnect`、
+  `dnd.get/set`、`notifications.list`、`apps.list`、`media.get/control`。
+  能力全部复用现有实现：`SystemState`（音量 CoreAudio、亮度 DDC/CI、蓝牙 WinRT Radio/bthprops、Wi-Fi netsh/wlanapi、勿扰注册表）、
+  `RunningApps.Enumerate`（后台应用，UI 线程调用）、`NotificationService.ReadAsync`（系统通知）、自持一份 `IslandMusic`（媒体，SMTC + 无会话时媒体键兜底）。
+  每个动作 20 秒超时；请求行上限 8KB；并发上限 4 个连接；每次请求结果写 fly.log（`system-bridge: <action> -> ok/fail ...`）。
+- `prototype/App.xaml.cs`：`OnStartup` 里 `ScreenRecorderBridge.Start()` 旁边启动 `SystemBridge.Start()`。不改动任何现有 UI 行为与 MiniCodeBridge。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（4 个既有警告）。
+  起新版测试实例后，经 Javis 侧 system 工具实测：`volume.get` 50% → `volume.set 30`（独立 PowerShell CoreAudio 探针读回 30，测后还原 50.12%）、
+  `brightness.get/set 47%`、`bluetooth.get` true、`bluetooth.devices` 2 台（MX Master 3 已连接 / Mate 30 Pro 未连接）、
+  `bluetooth.connect` 不存在的设备 → 明确报错并列出已配对设备、`wifi.get` 已连 kujia-5G、`wifi.list` 6 个网络、
+  `wifi.connect` 未保存 SSID → 明确失败、`dnd.set false/true` 写注册表 `NOC_GLOBAL_SETTING_TOASTS_ENABLED` 1→0（独立 reg 读回，测后还原）、
+  `notifications.list` 20 条、`apps.list` 11 个应用、`media.get` 无会话、`status` 一次读全（约 280ms）；
+  停掉 MacDock 后调用返回「MacDock 没在运行」且不抛错。
+
 ## 2026-12-18b（发布 v1.0.12：修自动更新失败、新增全局退出快捷键）
 
 ### 自动更新失败修复（现场：1.0.9 → 1.0.10 更新）

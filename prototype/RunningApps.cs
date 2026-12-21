@@ -481,8 +481,12 @@ internal static class RunningApps
     /// 这种情况再 Process.Start 只会把"打开"信号发给单实例旧进程然后自己退出，
     /// 最小化的窗口原样不动 —— 用户看到的就是"点了没反应"，只能一遍遍地点。
     /// 返回按"当前桌面优先、非最小化优先"排序的列表；空列表 = 确实没在跑。
+    ///
+    /// <paramref name="includeHidden"/>：托盘/后台驻留应用把主窗口藏起来（IsWindowVisible=false）时也算——
+    /// 系统通道 apps.open 要靠它把隐藏窗口 ShowWindow 回来；无标题的隐藏窗是消息窗/辅助窗，不算。
+    /// 默认 false，启动台等原有调用方只看可见窗口（含最小化），行为不变。
     /// </summary>
-    public static List<AppWindow> FindWindowsByExe(string exePath)
+    public static List<AppWindow> FindWindowsByExe(string exePath, bool includeHidden = false)
     {
         var found = new List<(AppWindow Win, int Rank)>();
         if (string.IsNullOrWhiteSpace(exePath)) return new List<AppWindow>();
@@ -493,7 +497,8 @@ internal static class RunningApps
             {
                 try
                 {
-                    if (!Native.IsWindowVisible(h)) return true;   // 最小化窗口也是"可见"的，能收到
+                    var windowVisible = Native.IsWindowVisible(h);   // 最小化窗口也是"可见"的，能收到
+                    if (!windowVisible && (!includeHidden || Native.GetWindowTextLength(h) <= 0)) return true;
                     Native.GetWindowThreadProcessId(h, out var pid);
                     if (pid == 0) return true;
                     var path = Native.GetProcessPath(pid);
@@ -524,7 +529,9 @@ internal static class RunningApps
                     Native.GetWindowText(h, title, 512);
                     var iconic = Native.IsIconic(h);
                     var onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(h);
-                    var rank = (onCurrent ? 2 : 0) + (iconic ? 0 : 1);
+                    // 可见（含最小化）永远排在隐藏窗口前面；同一档里当前桌面优先、非最小化优先。
+                    // 可见窗口的相对次序与旧公式 (onCurrent?2:0)+(iconic?0:1) 完全一致。
+                    var rank = (windowVisible ? 8 : 0) + (onCurrent ? 2 : 0) + (iconic ? 0 : 1);
                     found.Add((new AppWindow(h, script?.Path ?? path, title.ToString(), iconic, script), rank));
                 }
                 catch

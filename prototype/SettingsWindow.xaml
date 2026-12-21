@@ -520,12 +520,44 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Margin="0,0,12,0">
-                                                <TextBlock Style="{StaticResource RowLabel}" Text="后台应用" />
-                                                <TextBlock Style="{StaticResource RowHint}" Text="顶栏那排后台应用小图标（点图标直接打开对应应用）" />
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="快捷应用图标" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="顶栏左侧那排小图标：在下面添加任意应用，点图标直接打开或唤到前台；有通知的应用仍按原来的方式闪动" />
                                             </StackPanel>
                                             <ToggleButton x:Name="BarApps" Grid.Column="1" Style="{StaticResource Switch}"
                                                           VerticalAlignment="Center" Tag="apps" Click="OnBarItemToggle" />
                                         </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <!-- 顶栏快捷图标：用户自己添加的应用 -->
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource RowLabel}" Text="顶栏快捷图标" />
+                                            <TextBlock Style="{StaticResource RowHint}" TextWrapping="Wrap"
+                                                       Text="点「添加应用…」选一个程序（.exe 或快捷方式 .lnk），它就会出现在顶栏那排小图标里；点图标直接打开，已经在运行就把窗口唤到前台。" />
+                                            <TextBlock x:Name="QuickAppEmptyHint" Style="{StaticResource RowHint}"
+                                                       Text="还没有添加快捷图标" Margin="0,8,0,0" />
+                                            <ItemsControl x:Name="QuickAppList">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <DockPanel Margin="0,8,0,0" ToolTip="{Binding PathName}">
+                                                            <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Content="移除"
+                                                                    Tag="{Binding PathName}" Click="OnRemoveQuickApp"/>
+                                                            <Image Source="{Binding Icon}" Width="18" Height="18" Margin="0,0,9,0"
+                                                                   VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                                                <TextBlock Text="{Binding Label}" Style="{StaticResource RowLabel}" TextTrimming="CharacterEllipsis"/>
+                                                                <TextBlock Text="{Binding PathName}" Style="{StaticResource RowHint}" TextTrimming="CharacterEllipsis"/>
+                                                            </StackPanel>
+                                                        </DockPanel>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                                <Button x:Name="AddQuickAppButton" Style="{StaticResource GhostButton}" Content="添加应用…" Click="OnAddQuickApp"/>
+                                                <TextBlock x:Name="QuickAppLimitHint" Style="{StaticResource RowHint}"
+                                                           VerticalAlignment="Center" Margin="10,0,0,0"/>
+                                            </StackPanel>
+                                        </StackPanel>
 
                                         <Border Style="{StaticResource Divider}" />
 

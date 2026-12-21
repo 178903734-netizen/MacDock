@@ -112,6 +112,8 @@ internal sealed class MenuBarWindow : Window
     DateTime _nextTrayScan = DateTime.MinValue;
     /// <summary>正在闪动的托盘项（exe → 到期时间）：应用请求注意/来消息时图标闪。</summary>
     readonly Dictionary<string, DateTime> _flashUntil = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>上一次构建顶栏图标用的快捷应用列表签名：设置里改了列表才重建，别的不相关设置变更不打断闪动动画。</summary>
+    string _quickAppsSig = "";
     /// <summary>真实蓝牙设备 / 音频输出设备（打开面板时现读，不做缓存）。</summary>
     List<SystemState.BtDevice> _btDevices = new();
     /// <summary>蓝牙面板的一句话操作结果（连接/断开/解除配对成功或失败都写，失败不静默）。</summary>
@@ -1078,6 +1080,15 @@ internal sealed class MenuBarWindow : Window
 
     void OnSettingsChanged()
     {
+        // 设置里增删了顶栏快捷应用：立刻重画那排小图标（其余设置变化不重建，避免打断闪动动画）
+        try
+        {
+            if (_appIconsPanel != null &&
+                !string.Equals(_quickAppsSig, string.Join("\n", AppSettings.Current.BarQuickApps), StringComparison.Ordinal))
+                RebuildAppIcons();
+        }
+        catch (Exception ex) { RunLog.AppendFly("menubar: rebuild app icons failed " + ex.Message); }
+
         try { ApplyBarVisibility(); }
         catch (Exception ex) { RunLog.AppendFly("menubar: apply bar visibility failed " + ex.Message); }
 
@@ -4375,7 +4386,8 @@ internal sealed class MenuBarWindow : Window
 
     void RebuildAppIcons()
     {
-        // 顶栏那三个小图标现在来自真实托盘（原来取自"有窗口的程序"，和右下角托盘不是一回事）
+        // 顶栏那排小图标 = 用户在设置里自己添加的快捷应用（点了打开/唤到前台）；
+        // 有通知在闪动的应用即使没被添加，也会照旧补一个到这一排按原来的方式闪。
         _appIconsPanel.Children.Clear();
 
         // 过期的闪烁记录先清掉，否则"补到顶栏的闪动图标"会一直挂着
@@ -4383,21 +4395,26 @@ internal sealed class MenuBarWindow : Window
         foreach (var k in _flashUntil.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
             _flashUntil.Remove(k);
 
-        var shown = new List<string>();
-        foreach (var t in _trays.Take(3))
+        var quickApps = AppSettings.Current.BarQuickApps;
+        _quickAppsSig = string.Join("\n", quickApps);
+
+        var shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var exe in quickApps)
         {
-            if (shown.Contains(t.Exe, StringComparer.OrdinalIgnoreCase)) continue;
-            shown.Add(t.Exe);
-            _appIconsPanel.Children.Add(MenuBarAppIcon(t.Exe, IsFlashing(t.Exe)));
+            if (string.IsNullOrWhiteSpace(exe) || shown.Contains(exe)) continue;
+            shown.Add(exe);
+            _appIconsPanel.Children.Add(MenuBarAppIcon(exe, IsFlashing(exe)));
         }
 
-        // 来消息/请求注意、但它在托盘里没有图标的程序，也要补一个到顶栏 ——
-        // 否则"来消息图标会闪"这句话根本看不到（本机托盘真的只剩 OneDrive 一个第三方图标）。
+        // 来消息/请求注意、但不在快捷列表里的程序，补一个到顶栏（保持原来的闪动显示）。
+        // 最多再补 4 个，别让闪动图标把顶栏撑爆。
+        var extra = 0;
         foreach (var exe in _flashUntil.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
         {
-            if (_appIconsPanel.Children.Count >= 4) break;
-            if (shown.Contains(exe, StringComparer.OrdinalIgnoreCase)) continue;
+            if (extra >= 4) break;
+            if (shown.Contains(exe)) continue;
             shown.Add(exe);
+            extra++;
             _appIconsPanel.Children.Add(MenuBarAppIcon(exe, true));
         }
 
@@ -4545,6 +4562,14 @@ internal sealed class MenuBarWindow : Window
         foreach (var t in _trays)
             if (string.Equals(t.Exe, exe, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(t.Name))
                 return t.Name;
+        // 设置里添加的快捷应用（可能还没运行）：优先用程序自身的描述名（如 WeChat.exe → 微信），
+        // 读不到就退回文件名。
+        try
+        {
+            var desc = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe).FileDescription;
+            if (!string.IsNullOrWhiteSpace(desc)) return desc.Trim();
+        }
+        catch { /* 读不到版本信息就用文件名 */ }
         try { return System.IO.Path.GetFileNameWithoutExtension(exe); } catch { return ""; }
     }
 

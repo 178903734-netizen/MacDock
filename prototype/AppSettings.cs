@@ -105,6 +105,32 @@ internal sealed class AppSettings
     public List<string> BarHidden { get; set; } = new();
 
     /// <summary>
+    /// 顶栏左侧那排快捷打开的小图标：用户在设置里自己添加的应用路径（.exe / .lnk 等）。
+    /// 点了直接打开；已经在跑就把窗口唤到前台。空 = 这排暂时没有快捷图标
+    /// （有通知的应用仍会自动补进来按原来的弹跳/呼吸/小点闪动）。
+    /// </summary>
+    public List<string> BarQuickApps { get; set; } = new();
+
+    /// <summary>顶栏快捷图标最多显示多少个（再多会把顶栏撑满屏幕）。</summary>
+    public const int MaxBarQuickApps = 8;
+
+    /// <summary>添加/移除顶栏快捷应用（按路径去重，忽略大小写）。</summary>
+    public bool AddBarQuickApp(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return true;
+        path = path.Trim();
+        BarQuickApps.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+        if (BarQuickApps.Count >= MaxBarQuickApps) return false;
+        BarQuickApps.Add(path);
+        return true;
+    }
+
+    public void RemoveBarQuickApp(string path)
+    {
+        BarQuickApps.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
     /// 已经用横幅提示过的版本号。同一个版本只打扰用户一次 ——
     /// 自动检查每 6 小时跑一次，没有这个字段就会每 6 小时弹一次同样的"有新版本"。
     /// </summary>
@@ -113,7 +139,7 @@ internal sealed class AppSettings
     /// <summary>顶栏可以单独显隐的项。顺序 = 设置里列的观察顺序。</summary>
     public static readonly (string Key, string Label, string Hint)[] BarKeys =
     {
-        ("apps", "后台应用", "顶栏左侧那排后台应用小图标（点图标直接打开对应应用）"),
+        ("apps", "快捷应用图标", "顶栏左侧那排小图标：设置里自己添加的应用，点图标直接打开；有通知的应用会照旧在这里闪动"),
         ("overview", "桌面总览", "点开显示所有虚拟桌面布局的总览界面"),
         ("ime", "输入法", "中/英切换时变化的那个输入法图标"),
         ("wifi", "WiFi", "无线网络状态图标"),
@@ -218,6 +244,12 @@ internal sealed class AppSettings
         // 顶栏隐藏项：只认已知键，手改 JSON 写错不会让整排图标莫名消失
         BarHidden ??= new List<string>();
         BarHidden = BarHidden.Where(k => BarKeys.Any(b => b.Key == k)).Distinct().ToList();
+        // 顶栏快捷应用：去掉空项、去重（忽略大小写），并限制数量
+        BarQuickApps = (BarQuickApps ?? new List<string>())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(MaxBarQuickApps).ToList();
     }
 
     /// <summary>自定义背景图是否可用（文件被删就走回预设色，不能画成空底座）。不写进 json。</summary>
