@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26（发布 v1.0.15）
+
+- 本版内容：12-21d（桌面收纳新建 14 种文件/文件夹、顶栏笔记本电量）、12-22（Dock 右键退出整树杀，能退掉托盘/后台进程）、
+  12-23（单独打开窗口位置落盘 `solo-rects.json`，窗口重建不再被 tile 矩形带偏）、12-24（复制文件/路径文本在 Dock 右端出现临时图标，
+  可固定到 Dock；台前调度关掉舞台窗口后不再被系统顶替切组）、12-25（临时图标 10 秒自动消失、不进启动台、启动台右键可「移出启动台」）。
+- 安装包 11,735,156 字节（11.19 MiB），SHA-256 `0b60cd002696f27878a66313b2f253a7aeaf7913e7aa5b11cfdcfc8f812ca9d7`。
+- 发布验证：`publish-update.ps1 -NextPatch` 退出码 0；线上 update.json 无 BOM、version 1.0.15，下载 exe 实算 sha256 与清单一致；
+  官网首页 / join 页 / site.js 的版本号、体积、hash、下载链接已同步并实测（旧文件备份为 `*.bak-20261226`）。
+- GitHub：新建 Release v1.0.15（附安装包）；补齐英文 README（`README.en.md`）；LICENSE 恢复为标准 MIT 全文
+  （原先附在尾部的第三方声明 README 里已有，GitHub 许可证识别从 Other 恢复为 MIT）；仅本地使用的开发探针/实验脚本
+  （MSIX 实验、旧 NSIS 脚本、视频工具等）移出仓库并加入 `.gitignore`。
+
 ## 2026-12-25（临时图标 10 秒自动消失 / 不进启动台 / 启动台右键移出）
 
 - 剪贴板/拖入的临时图标最多显示 10 秒自动收起（`DockWindow.xaml.cs`：`TempFileLifetimeMs` + `DispatcherTimer`，每来一批重新计时；到期 `ClearTempFiles` 只删 `IsTempFile`，固定项与已「固定到 Dock」的项不动）。
