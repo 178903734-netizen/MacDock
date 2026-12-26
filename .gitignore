@@ -28,3 +28,20 @@ logs/
 *.exe
 *.cer
 *.pfx
+
+# ---- 仅本地使用的开发工具 / 探针 / 实验脚本（不入库，克隆后不影响构建与发布） ----
+tools/
+prototype/identity/
+prototype/register-*.ps1
+prototype/verify.ps1
+prototype/installer.nsi
+prototype/PROBLEM.md
+prototype/genie-lab.html
+prototype/DCompFlyLayer.old.txt
+minimize-shape-f02.png
+prototype/installer/serve_update.py
+prototype/installer/*.ps1
+!prototype/installer/build-installer.ps1
+__pycache__/
+测试-剪贴板文件夹/
+prototype/MacDockprototypebinverify/
