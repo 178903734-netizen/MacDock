@@ -52,6 +52,15 @@ internal static class TrayIcons
     /// <summary>某个窗口请求用户注意（任务栏闪烁）。参数是那个窗口的句柄。</summary>
     public static event Action<IntPtr>? Flashed;
 
+    // 右键转发方式缓存：同一个托盘图标上次靠哪一级弹出来的菜单，下次直接试那一级，
+    // 不用每次从头串行探测（原来光等超时就要 1.2 秒起）。四级全失败的图标记一个短时负缓存，
+    // 20 秒内再右击只快速试一次标准姿势就走兜底，避免反复点、反复干等几秒。
+    static readonly Dictionary<string, string> _rightHowCache = new();
+    static readonly Dictionary<string, long> _rightFailAt = new();
+
+    static string RightKey(TrayIcon icon) =>
+        $"{icon.Pid}:{icon.Id}:0x{icon.TrayHwnd.ToInt64():X}:0x{icon.CallbackMessage:X}";
+
     // ---------------- 枚举托盘图标 ----------------
 
     public static List<TrayIcon> Enumerate()
@@ -278,42 +287,83 @@ internal static class TrayIcons
     {
         var res = new RightResult();
         var lp = MakeLParam(x, y);
+        var key = RightKey(icon);
+        string? cachedHow = null;
+        _rightHowCache.TryGetValue(key, out cachedHow);
+        var recentFail = cachedHow == null
+            && _rightFailAt.TryGetValue(key, out var failAt)
+            && Environment.TickCount64 - failAt is >= 0 and <= 20000;
 
-        // ① 程序注册的回调消息 + 右键抬起（标准姿势）
-        if (icon.CallbackMessage != 0)
+        // 尝试顺序：上次成功的方式排第一（多等一会儿，兼容偏慢的程序）；最近刚全失败过，
+        // 只快速试一次标准姿势就收手走兜底；其余按 callback → callback-contextmenu →
+        // rawbutton → callback-send 全走一遍，但每级超时都比以前短得多——菜单正常都是
+        // 一两百毫秒内画出来，等满一秒只会让用户觉得卡死。
+        var order = new List<string>();
+        void Add(string how) { if (!order.Contains(how)) order.Add(how); }
+        if (cachedHow != null) Add(cachedHow);
+        if (recentFail) Add("callback");
+        else { Add("callback"); Add("callback-contextmenu"); Add("rawbutton"); Add("callback-send"); }
+
+        foreach (var how in order)
         {
-            var before = VisibleWindowsOf(icon.Pid);
-            PostMessageW(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id, (IntPtr)(WM_RBUTTONUP & 0xFFFF));
-            if (await WaitPopupAsync(icon.Pid, before, 1200, x, y, res)) { res.How = "callback"; return res; }
-            res.Attempts.Add("callback:no-menu");
+            // 需要回调消息的那几级，图标没注册回调就跳过（和以前行为一致）
+            if (how != "rawbutton" && icon.CallbackMessage == 0) continue;
 
-            // ② 回调消息 + WM_CONTEXTMENU（少数程序是挂在这条上的）
-            before = VisibleWindowsOf(icon.Pid);
-            PostMessageW(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id, (IntPtr)(WM_CONTEXTMENU & 0xFFFF));
-            if (await WaitPopupAsync(icon.Pid, before, 550, x, y, res)) { res.How = "callback-contextmenu"; return res; }
-            res.Attempts.Add("callback-ctx:no-menu");
+            var waitMs = how == cachedHow ? 1300
+                : how == "callback" ? 650
+                : how == "callback-send" ? 300
+                : 450;
+            bool ok;
+            var label = how + ":no-menu";
+
+            if (how == "callback")
+            {
+                // ① 程序注册的回调消息 + 右键抬起（标准姿势）
+                var before = VisibleWindowsOf(icon.Pid);
+                PostMessageW(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id, (IntPtr)(WM_RBUTTONUP & 0xFFFF));
+                ok = await WaitPopupAsync(icon.Pid, before, waitMs, x, y, res);
+            }
+            else if (how == "callback-contextmenu")
+            {
+                // ② 回调消息 + WM_CONTEXTMENU（少数程序是挂在这条上的）
+                var before = VisibleWindowsOf(icon.Pid);
+                PostMessageW(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id, (IntPtr)(WM_CONTEXTMENU & 0xFFFF));
+                ok = await WaitPopupAsync(icon.Pid, before, waitMs, x, y, res);
+            }
+            else if (how == "rawbutton")
+            {
+                // ③ 裸鼠标消息（老式程序只认这个）
+                var before = VisibleWindowsOf(icon.Pid);
+                PostMessageW(icon.TrayHwnd, WM_RBUTTONDOWN, (IntPtr)MK_RBUTTON, lp);
+                await Task.Delay(60);
+                PostMessageW(icon.TrayHwnd, WM_RBUTTONUP, IntPtr.Zero, lp);
+                ok = await WaitPopupAsync(icon.Pid, before, waitMs, x, y, res);
+            }
+            else
+            {
+                // ④ 同步发送（SendMessage 会在对方处理消息时阻塞：真的弹了模态菜单，这里会超时）——
+                //    超时本身就说明"菜单真的开了"，用它兜住"Post 的消息被对方忽略"的情况。
+                //    必须放后台线程：同步调用留在 UI 线程上最多把界面冻住 700ms。
+                var before = VisibleWindowsOf(icon.Pid);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                await Task.Run(() => SendMessageTimeout(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id,
+                    (IntPtr)(WM_RBUTTONUP & 0xFFFF), SMTO_ABORTIFHUNG | SMTO_BLOCK, 700, out _));
+                if (sw.ElapsedMilliseconds >= 550) label = "callback-send:blocked-but-no-window";
+                ok = await WaitPopupAsync(icon.Pid, before, waitMs, x, y, res);
+            }
+
+            if (ok)
+            {
+                res.How = how;
+                _rightHowCache[key] = how;
+                _rightFailAt.Remove(key);
+                return res;
+            }
+            res.Attempts.Add(label);
+            if (recentFail) break;
         }
 
-        // ③ 裸鼠标消息（老式程序只认这个）
-        var b3 = VisibleWindowsOf(icon.Pid);
-        PostMessageW(icon.TrayHwnd, WM_RBUTTONDOWN, (IntPtr)MK_RBUTTON, lp);
-        await Task.Delay(60);
-        PostMessageW(icon.TrayHwnd, WM_RBUTTONUP, IntPtr.Zero, lp);
-        if (await WaitPopupAsync(icon.Pid, b3, 600, x, y, res)) { res.How = "rawbutton"; return res; }
-        res.Attempts.Add("rawbutton:no-menu");
-
-        // ④ 同步发送（SendMessage 会在对方处理消息时阻塞：真的弹了模态菜单，这里会超时）——
-        //    超时本身就说明"菜单真的开了"，用它兜住"Post 的消息被对方忽略"的情况。
-        if (icon.CallbackMessage != 0)
-        {
-            var b4 = VisibleWindowsOf(icon.Pid);
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            SendMessageTimeout(icon.TrayHwnd, icon.CallbackMessage, (IntPtr)icon.Id,
-                (IntPtr)(WM_RBUTTONUP & 0xFFFF), SMTO_ABORTIFHUNG | SMTO_BLOCK, 900, out _);
-            var blocked = sw.ElapsedMilliseconds >= 700;
-            if (await WaitPopupAsync(icon.Pid, b4, 400, x, y, res)) { res.How = "callback-send"; return res; }
-            res.Attempts.Add(blocked ? "callback-send:blocked-but-no-window" : "callback-send:no-menu");
-        }
+        _rightFailAt[key] = Environment.TickCount64;
 
         // 全部打不通：把诊断信息带回去（调用方据此决定兜底，并在日志里说明为什么）
         res.Attempts.Add($"hwnd=0x{icon.TrayHwnd.ToInt64():X} id={icon.Id} cb=0x{icon.CallbackMessage:X} pid={icon.Pid}");
@@ -360,7 +410,7 @@ internal static class TrayIcons
                 res.PopupClass = cls;
                 return true;
             }
-            await Task.Delay(55);
+            await Task.Delay(30);
         }
         return false;
     }
@@ -415,10 +465,13 @@ internal static class TrayIcons
                 var isMenu = c == "#32768";                       // 经典 Win32 菜单
                 var style = Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64();
                 var hasCaption = (style & 0x00C00000L) != 0;       // 有标题栏的基本是正常窗口，不是菜单
-                // 菜单一定在光标那儿弹出：要么窗口矩形包含光标，要么左上角贴着光标
+                // 菜单一般贴着光标弹出；但不少程序会把菜单弹到自己在系统右下角的真实
+                // 托盘图标旁（离我们顶栏的点击点很远），那种菜单一出现便会成为前台窗口，
+                // 把“是前台窗口”也算成功信号，否则会误判没弹出、反复重发消息把菜单开关打架。
                 var containsCursor = r.Left - 8 <= x && x <= r.Right + 8 && r.Top - 8 <= y && y <= r.Bottom + 8;
                 var nearCursor = Math.Abs(r.Left - x) <= 200 && Math.Abs(r.Top - y) <= 200;
-                if (!isMenu && (hasCaption || !(containsCursor || nearCursor))) return true;
+                var isForeground = Native.GetForegroundWindow() == h;
+                if (!isMenu && (hasCaption || !(containsCursor || nearCursor || isForeground))) return true;
                 hit = h;
                 klass = c;
                 return false;

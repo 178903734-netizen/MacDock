@@ -88,6 +88,7 @@ internal sealed class LaunchpadWindow : Window
     private double _gridStartX;
     private double _gridStartY;
     private readonly Func<string, string?, string, bool> _launch;
+    private readonly Action<string, string?, string> _hide;
     // 图标本体已收敛到 Shortcuts.SharedIconCache（Dock/启动台/顶栏共用一份，不再各存一份 256px）。
     // 这里只留"被判为白纸图标"的 key 集合：共享缓存存的是原图，启动台要按自己的标准把白纸图标换成字母图标。
     // 只存字符串，几乎不占内存。
@@ -116,9 +117,11 @@ internal sealed class LaunchpadWindow : Window
     private bool JustOpened => Environment.TickCount64 - _openedTick < 400;
 
     public LaunchpadWindow(IEnumerable<(string Name, string Path, string? Exe)> apps,
-        Func<string, string?, string, bool> launch)
+        Func<string, string?, string, bool> launch,
+        Action<string, string?, string> hide)
     {
         _launch = launch;
+        _hide = hide;
         foreach (var a in apps)
         {
             _all.Add(new AppItem
@@ -1280,6 +1283,13 @@ internal sealed class LaunchpadWindow : Window
                     Launch(app);
                 };
 
+                // 右键：移出启动台（写进隐藏名单，持续生效）
+                var menu = DockWindow.CreateMenu();
+                var removeItem = new MenuItem { Header = "移出启动台" };
+                removeItem.Click += (_, _) => RemoveApp(app);
+                menu.Items.Add(removeItem);
+                cell.ContextMenu = menu;
+
                 Canvas.SetLeft(cell, startX + col * CellW);
                 Canvas.SetTop(cell, startY + row * CellH);
                 pageCanvas.Children.Add(cell);
@@ -1525,6 +1535,15 @@ internal sealed class LaunchpadWindow : Window
 
     private static Color Darken(Color c, double amount) => Color.FromRgb(
         (byte)(c.R * (1 - amount)), (byte)(c.G * (1 - amount)), (byte)(c.B * (1 - amount)));
+
+    /// <summary>右键「移出启动台」：Dock 侧持久化到隐藏名单，这里立刻从本次列表和网格里移除。</summary>
+    private void RemoveApp(AppItem app)
+    {
+        try { _hide(app.Name, app.Exe, app.Path); }
+        catch (Exception ex) { RunLog.AppendFly($"launchpad: hide threw {app.Name} {ex.GetType().Name}: {ex.Message}"); }
+        _all.Remove(app);
+        ApplyFilter();
+    }
 
     private void Launch(AppItem app)
     {

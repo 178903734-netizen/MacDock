@@ -18,6 +18,8 @@ internal sealed class PinnedApp
     public string? WorkDir { get; init; }
     /// <summary>进程真正的 exe。只有 python 脚本应用才和 TargetExe 不同（TargetExe 是脚本文件）；其它应用为空。</summary>
     public string? ProcessExe { get; init; }
+    /// <summary>普通文件/文件夹固定项（从剪贴板临时项"固定到 Dock"转正）：没有进程 exe，点击就是用默认程序打开这个文件本身。</summary>
+    public bool IsFileItem { get; init; }
     public ImageSource? Icon { get; init; }
 }
 
@@ -67,6 +69,19 @@ internal static class Shortcuts
             var repairs = new Lazy<Dictionary<string, string>>(BuildRepairIndex);
             foreach (var item in cfg.Pinned)
             {
+                // 文件项（复制来的普通文件/文件夹固定下来的）：不走快捷方式解析那套，Path 就是要打开的文件本身
+                if (string.Equals(item.Kind, "file", StringComparison.OrdinalIgnoreCase))
+                {
+                    list.Add(new PinnedApp
+                    {
+                        ShortcutPath = item.Path,
+                        Name = item.Name,
+                        TargetExe = item.Path,
+                        IsFileItem = true,
+                        Icon = IconForPath(item.Path)
+                    });
+                    continue;
+                }
                 var target = string.IsNullOrEmpty(item.Exe) && !string.IsNullOrEmpty(item.Path)
                     ? ResolveTarget(item.Path)
                     : item.Exe;

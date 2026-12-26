@@ -327,6 +327,7 @@ public partial class SettingsWindow : Window
             TaskbarSwitch.IsChecked = DockWindow.Current == null ? !Taskbar.IsVisible() : !DockWindow.Current.TaskbarVisible;
             ClickCollapseSwitch.IsChecked = s.ClickIconCollapse;
             MaximizeFullSwitch.IsChecked = s.MaximizeAsFullscreen;
+            ClipboardDockSwitch.IsChecked = s.ClipboardDock;
 
             // 台前调度缩略图列贴哪一侧（开着时切换会带动画滑过去）
             StageSideLeft.IsChecked = !s.StageStackRight;
@@ -342,6 +343,7 @@ public partial class SettingsWindow : Window
             BarWifi.IsChecked = s.BarShown("wifi");
             BarBt.IsChecked = s.BarShown("bt");
             BarVol.IsChecked = s.BarShown("vol");
+            BarBattery.IsChecked = s.BarShown("battery");
             BarTaskbar.IsChecked = s.BarShown("taskbar");
             BarCc.IsChecked = s.BarShown("cc");
             BarClock.IsChecked = s.BarShown("clock");
@@ -761,6 +763,17 @@ public partial class SettingsWindow : Window
         StatusText.Text = on
             ? "已开启「最大化也像全屏一样」：最大化窗口会铺满屏幕，Dock 和顶栏自动隐藏"
             : "已关闭「最大化也像全屏一样」";
+    }
+
+    private void OnClipboardDockClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var on = ClipboardDockSwitch.IsChecked == true;
+        AppSettings.Current.ClipboardDock = on;
+        Touch(true);
+        StatusText.Text = on
+            ? "已开启「复制文件时显示临时图标」：复制文件/文件夹/路径后，Dock 右端会出现可点击打开的临时图标"
+            : "已关闭「复制文件时显示临时图标」：不再监听剪贴板，已显示的临时图标已收起（固定项不受影响）";
     }
 
     private void OnResetClick(object sender, RoutedEventArgs e)

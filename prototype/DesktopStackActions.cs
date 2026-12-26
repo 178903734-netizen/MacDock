@@ -18,7 +18,7 @@ internal partial class DesktopStackWindow
 
     void Press(object sender, MouseButtonEventArgs e)
     {
-        if (renaming != null || At(e.OriginalSource) is not { } item) return;
+        if (renaming != null || creating != null || At(e.OriginalSource) is not { } item) return;
         origin = e.GetPosition(this);
         pressed = item;
         collapse = false;
@@ -90,7 +90,15 @@ internal partial class DesktopStackWindow
 
     void Context(object sender, MouseButtonEventArgs e)
     {
-        if (renaming != null || At(e.OriginalSource) is not { } file) return;
+        if (renaming != null || creating != null) return;
+        if (At(e.OriginalSource) is not { } file)
+        {
+            // 空白处右键 = 新建菜单（只认文件网格区域，免得点顶栏按钮也弹）
+            if (!Files.IsMouseOver) return;
+            e.Handled = true;
+            Popup(BuildNewMenu());
+            return;
+        }
         e.Handled = true;
         if (!Files.SelectedItems.Contains(file)) Files.SelectedItem = file;
         var items = Selected();
@@ -124,6 +132,14 @@ internal partial class DesktopStackWindow
 
     void Keys(object sender, KeyEventArgs e)
     {
+        if (creating != null)
+        {
+            if (e.Key == Key.Escape) CancelNew(this, e);
+            else if (e.Key == Key.Enter) SaveNew(this, e);
+            else return;
+            e.Handled = true;
+            return;
+        }
         if (renaming != null)
         {
             if (e.Key == Key.Escape) CancelRename(this, e);
@@ -148,6 +164,8 @@ internal partial class DesktopStackWindow
             }
             else return;
         }
+        else if (ctrl && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && e.Key == Key.N) ShowNew(NewKinds[0]);
+        else if (ctrl && e.Key == Key.N) ShowNew(KindOf(".txt"));
         else if (e.Key == Key.Back && folders.Count > 0) Back(this,e);
         else if (ctrl && e.Key == Key.A) Files.SelectAll();
         else if (items.Length == 0) return;
@@ -329,7 +347,7 @@ internal partial class DesktopStackWindow
         KeepOpen();
         var folder = Target(e);
         e.Handled = true;
-        e.Effects = renaming == null ? TransferEffect(e, folder, out _) : DragDropEffects.None;
+        e.Effects = renaming == null && creating == null ? TransferEffect(e, folder, out _) : DragDropEffects.None;
         DropCue.Visibility = e.Effects == DragDropEffects.None ? Visibility.Collapsed : Visibility.Visible;
         DropText.Text = (e.Effects == DragDropEffects.Move ? "移动到 " : "复制到 ") +
             (folder == DesktopCatalog.Desktop ? "桌面" : Path.GetFileName(folder));
@@ -337,7 +355,7 @@ internal partial class DesktopStackWindow
     void Dropped(object sender, DragEventArgs e)
     {
         DropCue.Visibility = Visibility.Collapsed;
-        if (renaming == null) AcceptDrop(e, Target(e), new WindowInteropHelper(this).Handle);
+        if (renaming == null && creating == null) AcceptDrop(e, Target(e), new WindowInteropHelper(this).Handle);
         if (springLoaded) Dismiss();
     }
 }

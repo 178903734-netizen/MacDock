@@ -631,7 +631,22 @@
                                                 <TextBlock Style="{StaticResource RowHint}" Text="音量图标（点开是音量滑块）" />
                                             </StackPanel>
                                             <ToggleButton x:Name="BarVol" Grid.Column="1" Style="{StaticResource Switch}"
-                                                          VerticalAlignment="Center" Tag="vol" Click="OnBarItemToggle" />
+                                                           VerticalAlignment="Center" Tag="vol" Click="OnBarItemToggle" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,12,0">
+                                                <TextBlock Style="{StaticResource RowLabel}" Text="电池电量" />
+                                                <TextBlock Style="{StaticResource RowHint}" Text="笔记本的电量百分比与充电状态，点开打开系统电源设置；台式机没有电池，自动不显示" />
+                                            </StackPanel>
+                                            <ToggleButton x:Name="BarBattery" Grid.Column="1" Style="{StaticResource Switch}"
+                                                           VerticalAlignment="Center" Tag="battery" Click="OnBarItemToggle" />
                                         </Grid>
 
                                         <Border Style="{StaticResource Divider}" />
@@ -824,6 +839,21 @@
                                             </StackPanel>
                                             <ToggleButton x:Name="MaximizeFullSwitch" Grid.Column="1" Style="{StaticResource Switch}"
                                                           VerticalAlignment="Center" Click="OnMaximizeFullscreenClick" />
+                                        </Grid>
+
+                                        <Border Style="{StaticResource Divider}" />
+
+                                        <Grid>
+                                        <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Margin="0,0,12,0">
+                                        <TextBlock Style="{StaticResource RowLabel}" Text="复制文件时显示临时图标" />
+                                        <TextBlock Style="{StaticResource RowHint}" Text="在资源管理器复制文件/文件夹、或复制一整段路径文本时，Dock 右端会多一个临时图标，点一下就打开（安装包也一样，不点不会运行）。右键可固定到 Dock，关掉这个开关就不再监听剪贴板。" />
+                                        </StackPanel>
+                                        <ToggleButton x:Name="ClipboardDockSwitch" Grid.Column="1" Style="{StaticResource Switch}"
+                                        VerticalAlignment="Center" Click="OnClipboardDockClick" />
                                         </Grid>
 
                                         <Border Style="{StaticResource Divider}" />

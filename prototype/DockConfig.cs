@@ -21,6 +21,9 @@ internal sealed class DockConfig
         /// </summary>
         public string? Args { get; set; }
         public string? WorkDir { get; set; }        // 启动时的工作目录（脚本应用才有）
+        /// <summary>文件项才有（"file"）：Path 是普通文件/文件夹，Exe 同为该路径，点击按文件打开而不是启动应用。
+        /// 老配置没有这个字段、读回来为 null，按应用项处理，向后兼容。</summary>
+        public string? Kind { get; set; }
     }
 
     [System.Text.Json.Serialization.JsonRequired]

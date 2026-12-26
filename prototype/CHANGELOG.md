@@ -1,5 +1,61 @@
 # Changelog
 
+## 2026-12-25（临时图标 10 秒自动消失 / 不进启动台 / 启动台右键移出）
+
+- 剪贴板/拖入的临时图标最多显示 10 秒自动收起（`DockWindow.xaml.cs`：`TempFileLifetimeMs` + `DispatcherTimer`，每来一批重新计时；到期 `ClearTempFiles` 只删 `IsTempFile`，固定项与已「固定到 Dock」的项不动）。
+- 启动台不再收录临时图标：`CollectLaunchpadApps` 的 Dock 条目段过滤 `IsTempFile`。
+- 启动台图标右键新增「移出启动台」（`LaunchpadWindow.cs` 给每个格子挂 `ContextMenu`），点了写进 `settings.json` 的 `LaunchpadHidden`（新增字段，按 exe 路径、AUMID 无 exe 时按路径记录，去重归一化在 `AppSettings.Clamp`）；`CollectLaunchpadApps` 过滤隐藏名单并让 Dock 侧缓存作废，重开启动台/重启程序仍保持隐藏。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误；按项目流程打包并静默升级本机安装版，启动器经 `--quit` 正常重启。真机复制文件夹：`clipboard: temp +1` 后 10.02 秒出现 `clipboard: cleared 1 temp` / `temp expired`；启动台预热在临时图标存在时收集（apps=143 未含临时项），搜索临时文件夹名无结果；把隐藏键写入 `settings.json` 重启后启动台 apps 142、搜索测试快捷方式无结果，删除隐藏键重启后恢复显示；隔离自检直接驱动编译产物 `LaunchpadWindow`：格子 `ContextMenu` 的菜单项为「移出启动台」，触发 Click 后回调收到正确名称/exe/路径且 `_all`、`_filtered` 立即减 1。
+- 未验证：真机上用右键手势点开该菜单（当时受控电脑控制被用户接手停止；菜单项与点击逻辑已用真实 `LaunchpadWindow` 隔离程序验证，菜单本身是 WPF 标准 ContextMenu）。
+
+## 2026-12-24（台前调度：关掉舞台程序后不再自动弹出另一个程序）
+
+- 现象：台前调度下关掉舞台上的程序，系统随即把另一个程序顶上舞台；多窗组关掉其中一扇时别的组还会整组替换进来。用户没点任何东西。
+- 根因：Windows 在窗口关闭后会把前台自动交给下一个窗口；`OnForeground` 只要看到卡片列里的窗口成了前台就切组上台，于是系统自动顶替被当成了用户主动切换。Tick 本身只删死窗口、并不切组。
+- 做法：复用已有的「最小化后不自动切组」机制（`_noAutoSwitchUntil`，`prototype/StageManager.cs`）：`OnForeground` 记住上一扇前台，若它刚被关掉（窗口已销毁），这次变化按系统顶替忽略、不切组，并把抑制续到 2 秒；Tick 发现舞台窗口关闭时同样续上抑制兜底（顶替可能晚到、且上一扇此时已被移出跟踪表）。舞台空出来就留空、露出桌面；多窗组少一扇由 Tick 重排铺满剩下的窗口。点 Dock 图标、侧边卡片等手动切换走各自入口、不吃这条抑制（抑制只拦 `OnForeground` 这条自动链）。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（既有 4 个警告不变）；`tests/Test-DesktopStack.ps1` 整套通过（含台前调度智能模式、悬浮工具窗、并排分栏等既有用例）。
+- 未验证：真机关窗全流程（单窗组关掉留空桌面、多窗组关一扇不切组、关窗后立即手动 Alt+Tab 是否被抑制窗口挡一次）——本机正式实例在运行且带单实例锁，未启动第二个实例；装新版后实测一遍即可。
+
+## 2026-12-24（新功能：复制文件/路径，Dock 右端出现临时图标）
+
+- 做法：新增剪贴板监听（AddClipboardFormatListener + WM_CLIPBOARDUPDATE，防抖 150ms 后读一次，序列号跳过旧内容，读到正忙重试两次）。认两种来源：资源管理器复制的文件/文件夹（FileDrop）、整段（或逐行）就是路径的文本（`prototype/ClipboardPaths.cs`：去引号、file:// 解码、环境变量展开，只认盘符/UNC 绝对路径；后台查存在才显示，图标走现有共享缓存）。临时图标排在废纸篓左侧、不写 dock.json，下一批替换上一批，同路径已在 Dock 只弹跳不重复添加；点击用默认程序打开文件本身（安装包点了才走安装，复制瞬间不执行任何文件），文件已被删时点击弹横幅并收起临时项；右键可打开所在文件夹、固定到 Dock（dock.json 新增 Kind="file"，重启按文件项重建）、关闭，拖出条外同为关闭。拖任意文件/文件夹进 Dock 同样成为临时项（.lnk/.exe 保持原固定行为）。设置中心「系统」新增「复制文件时显示临时图标」开关（默认开），关掉即停监听并收起临时图标（已固定的文件项不受影响）。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（既有 4 个警告不变）；`tests/Test-ClipboardPaths.ps1` 18 项断言全过（引号/file:///%USERPROFILE%/UNC 通过，句子/网址/相对路径/普通文本拒绝，多行去重与上限 6）。
+- 未验证：真机 GUI 全流程（复制安装包点击安装、右键固定后重启仍在、关开关、拖入任意文件、删除文件后点击报错）——验证时本机已有正式实例在运行且 Dock 带单实例锁，未强行启动第二个实例；装新版后实测一遍即可。
+
+## 2026-12-23（修：单独打开的窗口被应用组并排位置带偏）
+
+- 现象：微信单独拉在中间、方方正正，却经常被摆回它在应用组里那一栏的位置。
+- 根因：窗口「单独时的位置」`SoloPx` 只存在内存的 `Win` 对象上。窗口被丢弃重建（关主窗口进托盘被 Tick 撤跟踪、抓图失败、关开台前调度、MacDock 重启）时，新 `Win` 拿「发现那一刻的当前矩形」当单独位置——正处在组里并排时那就是 tile 矩形，于是被固化；手动拖动也只在切换/最小化那一瞬间被抄一次，中间关掉窗口就丢。
+- 做法：新增 `prototype/SoloRects.cs`，按 exe 把单独矩形落盘到 `solo-rects.json`；`Win` 创建的种子与 `OrigPx` 改为存档优先（`SeedSoloPx`）；切换、最小化、Tick 巡检（每 ~1 秒发现用户手动拖过的未 tile 单独窗口）统一走 `RecordSolo` 记账并连同 `OrigPx` 一起更新，静默 1.5 秒后节流落盘，关台前调度时强制落盘；并排入口的种子也先查存档。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（既有 4 个警告不变）；`tests/Test-DesktopStack.ps1` 整套通过（退出码 0），含新增两条断言「recreated window seeds solo geometry from archive, not current tile」「recreated window solos back to saved geometry」。
+- 未验证：真机上「微信在组里待过、关进托盘、再单独打开」的全过程，需装新版后实测。
+
+## 2026-12-22（Dock 点退出应用也能退掉后台/托盘进程）
+
+- 根因：`QuitApp` 只对 `entry.Windows`（可见窗口）发 `WM_CLOSE`，而运行态也只数可见窗口；托盘应用主窗隐藏后菜单显示「打开」、动态图标被撤，根本点不到退出。点得到时，3 秒强杀只按 exe 名 + 完整路径重扫，启动器与真实进程不一致、或子进程续命都会漏。
+- 做法：`prototype/DockWindow.xaml.cs` 退出先快照可见 + 隐藏窗口与同路径进程 PID（python 脚本类只认脚本身份/窗口 PID，防误杀别的脚本），3 秒后核对路径防 PID 复用再整树强杀，并按名 + 路径重扫兜底；右键菜单按进程存活显示「退出应用」；动态条目进程还活着时保留图标（切桌面立即撤的行为不变）。`prototype/QuitHelper.cs` 提权脚本改 `taskkill /T /F` 整树杀。
+- 验证：`dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（既有 4 个警告不变）。
+- 未验证：真机托盘应用（微信/QQ 类）从 Dock 右键退出的全过程，需装新版后实测。
+
+## 2026-12-21d（桌面收纳新建文件/文件夹 + 顶栏笔记本电量）
+
+### 做法
+- `prototype/DesktopCreate.cs`（新）：桌面文件收纳新增「新建」。类型共 14 种：文件夹、文本文档 .txt、Markdown .md、Word .docx、Excel .xlsx、PowerPoint .pptx、PDF .pdf、图片 .png、HTML .html、JSON .json、CSV .csv、RTF .rtf、XML .xml、ZIP .zip。
+  Office 三件套写的是最小合法 OOXML 空包（docx 918B / xlsx 1563B / pptx 4268B），不是 0 字节文件；PDF 带正确 xref 的一页空白 PDF，PNG 是 1×1 透明图。
+- 入口三处：收纳窗口标题行「全部文件」旁的「＋新建」下拉（文件夹 + 新建文件子菜单）、文件网格空白处右键、快捷键 Ctrl+N（新建文本文档）/ Ctrl+Shift+N（新建文件夹）。
+  命名走独立小弹窗（输名称即可、不用带扩展名），重名自动加「(2)…」、建成后在网格里自动选中；创建位置 = 当前文件夹（桌面根或导航进去的文件夹）。
+- `prototype/BatteryInfo.cs`（新）：kernel32 `GetSystemPowerStatus` 读电量。无电池判定 = BatteryFlag 带 128 且百分比 255（台式机特征）。
+- `prototype/MenuBarPreview.cs`：顶栏声音后面新增电池项（电池壳填充 + 百分比；充电绿色、≤20% 红色，悬停提示充电状态与预计剩余分钟，点击打开系统电源设置）。
+  `ApplyBarVisibility` 里 `battery` 键与「有电池」取与，所以台式机无论开关都自动不显示；15 秒刷新一次，跟随顶栏深浅配色。
+- `prototype/AppSettings.cs`/`SettingsWindow.xaml(.cs)`：顶栏设置新增「电池电量」开关（键 `battery`），老配置默认显示在笔记本上、设置里可关；「极简菜单栏」不藏它（默认就是开着的，藏了笔记本开机看不到电量）。
+
+### 验证
+- `dotnet build prototype/MacDockPrototype.csproj -c Release` 0 错误（4 个既有警告不变）。
+- 反射探针驱动真实 `DesktopStackWindow`/`MenuBarWindow`（`.probe-newitem-verify/`）：13 种文件样本逐个生成并结构校验通过（zip 完整性、OOXML 全部 XML 部件可解析、PDF xref 偏移、PNG IHDR CRC、JSON/XML 合法）；
+  本机是台式机（`BatteryInfo` 实测 HasBattery=False），顶栏电池项实测 Collapsed；真实新建「验证新建.txt」落到桌面后网格自动更新 166→167 项并自动选中，探针结束已清理该文件。
+- 未验证：真笔记本上的电量显示（本机无电池，只有 API 与显隐逻辑实测），新建的 docx/xlsx/pptx 在真 Word/WPS 里打开的效果（本机无 Office/LibreOffice，仅做到结构合法校验）。
+- 修复（真机点测发现）：「新建文件」点不动——菜单做成了子菜单，但应用共用的 MenuItem 模板（`DockWindow.CreateMenu`）没有子菜单 Popup，子项永远不展开。改为平铺菜单（全部类型一级排列，分隔线复用 `DockWindow.MenuSeparator()`，该方法改 internal）；复测走真实点击链（按钮→菜单→选项→弹窗→创建），文件夹与 txt 均创建成功。
+
 ## 2026-12-21c（发布 v1.0.14）
 
 - 本版内容：12-19（Javis 系统控制通道 `MacDock.System.v1`）、12-20（顶栏快捷图标可自定义）、

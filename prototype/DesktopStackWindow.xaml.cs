@@ -169,6 +169,17 @@ internal partial class DesktopStackWindow : Window
         }
         Files.ItemsSource = list;
         foreach (var item in list.Where(f => selection.Contains(f.Path))) Files.SelectedItems.Add(item);
+        // 刚新建的项目：等目录扫描把它带进快照后再选中它（扫描是异步的，先到的一帧可能还没有它）
+        if (pendingNewPath != null)
+        {
+            var created = list.FirstOrDefault(f => string.Equals(f.Path, pendingNewPath, StringComparison.OrdinalIgnoreCase));
+            if (created != null)
+            {
+                pendingNewPath = null;
+                Files.SelectedItem = created;
+                Files.ScrollIntoView(created);
+            }
+        }
         UpdateStatus();
         Dispatcher.InvokeAsync(LoadVisible, DispatcherPriority.Loaded);
     }

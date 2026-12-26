@@ -187,6 +187,16 @@ public partial class DockWindow : Window
     private double _dragSettleUntil;           // 归位动画结束时间（ms），期间冻结波浪
     private readonly HashSet<string> _hiddenExe = new(StringComparer.OrdinalIgnoreCase);   // 拖出移除的运行中应用（本次会话）
 
+    // ---- 剪贴板临时图标（复制文件/路径 → 右端临时项，点击打开）----
+    private const int MaxTempFiles = 6;               // 一批最多显示几个（资源管理器多选复制）
+    private uint _clipSeq;                            // 上次已处理剪贴板序列号（跳过启动前的旧内容与重复读）
+    private bool _clipListening;
+    private HwndSource? _clipSource;
+    private DispatcherTimer? _clipTimer;
+    private int _clipRetry;                           // 读剪贴板正忙时的重试次数
+    private const int TempFileLifetimeMs = 10_000;    // 临时图标最多显示 10 秒就自动消失
+    private DispatcherTimer? _tempExpireTimer;
+
     private sealed class DockEntry
     {
         public string Name = "";
@@ -204,6 +214,12 @@ public partial class DockWindow : Window
         public bool IsLaunchpad;          // 启动台入口（固定在最左边，不参与拖拽/持久化）
         public bool IsDesktop;
         public bool IsTrash;              // 废纸篓（常驻最右边，不参与拖拽/持久化）
+        /// <summary>普通文件/文件夹项（复制或拖入来的）：点击 = 用默认程序打开文件本身，不走"找窗口/还原窗口"的应用逻辑。
+        /// 固定后（Pinned）写 dock.json，Kind="file"；重启时按文件项重建。</summary>
+        public bool IsFileItem;
+        /// <summary>剪贴板/拖入的临时文件项：IsFileItem 且未固定——不写 dock.json，下一批复制直接替换，
+        /// 右键"固定到 Dock"才转正。Dynamic 恒 false，所以不会被刷新逻辑当成退出中的应用撤掉。</summary>
+        public bool IsTempFile;
         /// <summary>动态项"第一次出现"的序号：重排时按它排，应用回来还是原来的位置。</summary>
         public long Order;
         public int MissingTicks;          // 连续多少次刷新没看到它的窗口（去抖用，避免轮询抖动就删图标）
@@ -348,6 +364,7 @@ public partial class DockWindow : Window
         InstallAppsHook();
         InstallMinimizeHook();
         InstallMouseHook();
+        if (AppSettings.Current.ClipboardDock) StartClipboardListening();
 
         // Explorer 崩溃/被结束任务后会重建任务栏并广播 TaskbarCreated：新任务栏默认可见，不处理就盖住 Dock。
         // 回调会被调三次（立刻 / 400ms / 1200ms），所以必须幂等：只在任务栏可见时截图 + 隐藏，AppBar 标志只清一次。
@@ -444,6 +461,7 @@ public partial class DockWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        try { StopClipboardListening(); } catch { }
         VirtualDesktop.SelfCloaked -= OnVirtualDesktopCloaked;
         VirtualDesktop.DesktopSwitched -= OnExternalDesktopSwitch;
         VirtualDesktop.BeforeFollow = null;
@@ -551,6 +569,13 @@ public partial class DockWindow : Window
     {
         try
         {
+            // 剪贴板临时图标开关：开 → 开始监听（幂等）；关 → 停监听并收起临时图标（固定文件项不动）
+            try
+            {
+                if (AppSettings.Current.ClipboardDock) StartClipboardListening();
+                else { StopClipboardListening(); ClearTempFiles(); }
+            }
+            catch (Exception ex) { RunLog.AppendFly("clipboard: toggle failed " + ex.Message); }
             // 台前调度缩略图列换边（设置页左/右）：相同值时 SetStackSide 自己会短路
             try { _stage?.SetStackSide(AppSettings.Current.StageStackRight); } catch { }
             _stage?.SetOpenMode(AppSettings.Current.StageMode);
@@ -1935,7 +1960,7 @@ public partial class DockWindow : Window
         for (var i = _entries.Count - 1; i >= 0; i--)
         {
             var e = _entries[i];
-            if (e.IsTrash || e.IsDesktop) { insertAt = i; continue; }
+            if (e.IsTrash || e.IsDesktop || e.IsTempFile) { insertAt = i; continue; }
             if (!e.Dynamic) break;                        // 固定区结束，插入点就在这里
             if (!e.Pinned && e.Order < entry.Order) break; // 已按序号排好
             insertAt = i;
@@ -2005,6 +2030,20 @@ public partial class DockWindow : Window
 
         foreach (var p in pinned)
         {
+            // 文件固定项（复制来的文件右键固定下来的）：没有窗口要匹配，点击直接打开文件本身
+            if (p.IsFileItem)
+            {
+                _entries.Add(new DockEntry
+                {
+                    Name = p.Name,
+                    ExePath = p.ShortcutPath,
+                    LaunchTarget = p.ShortcutPath,
+                    Icon = p.Icon,
+                    Pinned = true,
+                    IsFileItem = true
+                });
+                continue;
+            }
             var identity = p.TargetExe == null ? null : Shortcuts.WindowIdentity(p.TargetExe);
             var mapped = identity != p.TargetExe;
             var entry = new DockEntry
@@ -2220,6 +2259,7 @@ public partial class DockWindow : Window
             foreach (var e in _entries)
             {
                 if (_fadingOut.Contains(e) || _pendingRemove.Contains(e) || _collapsing.Contains(e)) continue;   // 正在淡出/收拢/待删：不再更新
+                if (e.IsFileItem) continue;   // 文件项没有窗口身份：不参与窗口匹配/运行点/去抖（否则会被当成"退出的应用"撤掉或点亮运行点）
                 var wasRunning = e.Running;
                 e.Windows = string.IsNullOrEmpty(e.ExePath)
                     ? new List<AppWindow>()
@@ -2273,7 +2313,9 @@ public partial class DockWindow : Window
             var removed = _entries
                 .Where(x => x.Dynamic && !x.Pinned && !_fadingOut.Contains(x) && !_pendingRemove.Contains(x) &&
                             !_collapsing.Contains(x) &&      // 收拢动画自己会收尾：这里再删会让它瞬间弹走
-                            !x.Running && (sweep || nowMs - x.MissingSinceMs >= MissingGraceMs))
+                            // 切桌面（sweep）仍立即撤本桌面看不到的条目；普通路径下进程还活着（托盘后台）就留图标，
+                            // 否则没图标就没法在 Dock 上右键退出它。进程真退了下一轮自然撤走。
+                            !x.Running && (sweep || (nowMs - x.MissingSinceMs >= MissingGraceMs && !HasAliveProcess(x))))
                 .ToList();
 
             // 运行小点跟着 Running 状态走：场景快照里带 Running 字段，交给 PublishScene 发布
@@ -3935,7 +3977,7 @@ public partial class DockWindow : Window
     /// </summary>
     private static bool IsPreviewCandidate(DockEntry entry)
     {
-        if (entry.IsTrash || entry.IsLaunchpad || entry.IsDesktop) return false;
+        if (entry.IsTrash || entry.IsLaunchpad || entry.IsDesktop || entry.IsFileItem) return false;
         foreach (var w in entry.Windows)
         {
             if (w.Hwnd == IntPtr.Zero) continue;
@@ -4661,6 +4703,18 @@ public partial class DockWindow : Window
             return;
         }
 
+        // 临时文件项只许拖出收起（上面 outZone 已处理）；拖回条内不重排、更不触发下面"拖动即固定"，回临时区归位
+        if (entry.IsTempFile)
+        {
+            EnsureTrashLast();
+            SyncVisualOrder();
+            LayoutVisuals();
+            _dragSettleUntil = _clock.Elapsed.TotalMilliseconds + 260;
+            _mouseX = null;
+            _gpu?.SetMouse(null);
+            return;
+        }
+
         if (from >= 0 && from < _entries.Count)
         {
             _entries.RemoveAt(from);
@@ -4707,6 +4761,16 @@ public partial class DockWindow : Window
         }
         if (_desktopEntry != null && _entries[^2] != _desktopEntry && _entries.Remove(_desktopEntry))
             _entries.Insert(_entries.Count - 1, _desktopEntry);
+        // 临时文件项抱团排在桌面项/废纸篓前面：一批复制进来整体替换，不散到应用区里
+        var temps = _entries.Where(e => e.IsTempFile).ToList();
+        if (temps.Count > 0)
+        {
+            foreach (var t in temps) _entries.Remove(t);
+            var anchor = _desktopEntry != null && _entries.Contains(_desktopEntry) ? _desktopEntry : trash;
+            var at = _entries.IndexOf(anchor);
+            if (at < 0) at = _entries.Count;
+            _entries.InsertRange(at, temps);
+        }
     }
 
     /// <summary>从 Dock 移除一项：固定的写配置；运行中的应用记住本次会话不再显示（退出后清空）。</summary>
@@ -4715,7 +4779,7 @@ public partial class DockWindow : Window
         if (persist)
         {
             if (entry.Pinned) SavePinned();
-            else if (!string.IsNullOrEmpty(entry.ExePath)) _hiddenExe.Add(entry.ExePath);
+            else if (!entry.IsFileItem && !string.IsNullOrEmpty(entry.ExePath)) _hiddenExe.Add(entry.ExePath);   // 文件项的"路径"不是进程 exe，不能进隐藏名单
         }
         RemoveVisualsFor(new[] { entry });   // 只摘掉这一个，其余图标原样不动
         LayoutVisuals();
@@ -4737,7 +4801,8 @@ public partial class DockWindow : Window
                     Name = e.Name,
                     Exe = e.LauncherExe ?? e.ExePath,
                     Args = e.LaunchArgs,             // python 脚本应用：没有它启动的就只是光秃秃的解释器
-                    WorkDir = e.WorkDir
+                    WorkDir = e.WorkDir,
+                    Kind = e.IsFileItem ? "file" : null   // 文件项重启后仍按文件打开，而不是当成应用启动
                 }).ToList()
             };
             if (!cfg.Save())
@@ -4751,6 +4816,302 @@ public partial class DockWindow : Window
         catch (Exception ex)
         {
             RunLog.AppendFly("config: save failed " + ex.Message);
+        }
+    }
+
+    // ---------------- 剪贴板临时图标（复制文件/路径 → 右端临时项，点击打开）----------------
+    //
+    // 设计要点：
+    // - 只监听不轮询：AddClipboardFormatListener + WM_CLIPBOARDUPDATE，复制瞬间才读一次，平时零开销。
+    // - 认两种来源：资源管理器复制的文件/文件夹（FileDrop）、整段就是路径的文本（见 ClipboardPaths）。
+    //   普通文字读完解析为空就结束，临时图标也不动（复制普通文字不该把刚复制的安装包冲掉）。
+    // - 临时项 IsTempFile=true、不写 dock.json，下一批替换上一批；右键"固定到 Dock"才转正为文件固定项。
+    // - 复制本身绝不打开任何东西；只有用户点临时图标才 ShellExecute（安装包点了才走安装/UAC）。
+
+    /// <summary>开始监听剪贴板变化（幂等；关开关、退出时停）。序列号基线在启动时记下，
+    /// 启动前就躺在剪贴板里的旧内容不会一开机就冒图标。</summary>
+    private void StartClipboardListening()
+    {
+        if (_clipListening || _hwnd == IntPtr.Zero) return;
+        _clipSource ??= HwndSource.FromHwnd(_hwnd);
+        _clipSource?.AddHook(ClipboardWndProc);
+        if (Native.AddClipboardFormatListener(_hwnd))
+        {
+            _clipListening = true;
+            _clipSeq = Native.GetClipboardSequenceNumber();
+            if (_clipTimer == null)
+            {
+                _clipTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+                _clipTimer.Tick += ClipTimerTick;
+            }
+            RunLog.AppendFly("clipboard: listening");
+        }
+        else
+        {
+            _clipSource?.RemoveHook(ClipboardWndProc);
+            RunLog.AppendFly("clipboard: AddClipboardFormatListener failed");
+        }
+    }
+
+    private void StopClipboardListening()
+    {
+        try { _clipTimer?.Stop(); } catch { }
+        _clipListening = false;
+        if (_hwnd != IntPtr.Zero)
+        {
+            try { Native.RemoveClipboardFormatListener(_hwnd); } catch { }
+        }
+        try { _clipSource?.RemoveHook(ClipboardWndProc); } catch { }
+    }
+
+    private IntPtr ClipboardWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        // 有的程序是分几次写剪贴板、连发好几下，统一防抖 150ms 后只读最后一次
+        if (msg == Native.WM_CLIPBOARDUPDATE && _clipListening)
+        {
+            _clipTimer?.Stop();
+            _clipTimer?.Start();
+        }
+        return IntPtr.Zero;
+    }
+
+    private void ClipTimerTick(object? sender, EventArgs e)
+    {
+        _clipTimer?.Stop();
+        if (!_clipListening) return;
+        uint seq;
+        try { seq = Native.GetClipboardSequenceNumber(); }
+        catch { return; }
+        if (seq == _clipSeq) return;   // 没变（比如只是抖动重入）：不重复读
+
+        List<string>? paths = null;
+        try
+        {
+            // 资源管理器复制文件/文件夹优先：这是 FileDrop，带完整路径列表
+            if (Clipboard.ContainsFileDropList())
+            {
+                var list = Clipboard.GetFileDropList();
+                if (list != null && list.Count > 0)
+                    paths = list.Cast<string>().ToList();
+            }
+            if (paths == null && Clipboard.ContainsText())
+                paths = ClipboardPaths.ParseText(Clipboard.GetText());
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            // 剪贴板正忙（别的程序写到一半）：稍等重试两次，还不行就认下序列号别死循环
+            if (_clipRetry < 2)
+            {
+                _clipRetry++;
+                _clipTimer?.Start();
+            }
+            else
+            {
+                _clipRetry = 0;
+                _clipSeq = seq;
+            }
+            return;
+        }
+        catch (Exception ex)
+        {
+            _clipRetry = 0;
+            _clipSeq = seq;
+            RunLog.AppendFly("clipboard: read failed " + ex.GetType().Name);
+            return;
+        }
+        _clipRetry = 0;
+        _clipSeq = seq;
+        if (paths == null || paths.Count == 0) return;   // 普通文字：什么都不显示，临时图标也不动
+        _ = ShowTempFilesAsync(paths, "clipboard");
+    }
+
+    /// <summary>把一批路径显示成临时图标（剪贴板与拖入共用）。存在性在后台查（UNC 路径能卡几秒，
+    /// 不能放在 UI 线程）；查完回 UI 线程替换上一批临时项。调用方必须在 UI 线程。</summary>
+    private async Task ShowTempFilesAsync(IReadOnlyList<string> rawPaths, string source)
+    {
+        try
+        {
+            var candidates = rawPaths
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Take(MaxTempFiles)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (candidates.Count == 0) return;
+            var ready = await Task.Run(() =>
+            {
+                var ok = new List<string>();
+                foreach (var p in candidates)
+                {
+                    bool exists = false;
+                    try { exists = File.Exists(p) || Directory.Exists(p); } catch { }
+                    if (exists) ok.Add(p);
+                }
+                return ok;
+            });
+            if (ready.Count == 0) return;
+            ApplyTempFiles(ready, source);
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("clipboard: show failed " + ex.GetType().Name + " " + ex.Message);
+        }
+    }
+
+    /// <summary>把已校验存在的一批路径落到 Dock 右端：替换旧临时批（已固定的文件项不动），
+    /// 已在 Dock 上同路径的条目只弹跳不重复加图标。</summary>
+    private void ApplyTempFiles(List<string> paths, string source)
+    {
+        var keep = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        var removed = _entries
+            .Where(e => e.IsTempFile && !keep.Contains(e.LaunchTarget ?? ""))
+            .ToList();
+        foreach (var r in removed) _entries.Remove(r);
+
+        var added = new List<DockEntry>();
+        var bounce = new List<DockEntry>();
+        foreach (var p in paths)
+        {
+            var sameFile = _entries.FirstOrDefault(e => e.IsFileItem &&
+                string.Equals(e.LaunchTarget, p, StringComparison.OrdinalIgnoreCase));
+            if (sameFile != null) { bounce.Add(sameFile); continue; }
+            var sameApp = _entries.FirstOrDefault(e => !e.IsFileItem &&
+                (string.Equals(e.ExePath, p, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(e.LaunchTarget, p, StringComparison.OrdinalIgnoreCase)));
+            if (sameApp != null) { bounce.Add(sameApp); continue; }
+
+            var entry = new DockEntry
+            {
+                Name = TempDisplayName(p),
+                ExePath = p,
+                LaunchTarget = p,
+                Icon = Shortcuts.IconForPathCached(p),
+                IsFileItem = true,
+                IsTempFile = true
+            };
+            var trashAt = _entries.FindIndex(e => e.IsTrash);
+            if (trashAt < 0) _entries.Add(entry);
+            else _entries.Insert(trashAt, entry);
+            added.Add(entry);
+        }
+
+        if (removed.Count == 0 && added.Count == 0)
+        {
+            foreach (var b in bounce) BounceEntry(b, 2);
+            if (bounce.Count > 0)
+                RunLog.AppendFly($"clipboard: already on dock ({source}) [{string.Join(",", paths.Select(Path.GetFileName))}]");
+            ResetTempExpireTimer();
+            return;
+        }
+
+        EnsureTrashLast();   // 临时项统一收拢到桌面项/废纸篓前面
+        if (removed.Count > 0) RemoveVisualsFor(removed);
+        if (added.Count > 0) AddVisualsFor(added);
+        LayoutVisuals();
+        foreach (var b in bounce) BounceEntry(b, 2);
+        foreach (var a in added) BounceEntry(a, 2);
+        RunLog.AppendFly($"clipboard: temp +{added.Count} -{removed.Count} ({source}) " +
+                         $"[{string.Join(",", added.Select(a => Path.GetFileName(a.LaunchTarget ?? "")))}]");
+        ResetTempExpireTimer();
+    }
+
+    /// <summary>临时图标寿命计时：还有临时项就重新计 10 秒，没有就停表。</summary>
+    private void ResetTempExpireTimer()
+    {
+        if (!_entries.Any(e => e.IsTempFile))
+        {
+            try { _tempExpireTimer?.Stop(); } catch { }
+            return;
+        }
+        if (_tempExpireTimer == null)
+        {
+            _tempExpireTimer = new DispatcherTimer();
+            _tempExpireTimer.Tick += TempExpireTick;
+        }
+        _tempExpireTimer.Stop();
+        _tempExpireTimer.Interval = TimeSpan.FromMilliseconds(TempFileLifetimeMs);
+        _tempExpireTimer.Start();
+    }
+
+    private void TempExpireTick(object? sender, EventArgs e)
+    {
+        _tempExpireTimer?.Stop();
+        ClearTempFiles();
+        RunLog.AppendFly("clipboard: temp expired");
+    }
+
+    /// <summary>收起全部临时图标（到期或关开关时用）：只动临时项，固定的文件项和应用项都不受影响。</summary>
+    private void ClearTempFiles()
+    {
+        try { _tempExpireTimer?.Stop(); } catch { }
+        var temps = _entries.Where(e => e.IsTempFile).ToList();
+        if (temps.Count == 0) return;
+        foreach (var t in temps) _entries.Remove(t);
+        RemoveVisualsFor(temps);
+        LayoutVisuals();
+        RunLog.AppendFly($"clipboard: cleared {temps.Count} temp");
+    }
+
+    private static string TempDisplayName(string p)
+    {
+        try
+        {
+            if (Directory.Exists(p))
+            {
+                var n = Path.GetFileName(p.TrimEnd('\\', '/'));
+                return string.IsNullOrEmpty(n) ? p : n;
+            }
+            var stem = Path.GetFileNameWithoutExtension(p);
+            return string.IsNullOrEmpty(stem) ? Path.GetFileName(p) : stem;
+        }
+        catch { return p; }
+    }
+
+    /// <summary>文件项点击：直接用默认程序打开文件/文件夹本身（安装包走正常安装流程）。
+    /// 失败（文件被删/移动）弹横幅说明，临时项顺手收掉，免得留个点不动的死图标。</summary>
+    private void OpenFileItem(DockEntry entry)
+    {
+        var path = entry.LaunchTarget ?? entry.ExePath;
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
+            RunLog.AppendFly($"fileitem: open {Path.GetFileName(path)}");
+            BounceEntry(entry, 2);
+        }
+        catch (Exception ex)
+        {
+            bool gone = !File.Exists(path) && !Directory.Exists(path);
+            var code = (ex as System.ComponentModel.Win32Exception)?.NativeErrorCode;
+            NotificationBanner.Show(new BannerSpec
+            {
+                App = "Dock",
+                Title = $"无法打开 {entry.Name}",
+                Body = gone ? "文件或文件夹不存在，可能已被移动或删除。"
+                            : "请检查文件路径或访问权限。",
+                Warn = true
+            });
+            RunLog.AppendFly($"fileitem: open FAILED {entry.Name} err={code?.ToString() ?? ex.GetType().Name} {ex.Message}");
+            if (gone && entry.IsTempFile && _entries.Remove(entry))
+            {
+                RemoveVisualsFor(new[] { entry });
+                LayoutVisuals();
+            }
+        }
+    }
+
+    /// <summary>文件项右键"打开所在文件夹"：文件夹本身就打开它；文件则在资源管理器里定位选中。</summary>
+    private static void OpenContainingFolder(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
+            else
+                Process.Start("explorer.exe", "/select,\"" + path + "\"")?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly("fileitem: locate failed " + ex.Message);
         }
     }
 
@@ -4804,7 +5165,7 @@ public partial class DockWindow : Window
     }
 
     /// <summary>菜单分隔线。现有菜单样式没给 Separator 写模板，用一条 1px 的禁用项代替。</summary>
-    private static MenuItem MenuSeparator() => new()
+    internal static MenuItem MenuSeparator() => new()
     {
         IsEnabled = false,
         Header = new Border
@@ -4866,6 +5227,45 @@ public partial class DockWindow : Window
             return;
         }
 
+        // 文件项（复制/拖入来的普通文件）：没有应用进程/跳转列表，只给打开文件本身的几项；
+        // 临时项多一个「固定到 Dock」，固定后和普通固定项一样写 dock.json（Kind=file）
+        if (entry.IsFileItem)
+        {
+            var path = entry.LaunchTarget ?? entry.ExePath ?? "";
+            menu.Items.Add(new MenuItem { Header = entry.Name, IsEnabled = false, ToolTip = path });
+            var openFile = new MenuItem { Header = "打开" };
+            openFile.Click += (_, _) => OpenFileItem(entry);
+            menu.Items.Add(openFile);
+            var locate = new MenuItem { Header = "打开所在文件夹" };
+            locate.Click += (_, _) => OpenContainingFolder(path);
+            menu.Items.Add(locate);
+            menu.Items.Add(MenuSeparator());
+            if (entry.IsTempFile)
+            {
+                var pinFile = new MenuItem { Header = "固定到 Dock" };
+                pinFile.Click += (_, _) =>
+                {
+                    entry.IsTempFile = false;
+                    entry.Pinned = true;
+                    SavePinned();
+                    BounceEntry(entry, 1);
+                    RunLog.AppendFly($"fileitem: pin {entry.Name}");
+                };
+                menu.Items.Add(pinFile);
+                var closeTemp = new MenuItem { Header = "关闭" };
+                closeTemp.Click += (_, _) => RemoveEntry(entry, persist: true);
+                menu.Items.Add(closeTemp);
+            }
+            else
+            {
+                var unpinFile = new MenuItem { Header = "从 Dock 移除" };
+                unpinFile.Click += (_, _) => RemoveEntry(entry, persist: true);
+                menu.Items.Add(unpinFile);
+            }
+            menu.IsOpen = true;
+            return;
+        }
+
         // 系统跳转列表（和系统任务栏右键一样）：最近关闭 / 任务 等分组。
         // 索引还没建好、或者这个应用根本没有跳转列表，就静默跳过，只显示下面自带那几项。
         var groups = JumpLists.Grouped(entry.ExePath);
@@ -4914,10 +5314,14 @@ public partial class DockWindow : Window
         }
 
         // 打开 / 退出放在最底部（用户要求）：这是对"这个应用"最重的动作，和 macOS 一致
-        var action = new MenuItem { Header = entry.Running ? "退出应用" : "打开" };
+        // 后台/托盘驻留的应用主窗口已隐藏，entry.Running（只数可见窗口）为 false，
+        // 菜单会误显「打开」且点不到退出——所以这里按"进程还在不在"判，
+        // 有后台进程就给「退出应用」，QuitApp 内部再按 PID 快照收尾。
+        var canQuit = entry.Running || HasRunningProcess(entry);
+        var action = new MenuItem { Header = canQuit ? "退出应用" : "打开" };
         action.Click += (_, _) =>
         {
-            if (entry.Running) QuitApp(entry);
+            if (canQuit) QuitApp(entry);
             else ActivateEntry(entry);
         };
         menu.Items.Add(action);
@@ -4980,10 +5384,17 @@ public partial class DockWindow : Window
         var hit = HitIndex(p.X);
         var insert = hit >= 0 ? hit + 1 : _entries.Count;
         var added = 0;
+        var tempFiles = new List<string>();
         foreach (var f in files)
         {
             var ext = Path.GetExtension(f).ToLowerInvariant();
-            if (ext != ".lnk" && ext != ".exe") continue;
+            if (ext != ".lnk" && ext != ".exe")
+            {
+                // 普通文件/文件夹/安装包（.msi 等）：放行成临时图标，和复制的效果一致；
+                // 存在性由 ShowTempFilesAsync 在后台统一查，这里只先攒着
+                tempFiles.Add(f);
+                continue;
+            }
             var exe = ext == ".exe" ? f : Shortcuts.ResolveTarget(f);
             if (string.IsNullOrEmpty(exe)) continue;
             // 快捷方式指向 Python 解释器（目标 pythonw.exe、参数里带脚本）：按它启动的脚本认，
@@ -5034,10 +5445,21 @@ public partial class DockWindow : Window
             added++;
             RunLog.AppendFly($"dock: drop add {name} path={f}");
         }
-        if (added == 0 && files.Length == 1 && Path.GetExtension(files[0]).ToLowerInvariant() is not (".lnk" or ".exe"))
+        if (tempFiles.Count > 0)
         {
-            RunLog.AppendFly($"dock: drop ignored {files[0]} (not .lnk/.exe)");
+            // 临时项异步落位（存在性在后台查）；不等它，本批固定项先照常布局
+            _ = ShowTempFilesAsync(tempFiles, "drop");
+        }
+        if (added == 0 && tempFiles.Count == 0)
+        {
+            RunLog.AppendFly($"dock: drop ignored {string.Join(",", files)}");
             return;
+        }
+        if (added == 0)
+        {
+            _mouseX = null;
+            _gpu?.SetMouse(null);
+            return;   // 纯临时项：布局交给 ApplyTempFiles 那边统一做
         }
 
         EnsureTrashLast();
@@ -5055,41 +5477,82 @@ public partial class DockWindow : Window
 
     private void QuitApp(DockEntry entry)
     {
-        RunLog.AppendFly($"quit: {entry.Name} windows={entry.Windows.Count}");
+        var exePath = entry.ExePath;
+        var isScriptHost = RunningApps.IsScriptHost(entry.ProcessExe ?? "");
+        // 脚本身份条目：ExePath 是脚本文件；直接指向解释器的条目：ExePath 是 pythonw.exe 本身。
+        var scriptIdentity = isScriptHost && !string.IsNullOrEmpty(exePath)
+            && !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+        // 0) 拍快照：entry.Windows（可见窗口）+ 同 exe 的隐藏窗口（托盘驻留时主窗不可见，
+        //    Enumerate 已滤掉，只看 entry.Windows 会漏掉后台应用）；再按完整 exe 路径补一份
+        //    进程 PID，无窗口的纯后台进程也覆盖得到。
+        //    python 脚本类只认脚本身份/窗口 PID，绝不按 pythonw 名字乱杀别的脚本。
+        var quitWindows = entry.Windows.ToList();
+        if (!string.IsNullOrEmpty(exePath) && !isScriptHost)
+        {
+            try
+            {
+                foreach (var hw in RunningApps.FindWindowsByExe(exePath, includeHidden: true))
+                {
+                    if (quitWindows.All(w => w.Hwnd != hw.Hwnd)) quitWindows.Add(hw);
+                }
+            }
+            catch { /* 隐藏窗口扫不到就只退缓存里那批窗口 */ }
+        }
+
+        var windowPids = PidsOfWindows(quitWindows);
+        List<uint> processPids;
+        if (scriptIdentity) processPids = FindScriptPids(entry);
+        else if (isScriptHost) processPids = new List<uint>();
+        else processPids = FindPidsByExePath(entry.ProcessExe ?? exePath);
+
+        var snapshotPids = windowPids.Union(processPids).ToList();
+        // PID 复用防呆：快照时记下每个 PID 的身份路径（脚本类记脚本路径），3 秒后核对一致才杀。
+        var snapshotPaths = new Dictionary<uint, string>();
+        foreach (var pid in snapshotPids)
+        {
+            snapshotPaths[pid] = isScriptHost
+                ? (RunningApps.IdentityPathOfProcess(pid) ?? "")
+                : (Native.GetProcessPath(pid) ?? "");
+        }
+
+        RunLog.AppendFly($"quit: {entry.Name} windows={quitWindows.Count} (cached={entry.Windows.Count}) " +
+                         $"pids={string.Join(",", snapshotPids)} scriptHost={isScriptHost}");
 
         // 1) 先礼貌关闭，让应用自己保存后退出。
         //    提权窗口（任务管理器、管理员 PowerShell/CMD）的 WM_CLOSE 会被 UIPI 拦下：
         //    PostMessage 返回 false、GetLastError = 5 —— 所以要看错误码，不能一律当成功。
+        //    托盘应用收到 WM_CLOSE 常只隐藏自己、不退出，靠下面第 3 步的快照强杀收尾。
         var denied = false;
-        foreach (var w in entry.Windows.ToList())
+        foreach (var w in quitWindows.ToList())
         {
             var posted = Native.PostMessageW(w.Hwnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
             if (QuitHelper.WasDenied(posted, Marshal.GetLastWin32Error())) denied = true;
         }
 
-        var exePath = entry.ExePath;
-
-        // python 脚本应用：进程名就是解释器名（pythonw），下面"按名字找 / 按名字杀"会把别的脚本一起伤到 ——
-        // 多个 Python 应用同时开着时，退出一个不能把其它的也杀了。只认这个条目窗口的进程号。
-        // （拖进来的"指向解释器的快捷方式"没有 LaunchArgs，所以这里按进程 exe 判，不按 IsScriptApp。）
-        var scriptPids = RunningApps.IsScriptHost(entry.ProcessExe ?? "") ? PidsOfWindows(entry.Windows) : null;
+        // python 脚本应用：进程名就是解释器名，只认快照 PID（窗口 PID 或脚本身份 PID）。
+        var scriptPids = isScriptHost ? snapshotPids : null;
 
         // 2) 提权进程：普通权限怎么发都没用（Kill 也会 AccessDenied），立刻弹一次 UAC，
         //    在提权脚本里先礼貌关闭、超时再强杀。用户点"否"就什么都不做，图标原样不动。
-        if (denied && scriptPids is { Count: > 0 })
+        if (denied && snapshotPids.Count > 0)
         {
-            var pid = scriptPids[0];
-            RunLog.AppendFly($"quit: wm_close denied (提权进程) {Path.GetFileName(entry.ProcessExe)} pid={pid}");
+            // 提权优先找窗口所属 PID（最可信），没有窗口 PID 才用同路径进程快照的第一个。
+            var pid = windowPids.Count > 0 ? windowPids[0] : snapshotPids[0];
+            // 提权脚本里要按 ProcessName 核对，图片名必须是真实进程 exe 名（脚本类快照路径是脚本路径，不能用）
+            var deniedImage = Path.GetFileNameWithoutExtension(
+                Native.GetProcessPath(pid) ?? entry.ProcessExe ?? exePath ?? "");
+            RunLog.AppendFly($"quit: wm_close denied (提权进程) {Path.GetFileName(entry.ProcessExe ?? exePath)} pid={pid}");
             var e = entry;
             _ = Task.Run(() =>
             {
-                if (QuitHelper.RequestQuit((int)pid, Path.GetFileNameWithoutExtension(entry.ProcessExe) ?? "",
+                if (QuitHelper.RequestQuit((int)pid, deniedImage,
                         "wm_close denied=5"))
                     Dispatcher.BeginInvoke(new Action(() => PlayQuitPulse(e)));
             });
             return;
         }
-        if (denied && !string.IsNullOrEmpty(exePath))
+        if (denied && !isScriptHost && !string.IsNullOrEmpty(exePath))
         {
             var target = FindRunningProcess(exePath);
             if (target != null)
@@ -5115,15 +5578,17 @@ public partial class DockWindow : Window
             scriptTimer.Tick += (_, _) =>
             {
                 scriptTimer.Stop();
-                foreach (var pid in scriptPids) KillScriptProcess(pid, entry);
+                foreach (var pid in scriptPids)
+                    KillScriptProcess(pid, entry, snapshotPaths.TryGetValue(pid, out var sp) ? sp : null);
             };
             scriptTimer.Start();
             return;
         }
 
-        if (string.IsNullOrEmpty(exePath)) return;
+        if (string.IsNullOrEmpty(exePath) && snapshotPids.Count == 0) return;
 
-        // 3) 3 秒还赖着就强杀（普通进程）。
+        // 3) 3 秒还赖着就强杀（普通进程）：先杀快照 PID（窗口所属 + 同路径后台进程，
+        //    无窗口的托盘应用也覆盖），再按名字+完整路径重扫兜底；都走整树杀并去重。
         //    提权进程在这里读 MainModule 会抛异常 —— 以前被 catch 静默吞掉，连日志都没有；
         //    现在读路径走 Native.GetProcessPath（QueryFullProcessImageName，提权进程也读得到），
         //    Kill 被拒会记 quit: kill denied 并转同一条提权关闭。
@@ -5131,6 +5596,13 @@ public partial class DockWindow : Window
         timer.Tick += (_, _) =>
         {
             timer.Stop();
+            var killed = new HashSet<uint>();
+            foreach (var pid0 in snapshotPids)
+            {
+                if (KillSnapshotProcess(pid0, snapshotPaths.TryGetValue(pid0, out var sp0) ? sp0 : "", entry))
+                    killed.Add(pid0);
+            }
+            if (string.IsNullOrEmpty(exePath)) return;
             var name = Path.GetFileNameWithoutExtension(exePath);
             foreach (var proc in Process.GetProcessesByName(name))
             {
@@ -5139,6 +5611,7 @@ public partial class DockWindow : Window
                 try
                 {
                     pid = proc.Id;
+                    if (killed.Contains((uint)pid)) continue;
                     image = proc.ProcessName;
 
                     // 提权进程读 MainModule 必抛（它要 PROCESS_QUERY_INFORMATION|VM_READ），
@@ -5147,7 +5620,7 @@ public partial class DockWindow : Window
                     var path = Native.GetProcessPath((uint)pid) ?? "";
                     if (path.Length > 0 && !string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase)) continue;
 
-                    proc.Kill();
+                    if (!TryKillEntireTree(proc)) continue;
                     RunLog.AppendFly($"quit: killed {image}({pid})");
                 }
                 catch (Exception killEx) when (killEx is System.ComponentModel.Win32Exception w && w.NativeErrorCode == 5)
@@ -5165,6 +5638,133 @@ public partial class DockWindow : Window
             }
         };
         timer.Start();
+    }
+
+    /// <summary>这个条目是否还有后台进程在跑（主窗口已隐藏、entry.Running 为 false 时也要认）。
+    /// 只在右键菜单打开时调用一次，不是轮询热路径。脚本类只认脚本身份，防误判别的 python 脚本。</summary>
+    private static bool HasRunningProcess(DockEntry entry)
+    {
+        if (entry.Running) return true;
+        if (string.IsNullOrEmpty(entry.ExePath)) return false;
+        try
+        {
+            return HasAliveProcess(entry)
+                || RunningApps.FindWindowsByExe(entry.ExePath, includeHidden: true).Count > 0;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>只按进程判存活（不扫窗口）：托盘后台应用进程还在就留图标，让用户能右键退出；
+    /// 脚本类只认脚本身份，ExePath 是 pythonw.exe 本身的条目无从区分，只认窗口（这里返回 false）。</summary>
+    private static bool HasAliveProcess(DockEntry entry)
+    {
+        if (string.IsNullOrEmpty(entry.ExePath)) return false;
+        try
+        {
+            if (RunningApps.IsScriptHost(entry.ProcessExe ?? ""))
+            {
+                if (entry.ExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+                return FindScriptPids(entry).Count > 0;
+            }
+            return FindPidsByExePath(entry.ProcessExe).Count > 0;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>按完整 exe 路径找进程 PID（读不到路径时按同名进程算，与强杀兜底同一口径）。</summary>
+    private static List<uint> FindPidsByExePath(string? exePath)
+    {
+        var result = new List<uint>();
+        if (string.IsNullOrEmpty(exePath)) return result;
+        var name = Path.GetFileNameWithoutExtension(exePath);
+        if (string.IsNullOrEmpty(name)) return result;
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    var path = Native.GetProcessPath((uint)proc.Id) ?? "";
+                    if (path.Length == 0 || string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase))
+                        result.Add((uint)proc.Id);
+                }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { /* 枚举失败当作没找到 */ }
+        return result;
+    }
+
+    /// <summary>按脚本身份找进程 PID：解释器进程名相同，只能靠命令行核对脚本路径。</summary>
+    private static List<uint> FindScriptPids(DockEntry entry)
+    {
+        var result = new List<uint>();
+        if (string.IsNullOrEmpty(entry.ExePath) || string.IsNullOrEmpty(entry.ProcessExe)) return result;
+        var name = Path.GetFileNameWithoutExtension(entry.ProcessExe);
+        if (string.IsNullOrEmpty(name)) return result;
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    if (string.Equals(RunningApps.IdentityPathOfProcess((uint)proc.Id), entry.ExePath, StringComparison.OrdinalIgnoreCase))
+                        result.Add((uint)proc.Id);
+                }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { /* 枚举失败当作没找到 */ }
+        return result;
+    }
+
+    /// <summary>杀快照里的一个 PID：先核对路径没被复用，再整树杀；提权被拒转 QuitHelper。</summary>
+    private static bool KillSnapshotProcess(uint pid, string expectedPath, DockEntry entry)
+    {
+        var image = Path.GetFileNameWithoutExtension(expectedPath);
+        if (string.IsNullOrEmpty(image))
+            image = Path.GetFileNameWithoutExtension(entry.ProcessExe ?? "");
+        try
+        {
+            var curPath = Native.GetProcessPath(pid) ?? "";
+            if (expectedPath.Length > 0 && curPath.Length > 0
+                && !string.Equals(curPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                RunLog.AppendFly($"quit: pid {pid} 路径已变（疑似 PID 复用），跳过 expected={expectedPath} now={curPath}");
+                return false;
+            }
+            using var proc = Process.GetProcessById((int)pid);
+            if (proc.HasExited) return false;
+            image = proc.ProcessName;
+            if (!TryKillEntireTree(proc)) return false;
+            RunLog.AppendFly($"quit: killed {image}({pid})");
+            return true;
+        }
+        catch (ArgumentException) { return false; }
+        catch (Exception killEx) when (killEx is System.ComponentModel.Win32Exception w && w.NativeErrorCode == 5)
+        {
+            RunLog.AppendFly($"quit: kill denied {image}({pid}) AccessDenied：需要管理员权限");
+            _ = Task.Run(() => QuitHelper.RequestQuit((int)pid, image, "kill denied=5"));
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RunLog.AppendFly($"quit: kill failed {image}({pid}) {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>先整树杀（常驻子进程会在后台续命），整树杀不成就退单进程杀。AccessDenied 原样抛给调用方。</summary>
+    private static bool TryKillEntireTree(Process proc)
+    {
+        try { proc.Kill(entireProcessTree: true); return true; }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception w && w.NativeErrorCode == 5) { throw; }
+        catch (InvalidOperationException) { return false; }
+        catch
+        {
+            try { proc.Kill(); return true; }
+            catch (InvalidOperationException) { return false; }
+        }
     }
 
     /// <summary>按 exe 文件名找一个还在跑的进程（提权进程读不到路径，只能按名字找）。</summary>
@@ -5206,15 +5806,17 @@ public partial class DockWindow : Window
     /// 强杀脚本应用的一个进程。先核对它现在跑的还是这个脚本 —— 进程退了以后 PID 会被系统复用，
     /// 不核对就可能杀掉刚拿到这个号的别的程序。
     /// </summary>
-    private static void KillScriptProcess(uint pid, DockEntry entry)
+    private static void KillScriptProcess(uint pid, DockEntry entry, string? expectedIdentity = null)
     {
         var image = Path.GetFileNameWithoutExtension(entry.ProcessExe ?? "");
         try
         {
-            if (!string.Equals(RunningApps.IdentityPathOfProcess(pid), entry.ExePath, StringComparison.OrdinalIgnoreCase))
+            // 核对身份：优先用快照那一刻的身份（解释器条目的快照身份是脚本路径，与 entry.ExePath 不是一回事）
+            var expected = !string.IsNullOrEmpty(expectedIdentity) ? expectedIdentity : entry.ExePath;
+            if (!string.Equals(RunningApps.IdentityPathOfProcess(pid), expected, StringComparison.OrdinalIgnoreCase))
                 return;
             using var proc = Process.GetProcessById((int)pid);
-            proc.Kill();
+            if (!TryKillEntireTree(proc)) return;
             RunLog.AppendFly($"quit: killed {proc.ProcessName}({pid})");
         }
         catch (ArgumentException)
@@ -5506,6 +6108,14 @@ public partial class DockWindow : Window
             RecycleBin.Open();
             return;
         }
+        // 文件项（复制/拖入的普通文件、文件夹，含固定下来的）：直接打开文件本身，
+        // 不走下面的找窗口/台前调度/点图标收起（它没有窗口身份，Windows 也永远匹配不上）
+        if (entry.IsFileItem)
+        {
+            OpenFileItem(entry);
+            return;
+        }
+
         // 台前调度开着时点图标 = 把这一组切上舞台（当前组已经在舞台上就是激活它）
         if (_stage is { Enabled: true } && _stage.TryHandleDockClick(entry.ExePath,
                 temporary: fromIcon && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))) return;
@@ -5667,7 +6277,7 @@ public partial class DockWindow : Window
         sw.Restart();
         if (_launchpad == null)
         {
-            _launchpad = new LaunchpadWindow(apps, LaunchFromLaunchpad);
+            _launchpad = new LaunchpadWindow(apps, LaunchFromLaunchpad, HideFromLaunchpad);
         }
         else
         {
@@ -5963,13 +6573,44 @@ public partial class DockWindow : Window
         {
             // 窗口枚举失败不影响
         }
-        foreach (var e in _entries.Where(x => !x.IsLaunchpad && !string.IsNullOrEmpty(x.ExePath)))
+        // 剪贴板/拖入的临时图标（IsTempFile）不进启动台；只收固定项/常驻项
+        foreach (var e in _entries.Where(x => !x.IsLaunchpad && !x.IsTempFile && !string.IsNullOrEmpty(x.ExePath)))
         {
             if (!seen.Add(e.ExePath!)) continue;
             if (!seenNames.Add(e.Name)) continue;
             list.Add((e.Name, e.LaunchTarget ?? e.ExePath!, e.ExePath));
         }
-        return list.OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
+        // 用户在启动台右键「移出启动台」隐藏掉的条目
+        var hidden = LaunchpadHiddenKeys();
+        return list
+            .Where(x => !hidden.Contains(LaunchpadHideKey(x.Item3, x.Item2)))
+            .OrderBy(x => x.Item1, StringComparer.CurrentCulture).ToList();
+    }
+
+    /// <summary>启动台隐藏名单的身份键：优先用 exe，AUMID 这类没有 exe 的用 Path。</summary>
+    private static string LaunchpadHideKey(string? exe, string path) =>
+        string.IsNullOrWhiteSpace(exe) ? path : exe;
+
+    private static HashSet<string> LaunchpadHiddenKeys() =>
+        new((AppSettings.Current.LaunchpadHidden ?? new()).Where(k => !string.IsNullOrWhiteSpace(k)),
+            StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>启动台右键「移出启动台」：写进 settings.json 隐藏名单（持续生效），并让下一次收集重算。</summary>
+    private void HideFromLaunchpad(string name, string? exe, string path)
+    {
+        var key = LaunchpadHideKey(exe, path);
+        if (string.IsNullOrWhiteSpace(key)) return;
+        var s = AppSettings.Current;
+        s.LaunchpadHidden ??= new List<string>();
+        if (!s.LaunchpadHidden.Contains(key, StringComparer.OrdinalIgnoreCase))
+        {
+            s.LaunchpadHidden.Add(key);
+            if (!s.Save())
+                RunLog.AppendFly($"launchpad: hide save FAILED {name}");
+        }
+        _launchpadApps = null;      // 下次打开重新收集（会过滤隐藏项）
+        _launchpadAppsAt = 0;
+        RunLog.AppendFly($"launchpad: hide {name} key={key}");
     }
 
     /// <summary>

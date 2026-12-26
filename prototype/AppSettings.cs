@@ -96,6 +96,9 @@ internal sealed class AppSettings
     /// 主屏工作区临时放到整屏让窗口真正铺满；鼠标碰屏幕底边（顶栏是右下角）再唤出。默认关闭。
     /// </summary>
     public bool MaximizeAsFullscreen { get; set; } = false;
+    /// <summary>复制文件/文件夹或纯路径文本时，在 Dock 右端显示临时图标（点击打开，右键可固定到 Dock）。
+    /// 只在复制瞬间读剪贴板并校验路径存在，普通文字不会有任何反应。默认开，关掉后不再监听。</summary>
+    public bool ClipboardDock { get; set; } = true;
 
     // ---- 顶栏 ----
     /// <summary>
@@ -113,6 +116,12 @@ internal sealed class AppSettings
 
     /// <summary>顶栏快捷图标最多显示多少个（再多会把顶栏撑满屏幕）。</summary>
     public const int MaxBarQuickApps = 8;
+
+    /// <summary>
+    /// 启动台里被用户右键「移出启动台」隐藏的应用身份键（优先 exe，无 exe 的 AUMID 用路径）。
+    /// 记隐藏而不是记显示，老配置没有这个字段读回来就是全部显示。
+    /// </summary>
+    public List<string> LaunchpadHidden { get; set; } = new();
 
     /// <summary>添加/移除顶栏快捷应用（按路径去重，忽略大小写）。</summary>
     public bool AddBarQuickApp(string path)
@@ -145,6 +154,7 @@ internal sealed class AppSettings
         ("wifi", "WiFi", "无线网络状态图标"),
         ("bt", "蓝牙", "蓝牙状态图标"),
         ("vol", "声音", "音量图标（点开是音量滑块）"),
+        ("battery", "电池电量", "笔记本的电量百分比与充电状态（点开打开系统电源设置）；台式机没有电池，自动不显示"),
         ("taskbar", "任务栏开关", "点一下在 Dock 栏和 Windows 原生任务栏之间切换"),
         ("stage", "台前调度", "点一下开关台前调度（当前组在舞台，其余组缩到右侧堆叠；按住 Shift 点缩略图 = 与当前窗口并排）"),
         ("cc", "控制中心", "两组药丸图标，点开是控制中心"),
@@ -250,6 +260,11 @@ internal sealed class AppSettings
             .Select(x => x.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(MaxBarQuickApps).ToList();
+        // 启动台隐藏名单：去空去重
+        LaunchpadHidden = (LaunchpadHidden ?? new List<string>())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     /// <summary>自定义背景图是否可用（文件被删就走回预设色，不能画成空底座）。不写进 json。</summary>

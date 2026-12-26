@@ -50,6 +50,19 @@ internal static class Native
     [DllImport("dwmapi.dll")]
     public static extern int DwmFlush();
 
+    // 剪贴板变化通知：注册后，本窗口会收到 WM_CLIPBOARDUPDATE（0x031D）。
+    // 不用轮询：复制瞬间才读，平时零开销；序列号用来跳过我们自己写剪贴板时的重复触发。
+    public const int WM_CLIPBOARDUPDATE = 0x031D;
+
+    [DllImport("user32.dll")]
+    public static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
     // 系统度量：还原位置 rcNormalPosition 含不可见边框，换算可见矩形要扣掉它
     public const int SM_CXSIZEFRAME = 32, SM_CYSIZEFRAME = 33, SM_CXPADDEDBORDER = 92;
 

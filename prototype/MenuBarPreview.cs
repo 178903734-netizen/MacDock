@@ -238,6 +238,11 @@ internal sealed class MenuBarWindow : Window
     Border _wifiItem = null!;
     Border _btItem = null!;
     Border _volItem = null!;
+    Border _batteryItem = null!;
+    Border? _batteryShell, _batteryFill, _batteryNub;
+    TextBlock? _batteryText;
+    bool _batteryLogged;
+    int _batteryTick;
     Border _ccItem = null!;
     Border _clockItem = null!;
     readonly List<(string Key, Border Item)> _toggleItems = new();
@@ -636,6 +641,40 @@ internal sealed class MenuBarWindow : Window
         _volItem = Item(_volIcon, () => Toggle(PanelKind.Sound), "声音");
         _right.Children.Add(_volItem);
 
+        // 电池电量：只有笔记本（真有电池）才出现，台式机在 ApplyBarVisibility 里直接隐藏。
+        // 画法是「描边电池壳 + 按电量填充 + 小凸起 + 百分比」，DPI 缩放下不糊、任何时候宽度都不跳。
+        _batteryFill = new Border
+        {
+            Width = 0, Height = 6, CornerRadius = new CornerRadius(1.5),
+            Background = _barIconBrush, HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        _batteryShell = new Border
+        {
+            Width = 22, Height = 11, CornerRadius = new CornerRadius(3.5),
+            BorderThickness = new Thickness(1), BorderBrush = _barIconBrush,
+            Background = Brushes.Transparent, Padding = new Thickness(1.5),
+            VerticalAlignment = VerticalAlignment.Center, Child = _batteryFill,
+        };
+        _batteryNub = new Border
+        {
+            Width = 2, Height = 5, CornerRadius = new CornerRadius(1),
+            Background = _barIconBrush, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(1.5, 0, 0, 0),
+        };
+        _batteryText = new TextBlock
+        {
+            FontSize = 12, Foreground = _barIconBrush, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(5, 0, 0, 0), MinWidth = 30,
+        };
+        var batteryBox = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        batteryBox.Children.Add(_batteryShell);
+        batteryBox.Children.Add(_batteryNub);
+        batteryBox.Children.Add(_batteryText);
+        _batteryItem = Item(batteryBox, OpenBatterySettings, "电池电量", new Thickness(7, 0, 7, 0));
+        _right.Children.Add(_batteryItem);
+        UpdateBattery();
+
         // 任务栏临时开关：Dock 模式下任务栏默认藏起来，点一下把它请出来，再点收回去。
         // 只有 Dock 在跑时才有意义（单独 --menubar 预览时任务栏本来就在，不显示这个按钮）。
         _taskbarGlyph = Glyph(GTaskbar, 16, 1.4, _barIconBrush);
@@ -719,6 +758,7 @@ internal sealed class MenuBarWindow : Window
         _toggleItems.Add(("wifi", _wifiItem));
         _toggleItems.Add(("bt", _btItem));
         _toggleItems.Add(("vol", _volItem));
+        _toggleItems.Add(("battery", _batteryItem));
         _toggleItems.Add(("taskbar", _taskbarItem));
         _toggleItems.Add(("stage", _stageItem));
         _toggleItems.Add(("cc", _ccItem));
@@ -1052,6 +1092,9 @@ internal sealed class MenuBarWindow : Window
             // 录制项自己管显隐（红点是"只在录制时出现"，而且要走淡入淡出），这里只把它重新算一遍
             if (key == "rec") { ApplyRecorderState(); continue; }
             var show = cfg.BarShown(key);
+            // 电池：笔记本才有这项；台式机（无电池）无论设置开没开都不显示。
+            // 也不跟「极简菜单栏」走——那是默认开着的，跟着藏了笔记本用户开机就看不到电量。
+            if (key == "battery") show = show && BatteryInfo.TryGet()?.HasBattery == true;
             if (cfg.SlimBar && key is "apps" or "bt" or "stage" or "taskbar" or "vol") show = false;
             if (key == "taskbar" && !dockRunning) show = false;
             if (key == "stage" && !dockRunning) show = false;
@@ -1151,6 +1194,7 @@ internal sealed class MenuBarWindow : Window
     {
         UpdateTaskbarToggle();
         UpdateStageToggle();
+        if (++_batteryTick % 15 == 1) UpdateBattery();
         var t = DateTime.Now;
         // 用户要求：星期前面也带日期，如「11月30日 周日 20:57」
         _clock.Text = t.ToString("M月d日") + " " + WeekName(t) + " " + t.ToString("HH:mm");
@@ -1159,6 +1203,55 @@ internal sealed class MenuBarWindow : Window
     void UpdateVolumeIcon()
     {
         _volIcon.Data = Geometry.Parse(_volume <= 0 ? GVolMute : _volume < 34 ? GSpeaker : _volume < 67 ? GVolMid : GVolHigh);
+    }
+
+    /// <summary>
+    /// 刷新电量项：没电池整项藏起来（台式机），有电池则填百分比、填充宽度与颜色，
+    /// 并把「充电中 / 还剩约 N 分钟」写进悬停提示。15 秒由 UpdateClock 节流调用一次，
+    /// 另在配色切换（ApplyBarIcons）时立刻重刷。
+    /// </summary>
+    void UpdateBattery()
+    {
+        if (_batteryText == null || _batteryFill == null || _batteryShell == null || _batteryNub == null) return;
+        var info = BatteryInfo.TryGet();
+        if (info is null || !info.HasBattery)
+        {
+            _batteryItem.Visibility = Visibility.Collapsed;
+            if (!_batteryLogged)
+            {
+                _batteryLogged = true;
+                RunLog.AppendFly($"battery: hasBattery=false settingShown={AppSettings.Current.BarShown("battery")}");
+            }
+            return;
+        }
+        if (!_batteryLogged)
+        {
+            _batteryLogged = true;
+            RunLog.AppendFly($"battery: hasBattery=true percent={info.Percent} charging={info.Charging} onAc={info.OnAc}");
+        }
+        _batteryText.Text = info.Percent + "%";
+        _batteryText.Foreground = _barIconBrush;
+        _batteryShell.BorderBrush = _barIconBrush;
+        _batteryNub.Background = _barIconBrush;
+        _batteryFill.Width = 17 * info.Percent / 100.0;
+        _batteryFill.Background = info.Charging
+            ? Frozen(0xFF, 0x30, 0xD1, 0x58)
+            : info.Percent <= 20 ? Frozen(0xFF, 0xFF, 0x45, 0x3A) : _barIconBrush;
+        var state = info.Charging ? "充电中" : info.OnAc ? "已接通电源" : "使用电池供电";
+        var left = info.SecondsRemaining >= 0 && !info.Charging
+            ? $"，约剩 {(int)Math.Round(info.SecondsRemaining / 60.0)} 分钟" : "";
+        _batteryItem.ToolTip = $"电池 {info.Percent}% · {state}{left}（点击打开系统电源设置）";
+        System.Windows.Automation.AutomationProperties.SetName(_batteryItem, $"电池电量 {info.Percent}% {state}");
+        if (AppSettings.Current.BarShown("battery")) _batteryItem.Visibility = Visibility.Visible;
+    }
+
+    void OpenBatterySettings()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:batterysaver") { UseShellExecute = true });
+        }
+        catch (Exception ex) { RunLog.AppendFly("battery: open settings failed " + ex.GetType().Name); }
     }
 
     /// <summary>
@@ -3910,6 +4003,9 @@ internal sealed class MenuBarWindow : Window
     [DllImport("user32.dll")]
     static extern bool DestroyIcon(IntPtr hIcon);
 
+    [DllImport("user32.dll")]
+    static extern bool SetCursorPos(int x, int y);
+
     Border Item(UIElement content, Action? onClick, string tip = "", Thickness? padding = null)
     {
         var b = new Border
@@ -4347,7 +4443,18 @@ internal sealed class MenuBarWindow : Window
         menu.Items.Add(new Separator());
         menu.Items.Add(miKill);
         menu.Items.Add(miRemove);
+        ApplyDarkMenuStyle(menu);
         return menu;
+    }
+
+    /// <summary>把自建菜单（应用菜单/托盘兜底菜单）套上和 WiFi/蓝牙菜单同一套深色样式，免得在深色面板上弹出一张浅灰默认菜单。</summary>
+    static void ApplyDarkMenuStyle(ContextMenu menu)
+    {
+        var (menuStyle, itemStyle) = ContextMenuStyles();
+        if (menuStyle != null) menu.Style = menuStyle;
+        if (itemStyle == null) return;
+        foreach (var o in menu.Items)
+            if (o is MenuItem mi) mi.Style = itemStyle;
     }
 
     static string WindowTitle(IntPtr hwnd)
@@ -4518,6 +4625,11 @@ internal sealed class MenuBarWindow : Window
             System.Windows.Automation.AutomationProperties.SetName(host, label);
         }
         host.MouseLeftButtonUp += (_, e) => { e.Handled = true; OpenBackgroundApp(exe); };
+        // 右键 = 这个应用自己的菜单（有托盘走转发、纯窗口走通用菜单）。
+        // 以前这里什么都没挂，右击会一路冒到整条栏的菜单上，弹出来的是
+        // 「形态/退出」那份，位置和内容都对不上。
+        host.MouseRightButtonUp += (_, e) => { e.Handled = true; OpenBackgroundAppMenu(exe, host); };
+        host.ContextMenuOpening += (_, e) => { e.Handled = true; };
         return host;
     }
 
@@ -4571,6 +4683,23 @@ internal sealed class MenuBarWindow : Window
         }
         catch { /* 读不到版本信息就用文件名 */ }
         try { return System.IO.Path.GetFileNameWithoutExtension(exe); } catch { return ""; }
+    }
+
+    /// <summary>
+    /// 右击顶栏「后台应用」小图标：和面板里右击该应用一行走同一条路——
+    /// 有窗口就 `ShowAppContextMenu`（内含托盘转发优先、没有则通用菜单），
+    /// 只有托盘图标就直接转发，没窗口没托盘（快捷应用还没运行）则给一份通用菜单（至少有定位/复制路径）。
+    /// </summary>
+    void OpenBackgroundAppMenu(string exe, FrameworkElement anchor)
+    {
+        var pt = GdiPoint(anchor);
+        var app = _apps.FirstOrDefault(a => string.Equals(a.Exe, exe, StringComparison.OrdinalIgnoreCase));
+        if (app.Hwnd != IntPtr.Zero) { ShowAppContextMenu(app, pt); return; }
+
+        var tray = _trays.FirstOrDefault(t => string.Equals(t.Exe, exe, StringComparison.OrdinalIgnoreCase));
+        if (tray != null) { OpenTrayApp(tray, true, pt); return; }
+
+        ShowAppContextMenu((AppDisplayName(exe), exe, IntPtr.Zero), pt);
     }
 
     /// <summary>
@@ -4768,17 +4897,31 @@ internal sealed class MenuBarWindow : Window
             return;
         }
 
-        // 慢程序兜底：有的程序要 1~2 秒才把菜单画出来，别急着叠一份自己的菜单上去
-        await Task.Delay(900);
+        // 再给原生菜单最后一小会机会，防极慢程序刚好在这时弹出、和兜底菜单撞上（探测链里该等的已经等过）
+        await Task.Delay(300);
         ResumePanelTopmostLater(300);
 
         var menu = fallback();
         menu.PlacementTarget = _panel ?? (UIElement)this;
         menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+        // MousePoint 按“打开这一刻”的光标算——探测链走完可能已过几百毫秒，期间指针被挪走了，
+        // 菜单就会飘到别处。开菜单前把指针放回原点击点，菜单关掉再还原。
+        Native.POINT orig = default;
+        var moved = false;
+        try
+        {
+            if (Native.GetCursorPos(out orig) && (Math.Abs(orig.X - x) > 3 || Math.Abs(orig.Y - y) > 3))
+            {
+                SetCursorPos(x, y);
+                moved = true;
+            }
+        }
+        catch { /* 读不到光标就按当前鼠标位置开 */ }
         menu.Closed += (_, _) =>
         {
             _panel?.HoldForMenu(false);
             try { if (_panel != null) _panel.Topmost = true; } catch { /* 面板已关就算了 */ }
+            if (moved) { try { SetCursorPos(orig.X, orig.Y); } catch { } }
         };
         menu.IsOpen = true;
     }
@@ -4812,6 +4955,7 @@ internal sealed class MenuBarWindow : Window
             show.Click += (_, _) => TryActivate(icon.MainWindow);
             menu.Items.Add(show);
         }
+        ApplyDarkMenuStyle(menu);
         return menu;
     }
 
@@ -5427,6 +5571,7 @@ internal sealed class MenuBarWindow : Window
         if (_wifiIcon != null) _wifiIcon.Source = WifiIcon.CreateImage(WifiIconLevel, wifiColor);
         UpdateTaskbarToggle();      // 任务栏开着 = 强调蓝、关着 = 主色，要用新主色重刷一次
         UpdateStageToggle();
+        UpdateBattery();            // 电池壳/百分比跟主色走（充电绿、低电量红除外）
     }
 
     /// <summary>屏幕尺寸必须用物理像素 ÷ DPI：AppBar 注册后 SystemParameters 会跟着工作区变。</summary>

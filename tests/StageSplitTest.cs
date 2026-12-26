@@ -135,6 +135,21 @@ internal sealed partial class StageManager
                 "split removal redistributes three remaining windows");
             await manager.CollapseMemberAsync(c.ExePath);
             check(a.RectPx==previous, "split two-window ratio survives three and four");
+            // 12-23：Win 对象被丢弃重建（关主窗口进托盘被撤跟踪等）后，SoloPx 不能被当时的
+            // tile 矩形顶替。此刻 a 正处在并排 tile 上；摘掉 a、同一 hwnd/exe 重新发现，
+            // 再单独打开，应当回到之前单独摆过的几何（resized 落盘存档），而不是 tile。
+            var tileNow = a.RectPx;
+            manager._wins.Remove(a.Hwnd);
+            group.Wins.Remove(a);
+            var reborn = manager.TryAdoptDiscoveredWin(
+                new AppWindow(a.Hwnd, a.ExePath, "", false), Guid.Empty, filterForeignDesktop: false);
+            check(reborn != null && Math.Abs(reborn.SoloPx.Width - resized.Width) < 4 &&
+                  Math.Abs(reborn.SizePx.Width - tileNow.Width) < 4,
+                "recreated window seeds solo geometry from archive, not current tile");
+            reborn!.TexKey = a.TexKey;
+            var savedSolo = reborn.SoloPx;
+            await manager.TransitionAsync([b], [reborn], skipCapture:true);
+            check(!reborn.Tiled && reborn.RectPx == savedSolo, "recreated window solos back to saved geometry");
             var json = System.Text.Json.JsonSerializer.Serialize(set);
             var saved = System.Text.Json.JsonSerializer.Deserialize<AppSets.Set>(json)!;
             check(saved.Layouts[2].X==.61 && saved.Layouts[2].Order[0]==b.ExePath,

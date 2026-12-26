@@ -227,6 +227,12 @@ internal sealed partial class StageManager : IDisposable
     /// </summary>
     private long _noAutoSwitchUntil;
     private const long NoAutoSwitchAfterMinimizeMs = 2000;
+    /// <summary>上一次前台窗口（每次 OnForeground 都记）：用来判断这次变化是不是"上一扇刚被关掉后的系统自动顶替"。</summary>
+    private IntPtr _lastForegroundHwnd;
+    /// <summary>关掉舞台上的窗口后，这段时间内前台变化不算切组：关窗瞬间 Windows 会把前台自动交给某个窗口
+    /// （常常是卡片列里停在屏幕外的那张），那不是用户选的。舞台空出来就留空、露出桌面（12-24 用户要求），
+    /// 用户点 Dock 图标或侧边卡片才重新上台。和最小化后的抑制是同一套 _noAutoSwitchUntil。</summary>
+    private const long NoAutoSwitchAfterCloseMs = 2000;
 
     // ---------------- 切换动画参数（12-06o：往"mac 那种一下就位"的手感调） ----------------
     //
@@ -294,6 +300,9 @@ internal sealed partial class StageManager : IDisposable
     private long _coverAt;
 
     private DispatcherTimer? _tick;
+    /// <summary>上次巡检「单独窗口手动位置」的时刻与最近一次记账时刻（SoloRects 落盘节流用）。</summary>
+    private long _soloScanAt;
+    private long _soloDirtyAt;
 
     // ---------------- 切桌面盖子（12-08d）----------------
     /// <summary>后台周期抓屏（切换前备好一帧干净的旧桌面）。</summary>
@@ -677,6 +686,7 @@ internal sealed partial class StageManager : IDisposable
     public void Disable(bool animated = true)
     {
         if (!_enabled) return;
+        SoloRects.Save();   // 单独位置存档立刻落盘：关掉台前调度 Wins 就清空了
         _enabled = false;
         _epoch++;
         CloseSplitTools();
@@ -2064,7 +2074,19 @@ internal sealed partial class StageManager : IDisposable
     {
         if (!_enabled || _suspended || hwnd == IntPtr.Zero) return;
         TrackWorkActivation(hwnd);
-        if (_clock.ElapsedMilliseconds < _noAutoSwitchUntil) return;   // 刚最小化：焦点变化不算切组
+        var prevFg = _lastForegroundHwnd;
+        _lastForegroundHwnd = hwnd;
+        // 上一扇前台刚被关掉（窗口已销毁）：这次前台变化是系统自动顶替，不是用户点的 —— 不切组。
+        // 舞台上还有别的窗口就留着它们（少一扇的组由 Tick 重排铺满）；舞台空了就留空（桌面），
+        // 用户点 Dock/侧边卡片才上台。手动切换走各自的入口、不吃这条抑制，所以不受影响。
+        if (prevFg != IntPtr.Zero && prevFg != hwnd &&
+            _wins.TryGetValue(prevFg, out _) && !Native.IsWindow(prevFg))
+        {
+            _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterCloseMs;
+            RunLog.AppendFly($"stage: ignore fg fallback after close prev={prevFg} now={hwnd}");
+            return;
+        }
+        if (_clock.ElapsedMilliseconds < _noAutoSwitchUntil) return;   // 刚最小化/刚关窗：焦点变化不算切组
         if (!_wins.TryGetValue(hwnd, out var w))
         {
             // 前台窗口在别的桌面的存档里：系统马上会切过去，记下来，等换桌面结算后把它那一组切上舞台
@@ -2199,7 +2221,7 @@ internal sealed partial class StageManager : IDisposable
         {
             foreach (var w in wins)
                 if (w.InLayout && !w.Tiled && !w.Parked && RunningApps.VisibleRectPx(w.Hwnd) is { } solo &&
-                    RunningApps.IsUsableRect(solo)) w.SoloPx = solo;
+                    RunningApps.IsUsableRect(solo)) RecordSolo(w, solo);
             // 1) 趁窗口还在屏幕上抓一张最新画面，但只等 MinimizeCaptureBudgetMs：
             //    超时就用现有纹理先起飞，抓图在后台继续（画面晚一步更新，好过整段动画推迟半秒）。
             var cap = CaptureAsync(wins, hiRes: true, tag: "slide");
@@ -3075,6 +3097,28 @@ internal sealed partial class StageManager : IDisposable
         return fresh;
     }
 
+    /// <summary>记一笔「这个窗口单独打开时的位置」：更新 SoloPx 与 OrigPx（关台前调度时的还原目标），
+    /// 并落盘到 SoloRects。只允许在窗口没被 tile 时调用 —— tile 矩形记进来，单独打开就会被摆回
+    /// 组里那栏（12-23 的 bug），所有调用点都守着这条。</summary>
+    private void RecordSolo(Win w, WRect rect)
+    {
+        if (!RunningApps.IsUsableRect(rect)) return;
+        w.SoloPx = rect;
+        w.OrigPx = rect;
+        SoloRects.Set(w.ExePath, rect);
+        _soloDirtyAt = _clock.ElapsedMilliseconds;
+    }
+
+    /// <summary>新 Win 的 SoloPx 种子：跨桌面存档里的旧值优先，其次落盘存档；都没有才用
+    /// 「发现那一刻的当前矩形」—— 窗口若正在组里并排，那个值就是 tile 矩形，
+    /// 所以存档必须排在它前面（12-23）。</summary>
+    private static WRect SeedSoloPx(string exe, Win? claimed, WRect sizeRect)
+    {
+        if (claimed != null && RunningApps.IsUsableRect(claimed.SoloPx)) return claimed.SoloPx;
+        if (SoloRects.Get(exe) is { } saved && RunningApps.IsUsableRect(saved)) return saved;
+        return sizeRect;
+    }
+
     /// <summary>过滤、跨桌面认领并构建新发现的 Win；不符合接管条件返回 null。</summary>
     private Win? TryAdoptDiscoveredWin(AppWindow a, Guid targetDesk, bool filterForeignDesktop)
     {
@@ -3105,16 +3149,19 @@ internal sealed partial class StageManager : IDisposable
         if (sizeRect == default) return null;
 
         var g = GetOrCreateGroup(a.ExePath);
+        // 单独位置的种子走存档（12-23）：窗口重建时若正处在组里的 tile 上，
+        // 直接拿当前矩形当 SoloPx 会把 tile 固化成单独位置
+        var soloSeed = SeedSoloPx(a.ExePath, claimed, sizeRect);
         var w = new Win
         {
             Hwnd = a.Hwnd,
             ExePath = a.ExePath,
             GroupId = g.Id,
             SizePx = sizeRect,
-            SoloPx = claimed?.SoloPx ?? sizeRect,
+            SoloPx = soloSeed,
             Tiled = claimed?.Tiled ?? false,
             RectPx = sizeRect,
-            OrigPx = claimed != null && RunningApps.IsUsableRect(claimed.OrigPx) ? claimed.OrigPx : sizeRect,
+            OrigPx = claimed != null && RunningApps.IsUsableRect(claimed.OrigPx) ? claimed.OrigPx : soloSeed,
             TexKey = claimed?.TexKey ?? 0,
             Parked = claimed?.Parked ?? false,
             MovedByUs = claimed?.MovedByUs ?? false,
@@ -3920,7 +3967,7 @@ internal sealed partial class StageManager : IDisposable
                     {
                         w.RectPx = cur.Value;
                         w.SizePx = cur.Value;
-                        if (w.InLayout && !w.Tiled) w.SoloPx = cur.Value;
+                        if (w.InLayout && !w.Tiled) RecordSolo(w, cur.Value);
                     }
                 }
                 catch { /* 单扇刷新失败不影响排版 */ }
@@ -5072,6 +5119,37 @@ internal sealed partial class StageManager : IDisposable
         return false;
     }
 
+    /// <summary>巡检：舞台上单独（未 tile）摆着的窗口被用户手动挪了位置，就把新位置记进 SoloPx 并落盘。
+    /// 以前只在切换/最小化那一瞬间抄一次，用户拖完直接关掉窗口（进托盘、被撤跟踪）这笔就丢了，
+    /// 重建后又被组里并排的 tile 矩形顶替（12-23）。每 ~1 秒扫一遍；
+    /// 与我们自己刚摆到的 RectPx 一致的跳过（那是 KeepInside 钳过的落点，不是用户的新位置）；
+    /// 落盘节流：最近一次记账静默 1.5 秒后写。</summary>
+    private void ScanSoloRects()
+    {
+        var now = _clock.ElapsedMilliseconds;
+        if (now - _soloScanAt >= 1000)
+        {
+            _soloScanAt = now;
+            foreach (var w in _wins.Values)
+            {
+                if (!w.InLayout || w.Tiled || w.Parked || w.Floating) continue;
+                if (Native.IsIconic(w.Hwnd) || Native.IsZoomed(w.Hwnd)) continue;
+                WRect cur;
+                try
+                {
+                    if (RunningApps.VisibleRectPx(w.Hwnd) is not { } vis) continue;
+                    cur = vis;
+                }
+                catch { continue; }
+                if (!RunningApps.IsUsableRect(cur) || cur == w.RectPx) continue;
+                if (Math.Abs(cur.Left - w.SoloPx.Left) > 2 || Math.Abs(cur.Top - w.SoloPx.Top) > 2 ||
+                    Math.Abs(cur.Width - w.SoloPx.Width) > 2 || Math.Abs(cur.Height - w.SoloPx.Height) > 2)
+                    RecordSolo(w, cur);
+            }
+        }
+        if (SoloRects.Dirty && now - _soloDirtyAt > 1500) SoloRects.Save();
+    }
+
     private void Tick()
     {
         if (!_enabled || _layer == null) return;
@@ -5122,6 +5200,7 @@ internal sealed partial class StageManager : IDisposable
             // explorer 把它隐藏，卡片却一直留在列里，点进去只有角标啥都没有）。
             // 最小化不算"藏起来"：最小化窗口有还原语义，卡片要保留。
             PruneClosedWins();
+            ScanSoloRects();   // 用户手动拖过的单独位置及时记账落盘（12-23）
             var dead = _wins.Values.Where(w => !Native.IsWindow(w.Hwnd)).ToList();
             var hidden = _wins.Values.Where(w => Native.IsWindow(w.Hwnd) &&
                 !Native.IsWindowVisible(w.Hwnd) && !Native.IsIconic(w.Hwnd)).ToList();
@@ -5143,6 +5222,14 @@ internal sealed partial class StageManager : IDisposable
                     if (w.TexKey != 0) _layer?.DropTexture(w.TexKey);
                 }
                 _groups.RemoveAll(g => g.Wins.Count == 0);
+                // 舞台上的窗口关掉了：接下来系统自动顶上来的前台不算切组（见 OnForeground）。
+                // 这里再兜一层：顶替可能在 Tick 之后才到、且上一扇前台此时已被移出 _wins，
+                // OnForeground 那条认不出"上一扇刚死"，只能靠这段时间窗挡住。
+                if (dead.Any(w => !w.InStack))
+                {
+                    _noAutoSwitchUntil = _clock.ElapsedMilliseconds + NoAutoSwitchAfterCloseMs;
+                    RunLog.AppendFly($"stage: stage window closed, auto-switch suppressed {dead.Count(w => !w.InStack)} win(s)");
+                }
                 PushScene(null);
             }
 

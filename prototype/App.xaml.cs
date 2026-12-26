@@ -37,6 +37,10 @@ public partial class App : Application
         // 应用组（台前调度把几个应用绑成一组）：用户数据，和设置分开放
         AppSets.Load();
 
+        // 窗口「单独打开时的位置」存档（12-23）：Win 对象会被丢弃重建，
+        // 只靠内存记不住单独位置，重建时先查这份落盘存档
+        SoloRects.Load();
+
         // .NET Core 默认不带 GB2312，启动台的拼音搜索要靠它
         try
         {

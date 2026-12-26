@@ -148,12 +148,21 @@
                 </StackPanel>
                 <Grid Grid.Row="2" Margin="3,0,-4,0">
                     <TextBlock Style="{StaticResource Section}" x:Name="Heading" Text="全部文件"/>
-                    <Button HorizontalAlignment="Right" Click="SortClicked" ToolTip="更改排序">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock x:Name="Sorting" Text="按添加时间"/>
-                            <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" Margin="7,0,0,0" FontSize="10" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
+                    <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+                        <Button Click="NewClicked" ToolTip="新建文件或文件夹 (Ctrl+N 新建文件，Ctrl+Shift+N 新建文件夹)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="新建"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" Margin="7,0,0,0" FontSize="10" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Click="SortClicked" ToolTip="更改排序">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="Sorting" Text="按添加时间"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" Margin="7,0,0,0" FontSize="10" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                 </Grid>
                 <Grid Grid.Row="3">
                     <ListBox x:Name="Files" SelectionMode="Extended" Background="Transparent" BorderThickness="0"
@@ -241,6 +250,21 @@
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
                         <Button Content="取消" Click="CancelRename" Padding="15,7"/>
                         <Button Content="保存" Click="SaveName" Foreground="{DynamicResource Accent}" Padding="15,7"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+        <Border x:Name="NewLayer" Visibility="Collapsed" Background="#65051020" CornerRadius="24">
+            <Border VerticalAlignment="Center" HorizontalAlignment="Center" CornerRadius="16" Padding="18" Width="332" Background="{DynamicResource Bubble}">
+                <StackPanel>
+                    <TextBlock x:Name="NewTitle" Text="新建文件" FontWeight="SemiBold" FontSize="15"/>
+                    <TextBox x:Name="NewItemName" Margin="0,12,0,6" Padding="6" Background="{DynamicResource Well}" BorderBrush="{DynamicResource Accent}"
+                             CaretBrush="{DynamicResource Ink}" Foreground="{DynamicResource Ink}"/>
+                    <TextBlock x:Name="NewHint" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="NewError" Foreground="{DynamicResource Accent}" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+                        <Button Content="取消" Click="CancelNew" Padding="15,7"/>
+                        <Button Content="创建" Click="SaveNew" Foreground="{DynamicResource Accent}" Padding="15,7"/>
                     </StackPanel>
                 </StackPanel>
             </Border>

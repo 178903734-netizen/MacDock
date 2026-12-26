@@ -51,8 +51,8 @@ internal static class QuitHelper
 $ErrorActionPreference = 'SilentlyContinue'
 $p = Get-Process -Id __PID__ -ErrorAction SilentlyContinue
 if (-not $p -or $p.ProcessName -ine '__NAME__') { exit 0 }
-if (-not $p.CloseMainWindow()) { try { $p.Kill() } catch {} ; exit 0 }
-if (-not $p.WaitForExit(1500)) { try { $p.Kill() } catch {} }
+if (-not $p.CloseMainWindow()) { try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} } ; exit 0 }
+if (-not $p.WaitForExit(1500)) { try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} } }
 """.Replace("__PID__", pid.ToString()).Replace("__NAME__", name));
 
             var psi = new ProcessStartInfo("powershell.exe",

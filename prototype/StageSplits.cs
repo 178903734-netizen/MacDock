@@ -202,7 +202,10 @@ internal sealed partial class StageManager
         {
             foreach (var w in windows)
             {
-                if (!w.Tiled && !RunningApps.IsUsableRect(w.SoloPx)) w.SoloPx = w.SizePx;
+                // SoloPx 还没种子时优先查落盘存档（12-23），都没有才拿 SizePx 兜底；
+                // 兜底值只进内存、不落盘：它可能是关进列里时的旧尺寸，不该固化成单独位置
+                if (!w.Tiled && !RunningApps.IsUsableRect(w.SoloPx))
+                    w.SoloPx = SoloRects.Get(w.ExePath) is { } sv && RunningApps.IsUsableRect(sv) ? sv : w.SizePx;
                 w.Tiled = true;
             }
             if (focusBack != null) return windows.Select(w => InTile(w, _layout.Stage)).ToList();
